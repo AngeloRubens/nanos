@@ -32,6 +32,9 @@ per-CPU TX dispatch hardcoded to queue 0|gve_dqo.c|s#current_cpu()->id % adapter
 DQO completion gen-bit check inverted|gve_dqo.c|s/if (gen != tx->expected_gen)/if (gen == tx->expected_gen)/|scenario_tx_inorder
 RSS indirection table not round-robin|gve_adminq.c|s/htobe32(i % adapter->num_queues)/htobe32(0)/|scenario_multiqueue_rss
 TX cleanup budget removed|gve_dqo.c|s/int budget = GVE_TX_CLEAN_BUDGET;/int budget = 100000;/|scenario_tx_cleanup_budget
+MSI-X error path tears down unset slots|gve_main.c|s/for (u32 j = 0; j < i; j++)/for (u32 j = 0; j < nq; j++)/|scenario_setup_failpaths
+watchdog frees the pending pbuf unlocked|gve_main.c|s@/\* Do NOT release the packet or clear the tag state here:@if (tx->pending[mi]) { pbuf_free(tx->pending[mi]); tx->pending[mi] = NULL; } tx->miss_times[mi] = 0; /*@|scenario_watchdog_no_free
+RX teardown ignores buffers held by the stack|gve_adminq.c|s/held = true;/held = false;/|scenario_rx_teardown_stack_ref
 "
 
 rm -f /tmp/gve_mutate_fail
