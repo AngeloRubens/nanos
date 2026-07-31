@@ -292,11 +292,16 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                     msg_err("GVE: DQO TX queue %d tag %u: miss not "
                             "reinjected after %d ms, scheduling reset",
                             ri, mi, GVE_TX_WATCHDOG_MS);
-                    if (tx->pending[mi]) {
-                        pbuf_free(tx->pending[mi]);
-                        tx->pending[mi] = NULL;
-                    }
-                    tx->miss_times[mi] = 0;
+                    /* Do NOT release the packet or clear the tag state here:
+                     * pending[] and miss_times[] are owned by tx->ring_mtx
+                     * (gve_tx_dqo_retire and gve_destroy_tx_queue_dqo both
+                     * mutate them under it) and the watchdog holds no lock,
+                     * so a REINJECT retiring the same tag on another CPU
+                     * would free the same pbuf twice.  The reset scheduled
+                     * below reclaims it in the teardown, under the lock.
+                     * ENA's watchdog is read-only over buffers for the same
+                     * reason (check_missing_comp_in_tx_queue only counts and
+                     * triggers the reset). */
                     tx->stuck = true;
                     any_stuck = true;
                     break;
@@ -461,7 +466,8 @@ static boolean gve_init_interrupts(gve adapter)
         goto error;
 
     /* RX IRQs at index GVE_IRQ_DB_RX(nq, i) — dispatch to DQO or GQI */
-    for (u32 i = 0; i < nq; i++) {
+    u32 i = 0;
+    for (; i < nq; i++) {
         thunk irq_fn;
         if (adapter->dqo)
             irq_fn = init_closure_func(&adapter->rx_dqo[i].irq_handler,
@@ -476,8 +482,13 @@ static boolean gve_init_interrupts(gve adapter)
     return true;
 
   err_teardown_rx:
-    for (u32 i = 0; i < nq; i++)
-        pci_teardown_msix(adapter->pdev, GVE_IRQ_DB_RX(nq, i));
+    /* Only the slots actually configured: pci_teardown_msix on an untouched
+     * MSI-X table entry reads vector 0 out of it and unregister_interrupt(0)
+     * halts the kernel, turning a recoverable vector shortage into a panic.
+     * ENA does not tear down at all on a partial failure (ena_request_io_irq
+     * returns and the caller skips ena_free_io_irq). */
+    for (u32 j = 0; j < i; j++)
+        pci_teardown_msix(adapter->pdev, GVE_IRQ_DB_RX(nq, j));
     pci_teardown_msix(adapter->pdev, GVE_IRQ_DB_MGMT(nq));
   error:
     pci_disable_msix(adapter->pdev);

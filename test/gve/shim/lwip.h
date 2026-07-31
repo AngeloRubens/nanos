@@ -41,6 +41,10 @@ err_t pbuf_take(struct pbuf *buf, const void *dataptr, u16 len);
 #define NETIF_FLAG_UP        0x01
 #define NETIF_FLAG_BROADCAST 0x02
 #define NETIF_FLAG_ETHARP    0x04
+/* Distinct from NETIF_FLAG_UP, as in real lwIP: netif_set_link_up/down
+ * carry the LINK state and must never touch the administrative UP flag —
+ * which is what the driver uses as its datapath fence. */
+#define NETIF_FLAG_LINK_UP   0x08
 #define ETH_HWADDR_LEN 6
 
 struct netif {

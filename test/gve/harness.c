@@ -144,6 +144,42 @@ static heap count_heap(void)
     return &g_counthp;
 }
 
+/* Recording heap: delegates to gh but logs every range the driver frees, so
+ * a scenario can assert that a teardown did NOT free memory something else
+ * still owns.  gh is the unix_process mcache, not malloc, so a
+ * use-after-free is invisible to ASan here — this is the observer that makes
+ * it visible. */
+#define REC_MAX_FREES 1024
+static struct { u64 addr; bytes len; } g_rec_frees[REC_MAX_FREES];
+static int g_rec_nfrees;
+static u64 rechp_alloc(struct heap *h, bytes b) { return gh->alloc(gh, b); }
+static void rechp_dealloc(struct heap *h, u64 a, bytes b)
+{
+    if (g_rec_nfrees < REC_MAX_FREES) {
+        g_rec_frees[g_rec_nfrees].addr = a;
+        g_rec_frees[g_rec_nfrees].len  = b;
+        g_rec_nfrees++;
+    }
+    gh->dealloc(gh, a, b);
+}
+static struct heap g_rechp;
+static heap record_heap(void)
+{
+    g_rechp.alloc = rechp_alloc;
+    g_rechp.dealloc = rechp_dealloc;
+    g_rechp.pagesize = gh->pagesize;
+    return &g_rechp;
+}
+/* true if p falls inside any range freed since g_rec_nfrees was reset */
+static boolean was_freed(void *p)
+{
+    u64 a = u64_from_pointer(p);
+    for (int i = 0; i < g_rec_nfrees; i++)
+        if (a >= g_rec_frees[i].addr && a < g_rec_frees[i].addr + g_rec_frees[i].len)
+            return true;
+    return false;
+}
+
 int total_processors = 1;
 static struct harness_cpu the_cpu = { .id = 0 };
 #ifdef GVE_HARNESS_SMP
@@ -159,7 +195,23 @@ static void set_cpu(u32 id) { the_cpu.id = id; }
 
 /* Deferred work: run synchronously (single-threaded harness). */
 void async_apply(thunk t)    { apply(t); }
-void async_apply_bh(thunk t) { apply(t); }
+/* Bottom halves run synchronously by default.  g_defer_bh makes the harness
+ * record the thunk instead of running it, so a scenario can inspect the
+ * state a driver leaves behind AT THE MOMENT it schedules the BH — on real
+ * nanos the BH runs later, on any CPU's runloop.  Needed to observe what the
+ * watchdog does before its deferred reset erases the evidence. */
+static int g_defer_bh;
+static thunk g_deferred_bh;
+static int g_deferred_bh_count;
+void async_apply_bh(thunk t)
+{
+    if (g_defer_bh) {
+        g_deferred_bh = t;
+        g_deferred_bh_count++;
+        return;
+    }
+    apply(t);
+}
 
 /* ------------------------------------------------------------------ */
 /* pbuf model (real refcount so ownership transfers are observable)     */
@@ -252,8 +304,13 @@ err_t pbuf_take(struct pbuf *buf, const void *dataptr, u16 len)
 /* netif glue                                                           */
 /* ------------------------------------------------------------------ */
 
-void netif_set_link_up(struct netif *n)   { n->flags |= NETIF_FLAG_UP; }
-void netif_set_link_down(struct netif *n) { n->flags &= ~NETIF_FLAG_UP; }
+/* Link state is a SEPARATE flag from the administrative NETIF_FLAG_UP, as in
+ * real lwIP.  Modelling both with the same bit made netif_set_link_down()
+ * clear the driver's datapath fence, so after any bring_up whose device model
+ * reports the link down every linkoutput silently returned ERR_IF — several
+ * scenarios were sending no packet at all while claiming to. */
+void netif_set_link_up(struct netif *n)   { n->flags |= NETIF_FLAG_LINK_UP; }
+void netif_set_link_down(struct netif *n) { n->flags &= ~NETIF_FLAG_LINK_UP; }
 u16  net_get_napi_id(u8 netif_num, u16 queue_idx) { return queue_idx + 1; }
 
 static int rx_delivered;        /* packets handed to net_if->input */
@@ -392,6 +449,12 @@ int  pci_enable_msix(pci_dev dev) { return g_msix_avail; }
 static int g_msix_setup_fail_after = -1;  /* >=0: fail that many calls in */
 static int g_msix_slots[2 * GVE_MAX_IO_QUEUES + 1];  /* slots requested */
 static int g_msix_nslots;
+/* Per-slot setup state, so teardown can be checked for pairing.  On real
+ * nanos pci_teardown_msix on a slot that was never set up reads the untouched
+ * MSI-X table entry, derives vector 0, and unregister_interrupt(0) calls
+ * halt() (x86_64/interrupt.c:300) — a no-op stub cannot see that. */
+static boolean g_msix_configured[2 * GVE_MAX_IO_QUEUES + 1];
+static int g_msix_unbalanced_teardown;   /* teardown of a never-set-up slot */
 u64  pci_setup_msix_aff(pci_dev dev, int s, thunk h, sstring n, range a)
 {
     if (g_msix_setup_fail_after == 0)
@@ -400,9 +463,26 @@ u64  pci_setup_msix_aff(pci_dev dev, int s, thunk h, sstring n, range a)
         g_msix_setup_fail_after--;
     if (g_msix_nslots < (int)(sizeof(g_msix_slots) / sizeof(g_msix_slots[0])))
         g_msix_slots[g_msix_nslots++] = s;
+    if (s >= 0 && s < (int)(sizeof(g_msix_configured) / sizeof(g_msix_configured[0])))
+        g_msix_configured[s] = true;
     return 0;
 }
-void pci_teardown_msix(pci_dev dev, int msi_slot) { }
+void pci_teardown_msix(pci_dev dev, int msi_slot)
+{
+    if (msi_slot < 0 ||
+        msi_slot >= (int)(sizeof(g_msix_configured) / sizeof(g_msix_configured[0])))
+        return;
+    if (!g_msix_configured[msi_slot])
+        g_msix_unbalanced_teardown++;
+    else
+        g_msix_configured[msi_slot] = false;
+}
+static void msix_state_reset(void)
+{
+    for (unsigned i = 0; i < sizeof(g_msix_configured) / sizeof(g_msix_configured[0]); i++)
+        g_msix_configured[i] = false;
+    g_msix_unbalanced_teardown = 0;
+}
 void pci_disable_msix(pci_dev dev) { }
 void pci_bar_deinit(struct pci_bar *b) { }
 void pci_enable_io_and_memory(pci_dev dev) { }
@@ -1798,6 +1878,7 @@ static gve bring_up(u16 opt, int ncpu)
     g_desc_opts[0] = opt;
     g_max_tx = g_max_rx = 8;
     g_msix = 64; g_msix_avail = 64; g_msix_setup_fail_after = -1;
+    msix_state_reset();
     total_processors = ncpu;
     g_adminq = NULL; g_probe = 0; g_life_netif = 0;
     init_gve((kernel_heaps)0);
@@ -1818,11 +1899,14 @@ static void scenario_main_irqs(void)
 
     g_dev_status = GVE_DEVICE_STATUS_LINK_STATUS;       /* link up */
     apply((thunk)&adapter->mgmt_irq_handler);
-    CHECK(nif->flags & NETIF_FLAG_UP, "mgmt IRQ brought the link up");
+    CHECK(nif->flags & NETIF_FLAG_LINK_UP, "mgmt IRQ brought the link up");
+    CHECK(nif->flags & NETIF_FLAG_UP, "link state does not disturb the UP fence");
 
     g_dev_status = 0;                                   /* link down */
     apply((thunk)&adapter->mgmt_irq_handler);
-    CHECK(!(nif->flags & NETIF_FLAG_UP), "mgmt IRQ took the link down");
+    CHECK(!(nif->flags & NETIF_FLAG_LINK_UP), "mgmt IRQ took the link down");
+    CHECK(nif->flags & NETIF_FLAG_UP,
+          "link down must not clear the datapath fence (NETIF_FLAG_UP)");
 
     /* device-requested reset (live migration): mgmt IRQ schedules a reset */
     g_dev_status = GVE_DEVICE_STATUS_RESET;
@@ -1963,6 +2047,7 @@ static gve bring_up_probe_only(u16 opt, int ncpu)
     g_desc_opts[0] = opt;
     g_max_tx = g_max_rx = 8;
     g_msix = 64; g_msix_avail = 64; g_msix_setup_fail_after = -1;
+    msix_state_reset();
     total_processors = ncpu;
     g_adminq = NULL; g_probe = 0; g_life_netif = 0;
     init_gve((kernel_heaps)0);
@@ -2002,12 +2087,28 @@ static void scenario_setup_failpaths(void)
           "setup fails when mgmt MSI-X setup fails");
     g_msix_setup_fail_after = -1;
 
+    /* mgmt MSI-X failure must not tear down anything: nothing was set up. */
+    CHECK(g_msix_unbalanced_teardown == 0,
+          "mgmt MSI-X failure tore down %d slot(s) never configured",
+          g_msix_unbalanced_teardown);
+
     /* RX MSI-X setup fails (mgmt ok, first RX slot fails -> teardown). */
     gve d = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     g_msix_setup_fail_after = 1;
     CHECK(!apply((netif_dev_setup)&d->ndev.setup, (tuple)0),
           "setup fails when RX MSI-X setup fails");
     g_msix_setup_fail_after = -1;
+
+    /* The error path must tear down only the slots it actually configured.
+     * On real nanos pci_teardown_msix of an untouched MSI-X entry reads
+     * vector 0 and unregister_interrupt(0) calls halt() — so an over-broad
+     * teardown loop turns a recoverable vector shortage into a kernel panic.
+     * ENA's invariant: on partial failure ena_request_io_irq returns and the
+     * caller does NOT call ena_free_io_irq (ena.c:1350-1353, 1403); it leaks
+     * the requested vectors rather than touching an unset slot. */
+    CHECK(g_msix_unbalanced_teardown == 0,
+          "RX MSI-X failure tore down %d slot(s) that were never configured",
+          g_msix_unbalanced_teardown);
 
     /* queue setup fails after interrupts are up -> err_intr deinit path. */
     gve e = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
@@ -2411,6 +2512,7 @@ static gve bring_up_opts(const u16 *opts, int n, int ncpu)
         g_desc_opts[i] = opts[i];
     g_max_tx = g_max_rx = 8;
     g_msix = 64; g_msix_avail = 64; g_msix_setup_fail_after = -1;
+    msix_state_reset();
     total_processors = ncpu;
     g_adminq = NULL; g_probe = 0; g_life_netif = 0;
     init_gve((kernel_heaps)0);
@@ -2746,6 +2848,118 @@ static void scenario_teardown_held(void)
         pbuf_free(q);
         pbuf_free(p);
     }
+
+    total_processors = saved_tp;
+}
+
+/* Scenario 73: the stack still owns a delivered zero-copy RX pbuf when the
+ * queues are torn down (reset under load, e.g. live migration, with a socket
+ * buffer not yet drained).
+ *
+ * GQI hands lwIP a POOL-EMBEDDED struct pbuf (&rx->pbufs[i]) whose payload
+ * points into the driver's QPL.  Teardown must therefore not deallocate
+ * either while a reference is outstanding.  ENA's equivalent
+ * (ena_free_rx_resources, ena.c:485-501) frees only posted-not-delivered
+ * pbufs — individual lwIP-heap allocations — and deallocates an array of
+ * POINTERS, so a delivered pbuf can never dangle there; DQO-RDA is the same
+ * model.  GQI is the one place with no such precedent (the original driver
+ * had no reset path at all), which is why this needs its own assertion.
+ *
+ * The observer is the recording heap: gh is an mcache, so the dangling
+ * pointer is invisible to ASan; what is observable is whether teardown freed
+ * the range the stack still points into. */
+static void scenario_rx_teardown_stack_ref(void)
+{
+    rprintf("scenario_rx_teardown_stack_ref\n");
+    int saved_tp = total_processors;
+
+    gve adapter = bring_up(0, 1);              /* GQI-QPL */
+    gve_rx_queue rx = &adapter->rx[0];
+
+    /* Exactly what gve_rx_service's zero-copy path publishes to the stack:
+     * the pool pbuf, payload into the QPL, one extra reference. */
+    struct pbuf *held = &rx->pbufs[0];
+    void *held_payload = (u8 *)rx->qpl_base + GVE_RX_PADDING;
+    held->payload = held_payload;
+    held->len = held->tot_len = 100;
+    pbuf_ref(held);                            /* lwIP owns it now */
+
+    g_rec_nfrees = 0;
+    adapter->general = record_heap();
+    adapter->contiguous = record_heap();
+    gve_teardown_queues(adapter);
+    adapter->general = gh; adapter->contiguous = gh;
+
+    /* held / held_payload must NOT be dereferenced after this point if the
+     * driver did free them — that is the defect, so only the recorded ranges
+     * are consulted. */
+    CHECK(!was_freed(held),
+          "teardown freed the pbuf struct the stack still holds (ref %d)",
+          (int)held->ref);
+    CHECK(!was_freed(held_payload),
+          "teardown freed the QPL payload the stack still points into");
+
+    total_processors = saved_tp;
+}
+
+/* Scenario 74: a watchdog tick that times out a DQO miss must not release
+ * the packet itself.
+ *
+ * pending[]/miss_times[] are owned by tx->ring_mtx: gve_tx_dqo_retire touches
+ * them only under that lock, and so does teardown (gve_adminq.c:880-882).
+ * The watchdog holds no lock and runs as a BH on any CPU's runloop, so a
+ * REINJECT retiring the same tag concurrently would free the same pbuf twice.
+ * ENA's watchdog is strictly read-only over buffers for exactly this reason:
+ * check_missing_comp_in_tx_queue (ena.c:1164-1218) counts missed_tx, sets
+ * print_once and calls ena_trigger_reset — it frees nothing, and lets the
+ * reset path reclaim.
+ *
+ * Deferring the BH is what makes this observable: the reset the watchdog
+ * schedules would otherwise run inline and tear the queue down, erasing the
+ * state to inspect. */
+static void scenario_watchdog_no_free(void)
+{
+    rprintf("scenario_watchdog_no_free\n");
+    int saved_tp = total_processors;
+
+    gve adapter = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+
+    struct pbuf *p = make_pkt(64);
+    adapter->ndev.n.linkoutput(&adapter->ndev.n, p);
+    u16 tag = 0;
+    while (tag <= tx->mask && !tx->seg_counts[tag])
+        tag++;
+    CHECK(tag <= tx->mask, "packet is in flight under some tag");
+    CHECK(tx->pending[tag] == p, "pending[%d] holds the packet", tag);
+    int live_before = pbufs_live;
+    u8 ref_before = p->ref;
+
+    /* A miss recorded long enough ago to be past GVE_TX_WATCHDOG_MS. */
+    tx->miss_times[tag] = now(CLOCK_ID_MONOTONIC) -
+                          milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+
+    g_defer_bh = 1;
+    g_deferred_bh_count = 0;
+    adapter->next_monitored_tx_qid = 0;
+    apply((timer_handler)&adapter->watchdog_task, (u64)0, (u64)1);
+    g_defer_bh = 0;
+
+    CHECK(g_deferred_bh_count > 0, "the timed-out miss scheduled a reset");
+    CHECK(tx->pending[tag] == p,
+          "watchdog released pending[%d] outside ring_mtx (racing a "
+          "concurrent REINJECT retire); ENA's watchdog frees nothing", tag);
+    CHECK(p->ref == ref_before,
+          "watchdog dropped a pbuf reference (%d -> %d)",
+          (int)ref_before, (int)p->ref);
+    CHECK(pbufs_live == live_before, "watchdog tick freed no pbuf");
+
+    /* Teardown is the owner that must reclaim it, under the lock. */
+    gve_teardown_queues(adapter);
+    CHECK(p->ref == ref_before - 1,
+          "teardown released the driver's reference (%d -> %d)",
+          (int)ref_before, (int)p->ref);
+    pbuf_free(p);                              /* the stack's own reference */
 
     total_processors = saved_tp;
 }
@@ -3707,6 +3921,8 @@ int main(int argc, char **argv)
     scenario_tx_cleanup_budget();
     scenario_watchdog_rotation();
     scenario_msix_layout();
+    scenario_rx_teardown_stack_ref();
+    scenario_watchdog_no_free();
 #ifdef GVE_HARNESS_SMP
     scenario_conc_tx();
     scenario_conc_rx();

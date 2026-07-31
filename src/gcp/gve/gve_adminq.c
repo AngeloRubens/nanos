@@ -338,13 +338,21 @@ static void *gve_create_qpl(gve adapter, u16 num_pages, u32 id)
     return INVALID_ADDRESS;
 }
 
-static void gve_destroy_qpl(gve adapter, void *qpl_base,
-                             u16 num_pages, u32 id)
+/* Revoke the device's access to a page list without releasing the pages.
+ * Split out of gve_destroy_qpl because the RX teardown must always
+ * unregister, but may have to keep the memory (see gve_destroy_rx_queue). */
+static void gve_unregister_qpl(gve adapter, u32 id)
 {
     struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
     cmd->opcode = htobe32(GVE_ADMINQ_UNREGISTER_PAGE_LIST);
     cmd->unregister_page_list.page_list_id = htobe32(id);
     gve_adminq_execute_cmd(adapter, cmd);
+}
+
+static void gve_destroy_qpl(gve adapter, void *qpl_base,
+                             u16 num_pages, u32 id)
+{
+    gve_unregister_qpl(adapter, id);
     deallocate(adapter->contiguous, qpl_base, num_pages * PAGESIZE);
 }
 
@@ -655,14 +663,14 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
      * gve_rx_service BH that passed the UP check will complete its
      * current pass and exit on the next check.  Bound the wait: lwIP
      * may hold refs in a TCP receive buffer, but reset is more important
-     * than a clean drain.  After 1000 iterations log and proceed. */
+     * than a clean drain. */
+    boolean held = false;
     for (u32 i = 0; i < rx->qpl_count; i++) {
         struct pbuf *pb = &rx->pbufs[i];
         for (int retries = 1000; pb->ref > 1 && retries > 0; retries--)
             read_barrier();
         if (pb->ref > 1)
-            msg_err("GVE: RX teardown: pbuf[%u] still held (ref %d), "
-                    "proceeding", i, (int)pb->ref);
+            held = true;
     }
 
     deallocate(adapter->contiguous, rx->q_res, sizeof(*rx->q_res));
@@ -673,16 +681,32 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
     deallocate(adapter->contiguous, rx->desc,
                adapter->rx_desc_cnt * sizeof(*rx->desc));
     rx->desc = NULL;
-    deallocate(adapter->general, rx->pbufs,
-               rx->qpl_count * sizeof(*rx->pbufs));
-    rx->pbufs = NULL;
-    if (adapter->raw_addressing) {
-        deallocate(adapter->contiguous, rx->qpl_base,
-                   adapter->rx_data_slot_cnt * PAGESIZE);
+    if (held) {
+        /* The stack still owns at least one delivered zero-copy pbuf: the
+         * pbuf struct itself lives in rx->pbufs and its payload in the QPL,
+         * so releasing either would leave lwIP a dangling pointer (it will
+         * still call pbuf_free on it).  Revoke the device's access and leak
+         * both instead — bounded, one pool + page list per reset, and resets
+         * are rare.  ENA never meets this case because its RX pbufs are
+         * individual lwIP-heap allocations and its teardown frees only an
+         * array of pointers (ena_free_rx_resources); the original
+         * single-queue driver had no reset path at all. */
+        msg_err("GVE: RX teardown: queue %d still has buffers held by the "
+                "stack; leaking its pbuf pool and page list", index);
+        if (!adapter->raw_addressing)
+            gve_unregister_qpl(adapter, nq + index);
     } else {
-        gve_destroy_qpl(adapter, rx->qpl_base,
-                        adapter->rx_data_slot_cnt, nq + index);
+        deallocate(adapter->general, rx->pbufs,
+                   rx->qpl_count * sizeof(*rx->pbufs));
+        if (adapter->raw_addressing) {
+            deallocate(adapter->contiguous, rx->qpl_base,
+                       adapter->rx_data_slot_cnt * PAGESIZE);
+        } else {
+            gve_destroy_qpl(adapter, rx->qpl_base,
+                            adapter->rx_data_slot_cnt, nq + index);
+        }
     }
+    rx->pbufs = NULL;
     rx->qpl_base = NULL;
 }
 
