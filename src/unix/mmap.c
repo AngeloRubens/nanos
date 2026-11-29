@@ -779,6 +779,9 @@ sysreturn mremap(void *old_address, u64 old_size, u64 new_size, int flags, void 
         return -EINVAL;
     }
 
+    if (old.end < old.start)
+        return -EFAULT;
+
     /* begin locked portion...no direct returns */
     vmap_lock(p);
     vmap old_vmap = (vmap)rangemap_lookup(p->vmaps, old.start);

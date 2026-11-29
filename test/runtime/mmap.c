@@ -522,6 +522,15 @@ static void length_overflow_test(void)
     len_check("mremap growing past the end of the address space", errno, ENOMEM);
     len_check_intact(p, 1);
     munmap(p, PAGESIZE);
+
+    /* an old range that wraps around the end of the address space is not mapped */
+    p = len_map(1);
+    r = mremap(p, (0 - (uintptr_t)p) + PAGESIZE, PAGESIZE, 0);
+    if (r != MAP_FAILED)
+        test_error("mremap of a wrapping old range returned %p", r);
+    len_check("mremap of a wrapping old range", errno, EFAULT);
+    len_check_intact(p, 1);
+    munmap(p, PAGESIZE);
 }
 
 /* This used to be 32GB, which would not pass under Linux... */
