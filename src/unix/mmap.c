@@ -774,7 +774,7 @@ sysreturn mremap(void *old_address, u64 old_size, u64 new_size, int flags, void 
     range old = irangel(u64_from_pointer(old_address), old_size);
     if ((old.start & PAGEMASK) ||
         (flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED)) ||
-        new_size == 0 ||
+        pad(new_size, PAGESIZE) == 0 ||
         (old_size == 0 && (flags & MREMAP_MAYMOVE) == 0)) {
         return -EINVAL;
     }
