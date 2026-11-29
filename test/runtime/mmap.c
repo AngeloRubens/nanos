@@ -531,6 +531,13 @@ static void length_overflow_test(void)
     len_check("mremap of a wrapping old range", errno, EFAULT);
     len_check_intact(p, 1);
     munmap(p, PAGESIZE);
+
+    /* a fixed mapping that does not fit in the user space is out of memory, like in Linux */
+    r = mmap((void *)(16 * PAGESIZE), 0x800000000000ull, PROT_NONE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (r != MAP_FAILED)
+        test_error("fixed mmap beyond the user space returned %p", r);
+    len_check("fixed mmap beyond the user space", errno, ENOMEM);
 }
 
 /* This used to be 32GB, which would not pass under Linux... */
