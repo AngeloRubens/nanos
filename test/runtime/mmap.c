@@ -488,6 +488,7 @@ static void len_check(const char *what, int got, int expected)
 static void length_overflow_test(void)
 {
     u8 *p;
+    void *r;
 
     p = len_map(2);
     len_check("mprotect with wrapping length", len_errno(mprotect(p, ~0ULL - 100, PROT_READ)),
@@ -501,7 +502,7 @@ static void length_overflow_test(void)
     munmap(p, 2 * PAGESIZE);
 
     p = len_map(2);
-    void *r = mremap(p, 2 * PAGESIZE, 0xFFFFFFFFFFFFF001ull, 0);
+    r = mremap(p, 2 * PAGESIZE, 0xFFFFFFFFFFFFF001ull, 0);
     if (r != MAP_FAILED)
         test_error("mremap with wrapping length returned %p", r);
     len_check("mremap with wrapping length", errno, EINVAL);
@@ -512,6 +513,15 @@ static void length_overflow_test(void)
     len_check("munmap with huge length", len_errno(munmap(p, 0xFFFFFFFF99999999ull)), EINVAL);
     len_check_intact(p, 2);
     munmap(p, 2 * PAGESIZE);
+
+    /* growing a mapping so that its end wraps around the end of the address space */
+    p = len_map(1);
+    r = mremap(p, PAGESIZE, (0 - (uintptr_t)p) + PAGESIZE, 0);
+    if (r != MAP_FAILED)
+        test_error("mremap growing past the end of the address space returned %p", r);
+    len_check("mremap growing past the end of the address space", errno, ENOMEM);
+    len_check_intact(p, 1);
+    munmap(p, PAGESIZE);
 }
 
 /* This used to be 32GB, which would not pass under Linux... */

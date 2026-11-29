@@ -825,7 +825,7 @@ sysreturn mremap(void *old_address, u64 old_size, u64 new_size, int flags, void 
             /* grow check */
             new = irangel(old.start, new_size);
             range delta = irange(old.end, new.end);
-            if (rangemap_range_intersects(p->vmaps, delta)) {
+            if (!validate_mmap_range(p, new) || rangemap_range_intersects(p->vmaps, delta)) {
                 /* collision; allocate new */
                 if ((flags & MREMAP_MAYMOVE) == 0) {
                     rv = -ENOMEM;
