@@ -538,6 +538,23 @@ static void length_overflow_test(void)
     if (r != MAP_FAILED)
         test_error("fixed mmap beyond the user space returned %p", r);
     len_check("fixed mmap beyond the user space", errno, ENOMEM);
+
+    /* ranges that wrap around the end of the address space, or exceed the user space */
+    p = len_map(1);
+    len_check("msync with an end that wraps", len_errno(msync(p, 0 - (uintptr_t)p, MS_SYNC)),
+              ENOMEM);
+    len_check("mprotect with an end that wraps",
+              len_errno(mprotect(p, 0 - (uintptr_t)p, PROT_READ)), ENOMEM);
+    len_check_intact(p, 1);
+    len_check("munmap above the user space",
+              len_errno(munmap((void *)0x800000001000ull, PAGESIZE)), EINVAL);
+#if defined(__x86_64__) || defined(__riscv)
+    len_check("munmap crossing the end of the user space",
+              len_errno(munmap((void *)0x7ffffffff000ull, 2 * PAGESIZE)), EINVAL);
+#endif
+    len_check("munmap with zero length", len_errno(munmap(p, 0)), EINVAL);
+    len_check_intact(p, 1);
+    munmap(p, PAGESIZE);
 }
 
 /* This used to be 32GB, which would not pass under Linux... */
