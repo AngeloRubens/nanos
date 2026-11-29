@@ -41,6 +41,12 @@ typedef struct {
     } mremap;
 } problem_size_t;
 
+#ifdef __aarch64__
+#define TEST_USER_LIMIT 0x1000000000000ull
+#else
+#define TEST_USER_LIMIT 0x800000000000ull
+#endif
+
 static problem_size_t problem_size_basic = {
     .mmap = {
         .nr_mmaps = 300,
@@ -432,16 +438,16 @@ static void hint_range_test(void)
         test_error("wrapping hint should have been ignored");
     munmap(addr, 2 * PAGESIZE);
 
-#if defined(__x86_64__) || defined(__riscv)
+{
     /* a hint whose range crosses the end of the user address space must be ignored */
-    bad_hint = (void *)0x00007FFFFFFFF000ull;
+    bad_hint = (void *)(TEST_USER_LIMIT - PAGESIZE);
     addr = mmap(bad_hint, 2 * PAGESIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (addr == MAP_FAILED)
         test_perror("mmap with hint crossing user space limit");
     if (addr == bad_hint)
         test_error("hint crossing user space limit should have been ignored");
     munmap(addr, 2 * PAGESIZE);
-#endif
+}
 
     /* a valid hint is honored, and the resulting mapping can be modified in place */
     addr = mmap(hint, 4 * PAGESIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -533,7 +539,7 @@ static void length_overflow_test(void)
     munmap(p, PAGESIZE);
 
     /* a fixed mapping that does not fit in the user space is out of memory, like in Linux */
-    r = mmap((void *)(16 * PAGESIZE), 0x800000000000ull, PROT_NONE,
+    r = mmap((void *)(16 * PAGESIZE), TEST_USER_LIMIT - 8 * PAGESIZE, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (r != MAP_FAILED)
         test_error("fixed mmap beyond the user space returned %p", r);
@@ -547,11 +553,11 @@ static void length_overflow_test(void)
               len_errno(mprotect(p, 0 - (uintptr_t)p, PROT_READ)), ENOMEM);
     len_check_intact(p, 1);
     len_check("munmap above the user space",
-              len_errno(munmap((void *)0x800000001000ull, PAGESIZE)), EINVAL);
-#if defined(__x86_64__) || defined(__riscv)
+              len_errno(munmap((void *)(TEST_USER_LIMIT + PAGESIZE), PAGESIZE)), EINVAL);
+{
     len_check("munmap crossing the end of the user space",
-              len_errno(munmap((void *)0x7ffffffff000ull, 2 * PAGESIZE)), EINVAL);
-#endif
+              len_errno(munmap((void *)(TEST_USER_LIMIT - PAGESIZE), 2 * PAGESIZE)), EINVAL);
+}
     len_check("munmap with zero length", len_errno(munmap(p, 0)), EINVAL);
     len_check_intact(p, 1);
     munmap(p, PAGESIZE);
