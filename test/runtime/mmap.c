@@ -507,6 +507,11 @@ static void length_overflow_test(void)
     len_check("mremap with wrapping length", errno, EINVAL);
     len_check_intact(p, 2);
     munmap(p, 2 * PAGESIZE);
+
+    p = len_map(2);
+    len_check("munmap with huge length", len_errno(munmap(p, 0xFFFFFFFF99999999ull)), EINVAL);
+    len_check_intact(p, 2);
+    munmap(p, 2 * PAGESIZE);
 }
 
 /* This used to be 32GB, which would not pass under Linux... */

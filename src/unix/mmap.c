@@ -1470,11 +1470,12 @@ static sysreturn munmap(void *addr, u64 length)
     process p = current->p;
 
     u64 where = u64_from_pointer(addr);
-    if ((where & MASK(PAGELOG)) || length == 0)
+    u64 len = pad(length, PAGESIZE);
+    if ((where & MASK(PAGELOG)) || len == 0 || where > USER_LIMIT || len > USER_LIMIT - where)
         return -EINVAL;
 
     vmap_lock(p);
-    process_remove_range_locked(p, irangel(where, pad(length, PAGESIZE)), true);
+    process_remove_range_locked(p, irangel(where, len), true);
     vmap_unlock(p);
     return 0;
 }
