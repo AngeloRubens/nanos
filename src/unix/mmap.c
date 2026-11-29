@@ -1243,10 +1243,14 @@ static sysreturn msync(void *addr, u64 length, int flags)
         (flags & syncflags) == syncflags)
         return -EINVAL;
 
+    u64 padlen = pad(length, PAGESIZE);
+    if (padlen < length || u64_from_pointer(addr) + padlen < u64_from_pointer(addr))
+        return -ENOMEM;
+
     boolean have_gap = false;
     if (flags & MS_SYNC) {
         process p = current->p;
-        range q = irangel(u64_from_pointer(addr), pad(length, PAGESIZE));
+        range q = irangel(u64_from_pointer(addr), padlen);
         have_gap = (vmap_range_walk(p, q, stack_closure_func(vmap_handler, msync_vmap), false) ==
                 RM_ABORT);
     }

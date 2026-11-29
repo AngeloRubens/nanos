@@ -494,6 +494,11 @@ static void length_overflow_test(void)
               ENOMEM);
     len_check_intact(p, 2);
     munmap(p, 2 * PAGESIZE);
+
+    p = len_map(2);
+    len_check("msync with wrapping length", len_errno(msync(p, ~0ULL - 100, MS_SYNC)), ENOMEM);
+    len_check_intact(p, 2);
+    munmap(p, 2 * PAGESIZE);
 }
 
 /* This used to be 32GB, which would not pass under Linux... */
