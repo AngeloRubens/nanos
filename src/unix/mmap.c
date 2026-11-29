@@ -1097,6 +1097,8 @@ sysreturn mprotect(void * addr, u64 len, int prot)
     u64 padlen = pad(len, PAGESIZE);
     if ((where & MASK(PAGELOG)))
         return -EINVAL;
+    if (padlen == 0)
+        return -ENOMEM;
 
     u64 new_vmflags = 0;
     if ((prot & PROT_READ))

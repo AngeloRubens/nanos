@@ -455,6 +455,47 @@ static void hint_range_test(void)
     munmap(hint, 4 * PAGESIZE);
 }
 
+/* lengths that overflow when rounded up or added to an address */
+static int len_errno(long rv)
+{
+    return (rv == -1) ? errno : 0;
+}
+
+static u8 *len_map(int pages)
+{
+    u8 *p = mmap(NULL, pages * PAGESIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+                 -1, 0);
+    if (p == MAP_FAILED)
+        test_perror("length test mmap");
+    return p;
+}
+
+/* the whole mapping must still be there and usable */
+static void len_check_intact(u8 *p, int pages)
+{
+    if (mprotect(p, pages * PAGESIZE, PROT_READ | PROT_WRITE))
+        test_perror("mapping not intact");
+    p[0] = 1;
+    p[(pages - 1) * PAGESIZE] = 1;
+}
+
+static void len_check(const char *what, int got, int expected)
+{
+    if (got != expected)
+        test_error("%s: got errno %d, expected %d", what, got, expected);
+}
+
+static void length_overflow_test(void)
+{
+    u8 *p;
+
+    p = len_map(2);
+    len_check("mprotect with wrapping length", len_errno(mprotect(p, ~0ULL - 100, PROT_READ)),
+              ENOMEM);
+    len_check_intact(p, 2);
+    munmap(p, 2 * PAGESIZE);
+}
+
 /* This used to be 32GB, which would not pass under Linux... */
 #define LARGE_MMAP_SIZE (4ull << 30)
 
@@ -752,6 +793,7 @@ static void mmap_test(void)
     vmap_merge_test();
     hint_and_fixed_test();
     hint_range_test();
+    length_overflow_test();
 
     printf("  performing large mmap...\n");
     large_mmap_test();
