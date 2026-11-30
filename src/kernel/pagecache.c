@@ -1612,8 +1612,8 @@ closure_function(1, 3, void, pagecache_read_sg,
 }
 
 
-closure_function(3, 3, boolean, pagecache_check_dirty_page,
-                 pagecache_map, pcm, flush_entry, fe, buffer, ptes,
+closure_function(4, 3, boolean, pagecache_check_dirty_page,
+                 pagecache_map, pcm, flush_entry, fe, buffer, ptes, boolean *, busy,
                  int level, u64 vaddr, pteptr entry)
 {
     pagecache pc = global_pagecache;
@@ -1632,7 +1632,15 @@ closure_function(3, 3, boolean, pagecache_check_dirty_page,
         pagecache_debug("   dirty: vaddr 0x%lx, pi 0x%lx, %ld pages\n", vaddr, pi, npages);
         page_invalidate(bound(fe), v.start);
         pagecache_node pn = sm->pn;
-        pagecache_lock_node(pn);
+        /* This runs with the page table lock held (see traverse_ptes()), but the unmap paths
+           take the node lock first and then the page table lock. Waiting for the node lock here
+           would therefore be an ABBA deadlock, so only try it. If the node is busy, give up on
+           this pass: the entries collected so far are flushed and cleaned, this one stays dirty,
+           and the caller starts over once it no longer holds any lock. */
+        if (!pagecache_trylock_node(pn)) {
+            *bound(busy) = true;
+            return false;
+        }
         for (u64 i = 0; i < npages; i++) {
             pagecache_page pp = page_lookup_nodelocked(pn, pi + i);
             if (pp == INVALID_ADDRESS)
@@ -1665,10 +1673,13 @@ closure_function(1, 0, void, pagecache_clean_ptes,
     buffer_clear(ptes);
 }
 
-static boolean pagecache_scan_shared_map(pagecache_map sm, flush_entry fe, buffer ptes)
+/* Returns false if the scan was cut short, either because the buffer of page table entries is
+   full or because a node was busy (in which case *busy is set). */
+static boolean pagecache_scan_shared_map(pagecache_map sm, flush_entry fe, buffer ptes,
+                                         boolean *busy)
 {
     return traverse_ptes(sm->n.r.start, range_span(sm->n.r),
-                         stack_closure(pagecache_check_dirty_page, sm, fe, ptes));
+                         stack_closure(pagecache_check_dirty_page, sm, fe, ptes, busy));
 }
 
 static void pagecache_scan_shared_mappings(pagecache pc)
@@ -1676,19 +1687,20 @@ static void pagecache_scan_shared_mappings(pagecache pc)
     pagecache_debug("%s\n", func_ss);
     buffer ptes = little_stack_buffer(context_stack_space() / 2);
     thunk completion = stack_closure(pagecache_clean_ptes, ptes);
-    boolean done = true, progress;
+    boolean done = true, progress, busy;
     do {
+        busy = false;
         flush_entry fe = get_page_flush_entry();
         pagecache_lock_mappings();
         list_foreach(&pc->shared_maps, l) {
             pagecache_map sm = struct_from_list(l, pagecache_map, l);
             pagecache_debug("   shared map va %R, node_offset 0x%lx\n", sm->n.r, sm->node_offset);
-            done = pagecache_scan_shared_map(sm, fe, ptes);
+            done = pagecache_scan_shared_map(sm, fe, ptes, &busy);
             if (!done)
                 break;
         }
         pagecache_unlock_mappings();
-        progress = buffer_length(ptes) != 0;
+        progress = buffer_length(ptes) != 0 || busy;
         page_invalidate_sync(fe, completion, true);
     } while (!done && progress);
 }
@@ -1782,8 +1794,8 @@ closure_function(3, 1, boolean, pagecache_node_unmap_intersection,
     return true;
 }
 
-closure_function(2, 1, boolean, scan_shared_pages_intersection,
-                 flush_entry, fe, buffer, ptes,
+closure_function(3, 1, boolean, scan_shared_pages_intersection,
+                 flush_entry, fe, buffer, ptes, boolean *, busy,
                  rmnode n)
 {
     /* currently just scanning the whole map - it could be just a range,
@@ -1791,7 +1803,7 @@ closure_function(2, 1, boolean, scan_shared_pages_intersection,
     pagecache_map pcm = (pagecache_map)n;
     if (pcm->shared) {
         pagecache_debug("   map %p\n", pcm);
-        return pagecache_scan_shared_map(pcm, bound(fe), bound(ptes));
+        return pagecache_scan_shared_map(pcm, bound(fe), bound(ptes), bound(busy));
     }
     return true;
 }
@@ -1801,15 +1813,17 @@ void pagecache_node_scan(pagecache_node pn, range q /* bytes */, status_handler 
     pagecache_debug("%s: node %p, q %R\n", func_ss, pn, q);
     buffer ptes = little_stack_buffer(context_stack_space() / 2);
     thunk completion = stack_closure(pagecache_clean_ptes, ptes);
-    boolean done = true, progress;
+    boolean done = true, progress, busy;
     do {
+        busy = false;
         flush_entry fe = get_page_flush_entry();
         pagecache_lock_mappings();
         done = (rangemap_range_lookup(&pn->mappings, q,
-                                      stack_closure(scan_shared_pages_intersection, fe, ptes)) !=
+                                      stack_closure(scan_shared_pages_intersection, fe, ptes,
+                                                    &busy)) !=
                 RM_ABORT);
         pagecache_unlock_mappings();
-        progress = buffer_length(ptes) != 0;
+        progress = buffer_length(ptes) != 0 || busy;
         page_invalidate_sync(fe, completion, true);
     } while (!done && progress);
     if (!done && complete)
