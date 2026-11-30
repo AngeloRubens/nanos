@@ -558,6 +558,15 @@ static void length_overflow_test(void)
     len_check_intact(p, 1);
     munmap(p, PAGESIZE);
 
+    /* a fixed mapping that does not fit in the user space is out of memory */
+    if (user_limit_applies()) {
+        r = mmap((void *)(TEST_USER_LIMIT - PAGESIZE), 2 * PAGESIZE, PROT_NONE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (r != MAP_FAILED)
+            test_error("fixed mmap beyond the user space returned %p", r);
+        len_check("fixed mmap beyond the user space", errno, ENOMEM);
+    }
+
     /* ranges that wrap around the end of the address space, or exceed the user space */
     p = len_map(1);
     len_check("msync with an end that wraps", len_errno(msync(p, 0 - (uintptr_t)p, MS_SYNC)),
