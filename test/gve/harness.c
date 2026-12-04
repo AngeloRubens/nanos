@@ -116,7 +116,10 @@ static boolean check_running(gve a, int line)
 /* ------------------------------------------------------------------ */
 
 heap heap_locked(kernel_heaps kh)        { return gh; }
-heap heap_linear_backed(kernel_heaps kh) { return gh; }
+/* The contiguous (DMA) heap handed to the driver at init_gve().  A scenario
+ * can point it at record_heap() to observe what the driver frees from it. */
+static heap g_contig_override;
+heap heap_linear_backed(kernel_heaps kh) { return g_contig_override ? g_contig_override : gh; }
 
 /* Failing-heap wrapper: delegates to gh but returns INVALID after a set
  * number of allocations, so the driver's alloc-failure cascades and the
@@ -452,6 +455,8 @@ static u16  g_rss_key_size;
 static u16  g_rss_hash_types;
 static u8   g_rss_hash_alg;
 static u32  g_dev_status;             /* value returned for DEVICE_STATUS */
+static u32  g_adminq_pfn_last;        /* last ADMINQ_PFN register write (0 = released) */
+static int  g_adminq_pfn_writes;      /* number of ADMINQ_PFN writes seen */
 
 /* Describe-model extensions.  All default to "off" (the historical fixed
  * descriptor with zero-length options), so existing scenarios are unchanged;
@@ -682,6 +687,9 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
                 adminq_process(&g_adminq[(d - 1) & g_adminq_mask]);
                 g_evt_cnt = d;
             }
+        } else if (offset == GVE_REG_ADMINQ_PFN) {
+            g_adminq_pfn_last = val;
+            g_adminq_pfn_writes++;
         }
         return;
     }
@@ -2679,11 +2687,24 @@ static void scenario_cmd_failures(void)
     g_msix_setup_fail_after = -1; total_processors = 1;
     g_adminq = NULL; g_probe = 0; g_life_netif = 0;
     g_adminq_fail_op = GVE_ADMINQ_DESCRIBE_DEVICE;
+    g_adminq_pfn_last = 0;
+    g_adminq_pfn_writes = 0;
+    g_rec_nfrees = 0;
+    g_contig_override = record_heap();      /* observe the DMA heap's frees */
     init_gve((kernel_heaps)0);
     boolean pr = apply(g_probe, (pci_dev)pointer_from_u64(0x42));
+    g_contig_override = NULL;
     g_adminq_fail_op = 0;
     CHECK(!pr, "probe fails when DESCRIBE_DEVICE is rejected");
     CHECK(g_life_netif == 0, "no netif added on describe failure");
+    /* The page the device was told to use as its admin queue must not go
+     * back to the heap while the device still has its address: the PFN
+     * register has to be released (written 0) first, or the device may keep
+     * reading and completing commands into freed memory. */
+    CHECK(g_adminq_pfn_writes >= 1, "the admin queue address was programmed");
+    CHECK(!(was_freed(g_adminq) && g_adminq_pfn_last != 0),
+          "admin queue page freed while the device still holds its address "
+          "(ADMINQ_PFN last written 0x%x)", g_adminq_pfn_last);
 
     /* setup: ptype-map fails (DQO requires it before queues). */
     gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
