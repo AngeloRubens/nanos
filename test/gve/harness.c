@@ -4312,6 +4312,87 @@ static void scenario_tx_idle_miss_reinject_dqo(void)
     total_processors = saved_tp;
 }
 
+/* Scenario 80: the watchdog must not touch device resources after it has
+ * triggered a reset.
+ *
+ * gve_trigger_reset() sets RESETTING and queues the reset, which runs on any
+ * CPU's runloop and starts by freeing the event counters.  The rotated loop
+ * re-checks the reset flags at the top of every iteration, but the iteration
+ * that raised the trigger is followed by the loop exit (here the rotation
+ * budget breaks the loop right after the trigger), not by a re-check — and
+ * the wakeup pass that follows reads adapter->event_counters[] for every
+ * stopped TX queue.  If the reset has already freed them, that is a NULL
+ * dereference.
+ *
+ * Observers: g_bh_hook models the reset starting on another CPU the moment it
+ * is scheduled (event_counters becomes NULL), and trap_call() turns a
+ * dereference into a failed check instead of a crash. */
+int trap_call(void (*fn)(void *), void *arg);
+
+static gve g_m2_adapter;
+static u32 *g_m2_saved_counters;
+static void m2_bh_hook(thunk t)
+{
+    if (t == (thunk)&g_m2_adapter->reset_handler && !g_m2_saved_counters) {
+        g_m2_saved_counters = g_m2_adapter->event_counters;
+        g_m2_adapter->event_counters = NULL;
+    }
+}
+static void m2_tick(void *arg)
+{
+    gve a = arg;
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+}
+
+static void scenario_watchdog_gqi_trigger_then_wakeup(void)
+{
+    rprintf("scenario_watchdog_gqi_trigger_then_wakeup\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(0, GVE_TX_MONITORED_QUEUES);    /* GQI-QPL, 4 queues */
+    CHECK(a->num_queues == GVE_TX_MONITORED_QUEUES,
+          "%d queues, so one tick visits all of them and the rotation budget "
+          "ends the loop", (int)a->num_queues);
+    u32 nq = a->num_queues;
+    u32 last = nq - 1;
+
+    /* every TX queue is stopped with its ring empty: the wakeup pass would
+     * read the event counter to decide whether to kick it */
+    for (u32 i = 0; i < nq; i++) {
+        a->tx[i].running = false;
+        a->tx[i].stuck = false;
+        a->rx[i].first_interrupt = true;       /* no RX-miss accounting */
+    }
+    /* the last monitored queue has a completion in its RX ring whose
+     * interrupt never came, on the tick that crosses the limit */
+    gve_rx_queue rx = &a->rx[last];
+    rx->first_interrupt = false;
+    rx->no_interrupt_event_cnt = GVE_MAX_NO_INTERRUPT_ITERATIONS;
+    a->event_counters[rx->event_counter_idx] = htobe32(rx->tail + 1);
+
+    g_m2_adapter = a;
+    g_m2_saved_counters = NULL;
+    sched_reset();
+    g_defer_bh = 1;
+    g_bh_hook = m2_bh_hook;
+    a->next_monitored_tx_qid = 0;
+    int faulted = trap_call(m2_tick, a);
+    g_bh_hook = NULL;
+    g_defer_bh = 0;
+
+    CHECK(g_deferred_bh_count == 1 && g_m2_saved_counters != NULL,
+          "the RX no-interrupt limit scheduled the reset (%d scheduled)",
+          g_deferred_bh_count);
+    CHECK(!faulted,
+          "watchdog dereferenced adapter->event_counters after triggering a "
+          "reset that frees it");
+
+    /* put the counters back so nothing downstream sees the model's NULL */
+    if (g_m2_saved_counters)
+        a->event_counters = g_m2_saved_counters;
+    g_m2_saved_counters = NULL;
+    total_processors = saved_tp;
+}
+
 int main(int argc, char **argv)
 {
     gh = init_process_runtime();
@@ -4393,6 +4474,7 @@ int main(int argc, char **argv)
     scenario_dqo_pending_cap();
     scenario_tx_idle_no_false_reset_gqi();
     scenario_tx_idle_miss_reinject_dqo();
+    scenario_watchdog_gqi_trigger_then_wakeup();
 #ifdef GVE_HARNESS_SMP
     scenario_conc_tx();
     scenario_conc_rx();
