@@ -690,6 +690,7 @@ u32 pci_bar_read_4(struct pci_bar *b, u64 offset)
     if (b == g_reg_bar) {
         switch (offset) {
         case GVE_REG_ADMINQ_EVT_CNT: return htobe32(g_evt_cnt);
+        case GVE_REG_ADMINQ_PFN:     return g_adminq_pfn_last;
         case GVE_REG_MAX_TX_QUEUES:  return htobe32(g_max_tx);
         case GVE_REG_MAX_RX_QUEUES:  return htobe32(g_max_rx);
         case GVE_REG_DEVICE_STATUS:  return g_dev_status;
