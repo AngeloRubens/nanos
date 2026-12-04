@@ -864,6 +864,7 @@ typedef struct gve {
     boolean adminq_running;   /* cleared on timeout; reset before any admin cmds */
     u16    tx_desc_cnt, rx_desc_cnt;
     u16    tx_pages_per_qpl, rx_data_slot_cnt;
+    u64    max_registered_pages;   /* device limit across all page lists; 0 = none */
 
     /* Device-reported (canonical) ring sizes. The working fields above may
      * be halved by gve_setup_queues backoff under memory pressure;
