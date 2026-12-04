@@ -483,6 +483,8 @@ static int  g_desc_tx_entries = -1;   /* >=0: override tx_queue_entries */
 static int  g_desc_rx_entries = -1;   /* >=0: override rx_queue_entries */
 static int  g_desc_tx_pages = -1;     /* >=0: override tx_pages_per_qpl */
 static int  g_desc_rx_pages = -1;     /* >=0: override rx_pages_per_qpl */
+static int  g_desc_total_length = -1;
+static int  g_desc_first_option_length = -1;
 static u64  g_desc_max_reg_pages;     /* 0 = reported as 0 / no device limit */
 static u8   g_desc_opt_len[8];        /* payload bytes following option i */
 static u8   g_desc_opt_data[8][16];   /* payload of option i */
@@ -491,6 +493,7 @@ static void desc_model_reset(void)
     g_desc_tx_entries = g_desc_rx_entries = -1;
     g_desc_tx_pages = g_desc_rx_pages = -1;
     g_desc_max_reg_pages = 0;
+    g_desc_total_length = g_desc_first_option_length = -1;
     zero(g_desc_opt_len, sizeof(g_desc_opt_len));
     zero(g_desc_opt_data, sizeof(g_desc_opt_data));
 }
@@ -540,7 +543,11 @@ static void adminq_process(struct gve_adminq_command *cmd)
             runtime_memcpy(opt + 1, g_desc_opt_data[i], len);
             opt = (struct gve_device_option *)((u8 *)(opt + 1) + len);
         }
-        d->total_length = htobe16((u16)((u8 *)opt - (u8 *)d));
+        d->total_length = htobe16(g_desc_total_length >= 0 ?
+                                  g_desc_total_length : (u16)((u8 *)opt - (u8 *)d));
+        if (g_desc_nopts && g_desc_first_option_length >= 0)
+            ((struct gve_device_option *)(d + 1))->option_length =
+                htobe16(g_desc_first_option_length);
         break;
     }
     case GVE_ADMINQ_CREATE_TX_QUEUE: {
@@ -1680,6 +1687,26 @@ static void scenario_negotiate_formats(void)
           "was not parsed as an option of its own");
     CHECK(a->rss_supported,
           "RSS option found behind two payload-carrying options");
+
+    /* A partial header and an option whose payload extends past total_length
+     * must not enable a format, even if the option ID itself is present. */
+    g_desc_total_length = sizeof(struct gve_device_descriptor) +
+                          sizeof(struct gve_device_option) - 1;
+    a = negotiate(o_dqo_rda, 1);
+    CHECK(!a->dqo, "truncated option header must not select DQO");
+    desc_model_reset();
+    g_desc_first_option_length = 16;
+    a = negotiate(o_dqo_rda, 1);
+    CHECK(!a->dqo, "payload beyond descriptor end must not select DQO");
+    desc_model_reset();
+
+    /* Even a larger advertised total_length cannot extend the actual DMA
+     * allocation: this option's payload would cross the page boundary. */
+    g_desc_total_length = 65535;
+    g_desc_first_option_length = PAGESIZE;
+    a = negotiate(o_dqo_rda, 1);
+    CHECK(!a->dqo, "option beyond the DMA page must not select DQO");
+    desc_model_reset();
 }
 
 /* Scenario 20: queue-count negotiation and the dev_max==0 fallback. */
