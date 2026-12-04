@@ -370,6 +370,41 @@ static u16  g_rss_hash_types;
 static u8   g_rss_hash_alg;
 static u32  g_dev_status;             /* value returned for DEVICE_STATUS */
 
+/* Describe-model extensions.  All default to "off" (the historical fixed
+ * descriptor with zero-length options), so existing scenarios are unchanged;
+ * a scenario that sets one must call desc_model_reset() when done. */
+static int  g_desc_tx_entries = -1;   /* >=0: override tx_queue_entries */
+static int  g_desc_rx_entries = -1;   /* >=0: override rx_queue_entries */
+static int  g_desc_tx_pages = -1;     /* >=0: override tx_pages_per_qpl */
+static int  g_desc_rx_pages = -1;     /* >=0: override rx_pages_per_qpl */
+static u64  g_desc_max_reg_pages;     /* 0 = reported as 0 / no device limit */
+static u8   g_desc_opt_len[8];        /* payload bytes following option i */
+static u8   g_desc_opt_data[8][16];   /* payload of option i */
+static void desc_model_reset(void)
+{
+    g_desc_tx_entries = g_desc_rx_entries = -1;
+    g_desc_tx_pages = g_desc_rx_pages = -1;
+    g_desc_max_reg_pages = 0;
+    zero(g_desc_opt_len, sizeof(g_desc_opt_len));
+    zero(g_desc_opt_data, sizeof(g_desc_opt_data));
+}
+
+/* Page-list registration accounting.  The model remembers how many pages
+ * each registered list holds and the highest total the driver ever ASKED to
+ * have registered (counted even when the request is refused), so a scenario
+ * can check the driver respects max_registered_pages up front instead of
+ * relying on the device to reject it.  When g_desc_max_reg_pages is non-zero
+ * the model also rejects a registration that would exceed it, like a real
+ * device. */
+static u32 g_qpl_pages[64];           /* pages held by list id (mod 64) */
+static u64 g_reg_pages;               /* currently registered */
+static u64 g_reg_pages_peak;          /* highest total ever requested */
+static void qpl_model_reset(void)
+{
+    zero(g_qpl_pages, sizeof(g_qpl_pages));
+    g_reg_pages = g_reg_pages_peak = 0;
+}
+
 /* Process one admin-queue command: build any response the driver reads back,
  * then mark it passed.  Enough commands are handled to drive the full
  * lifecycle (describe / configure-resources / create-queues / rss / page
@@ -384,17 +419,20 @@ static void adminq_process(struct gve_adminq_command *cmd)
         zero(d, PAGESIZE);
         d->mtu              = htobe16(1460);
         d->counters         = htobe16(16);
-        d->tx_queue_entries = htobe16(256);
-        d->rx_queue_entries = htobe16(256);
-        d->tx_pages_per_qpl = htobe16(64);
-        d->rx_pages_per_qpl = htobe16(256);
+        d->tx_queue_entries = htobe16(g_desc_tx_entries >= 0 ? g_desc_tx_entries : 256);
+        d->rx_queue_entries = htobe16(g_desc_rx_entries >= 0 ? g_desc_rx_entries : 256);
+        d->tx_pages_per_qpl = htobe16(g_desc_tx_pages >= 0 ? g_desc_tx_pages : 64);
+        d->rx_pages_per_qpl = htobe16(g_desc_rx_pages >= 0 ? g_desc_rx_pages : 256);
+        d->max_registered_pages = htobe64(g_desc_max_reg_pages);
         d->num_device_options = htobe16(g_desc_nopts);
         struct gve_device_option *opt = (struct gve_device_option *)(d + 1);
         for (int i = 0; i < g_desc_nopts; i++) {
+            u8 len = g_desc_opt_len[i];
             opt->option_id = htobe16(g_desc_opts[i]);
-            opt->option_length = 0;
+            opt->option_length = htobe16(len);
             opt->required_features_mask = 0;
-            opt++;
+            runtime_memcpy(opt + 1, g_desc_opt_data[i], len);
+            opt = (struct gve_device_option *)((u8 *)(opt + 1) + len);
         }
         d->total_length = htobe16((u16)((u8 *)opt - (u8 *)d));
         break;
@@ -429,8 +467,28 @@ static void adminq_process(struct gve_adminq_command *cmd)
             g_rss_key[i] = key[i];
         break;
     }
+    case GVE_ADMINQ_REGISTER_PAGE_LIST: {
+        u32 id = be32toh(cmd->register_page_list.page_list_id);
+        u32 n  = be32toh(cmd->register_page_list.num_pages);
+        u64 want = g_reg_pages + n;
+        if (want > g_reg_pages_peak)
+            g_reg_pages_peak = want;
+        if (g_desc_max_reg_pages && want > g_desc_max_reg_pages) {
+            cmd->status = htobe32(GVE_ADMINQ_COMMAND_ERROR_ABORTED);
+            return;                 /* refused: nothing registered */
+        }
+        g_qpl_pages[id & 63] = n;
+        g_reg_pages = want;
+        break;
+    }
+    case GVE_ADMINQ_UNREGISTER_PAGE_LIST: {
+        u32 id = be32toh(cmd->unregister_page_list.page_list_id);
+        g_reg_pages -= g_qpl_pages[id & 63];
+        g_qpl_pages[id & 63] = 0;
+        break;
+    }
     default:
-        break;   /* verify / cfg-resources / ptype / page-list / destroy */
+        break;   /* verify / cfg-resources / ptype / destroy */
     }
     if (op == g_adminq_fail_op)
         cmd->status = htobe32(GVE_ADMINQ_COMMAND_ERROR_ABORTED);
