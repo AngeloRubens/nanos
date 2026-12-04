@@ -591,7 +591,12 @@ static struct netif *g_life_netif;   /* captured by netif_add */
 
 void register_pci_driver(pci_probe p, pci_remove remove) { g_probe = p; }
 static int g_msix_avail = 64;             /* vectors pci_enable_msix reports */
-int  pci_enable_msix(pci_dev dev) { return g_msix_avail; }
+/* MSI-X "enabled" state, as the PCI function sees it: set by
+ * pci_enable_msix(), cleared by pci_disable_msix().  A setup that fails after
+ * enabling must leave it cleared, or the device keeps MSI-X on with no
+ * handlers behind it. */
+static boolean g_msix_enabled;
+int  pci_enable_msix(pci_dev dev) { g_msix_enabled = true; return g_msix_avail; }
 static int g_msix_setup_fail_after = -1;  /* >=0: fail that many calls in */
 static int g_msix_slots[2 * GVE_MAX_IO_QUEUES + 1];  /* slots requested */
 static int g_msix_nslots;
@@ -628,8 +633,9 @@ static void msix_state_reset(void)
     for (unsigned i = 0; i < sizeof(g_msix_configured) / sizeof(g_msix_configured[0]); i++)
         g_msix_configured[i] = false;
     g_msix_unbalanced_teardown = 0;
+    g_msix_enabled = false;
 }
-void pci_disable_msix(pci_dev dev) { }
+void pci_disable_msix(pci_dev dev) { g_msix_enabled = false; }
 void pci_bar_deinit(struct pci_bar *b) { }
 void pci_enable_io_and_memory(pci_dev dev) { }
 u16  pci_get_vendor(pci_dev dev) { return PCI_VENDOR_ID_GOOGLE; }
@@ -2228,6 +2234,8 @@ static void scenario_setup_failpaths(void)
     CHECK(!apply((netif_dev_setup)&b->ndev.setup, (tuple)0),
           "setup fails with too few MSI-X vectors");
     g_msix_avail = 64;
+    CHECK(!g_msix_enabled,
+          "MSI-X still enabled after setup gave up for lack of vectors");
 
     /* mgmt MSI-X setup fails (first pci_setup_msix call). */
     gve c = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
@@ -2240,6 +2248,7 @@ static void scenario_setup_failpaths(void)
     CHECK(g_msix_unbalanced_teardown == 0,
           "mgmt MSI-X failure tore down %d slot(s) never configured",
           g_msix_unbalanced_teardown);
+    CHECK(!g_msix_enabled, "MSI-X still enabled after a mgmt setup failure");
 
     /* RX MSI-X setup fails (mgmt ok, first RX slot fails -> teardown). */
     gve d = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
@@ -2258,6 +2267,7 @@ static void scenario_setup_failpaths(void)
     CHECK(g_msix_unbalanced_teardown == 0,
           "RX MSI-X failure tore down %d slot(s) that were never configured",
           g_msix_unbalanced_teardown);
+    CHECK(!g_msix_enabled, "MSI-X still enabled after an RX setup failure");
 
     /* queue setup fails after interrupts are up -> err_intr deinit path. */
     gve e = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
