@@ -208,23 +208,92 @@ static void set_cpu(u32 id) { the_cpu.id = id; }
 #endif
 
 /* Deferred work: run synchronously (single-threaded harness). */
-void async_apply(thunk t)    { apply(t); }
+/* Every thunk the driver schedules (runqueue or bottom half) is logged, so a
+ * scenario can assert what the driver asked to have run — the observer for
+ * "does X re-schedule itself" questions that a synchronous harness would
+ * otherwise hide behind recursion.  Slots are claimed atomically: the
+ * concurrency scenarios schedule from several threads. */
+#define SCHED_LOG_MAX 64
+static thunk g_sched_log[SCHED_LOG_MAX];
+static int g_sched_log_n;
+static void sched_log(thunk t)
+{
+    int i = __atomic_fetch_add(&g_sched_log_n, 1, __ATOMIC_RELAXED);
+    if (i < SCHED_LOG_MAX)
+        g_sched_log[i] = t;
+}
+static void sched_log_reset(void) { g_sched_log_n = 0; }
+static boolean sched_log_has(thunk t)
+{
+    int n = g_sched_log_n < SCHED_LOG_MAX ? g_sched_log_n : SCHED_LOG_MAX;
+    for (int i = 0; i < n; i++)
+        if (g_sched_log[i] == t)
+            return true;
+    return false;
+}
+
+/* Deferred thunks, in scheduling order (single-threaded scenarios only). */
+static thunk g_deferred_list[SCHED_LOG_MAX];
+static int g_deferred_n;
+static void defer_push(thunk t)
+{
+    if (g_deferred_n < SCHED_LOG_MAX)
+        g_deferred_list[g_deferred_n++] = t;
+}
+/* Run everything deferred so far, including what those runs defer in turn. */
+static void drain_deferred(void)
+{
+    for (int i = 0; i < g_deferred_n; i++)
+        apply(g_deferred_list[i]);
+    g_deferred_n = 0;
+}
+
+/* Runqueue work runs synchronously by default; g_defer_async defers it too
+ * (needed to observe a self-reschedule without it recursing into the run
+ * that scheduled it). */
+static int g_defer_async;
+void async_apply(thunk t)
+{
+    sched_log(t);
+    if (g_defer_async) {
+        defer_push(t);
+        return;
+    }
+    apply(t);
+}
 /* Bottom halves run synchronously by default.  g_defer_bh makes the harness
  * record the thunk instead of running it, so a scenario can inspect the
  * state a driver leaves behind AT THE MOMENT it schedules the BH — on real
  * nanos the BH runs later, on any CPU's runloop.  Needed to observe what the
- * watchdog does before its deferred reset erases the evidence. */
+ * watchdog does before its deferred reset erases the evidence.
+ * g_bh_hook, when set, runs first and lets a scenario model what another CPU
+ * does between the schedule and the BH (e.g. the reset it queued starting). */
 static int g_defer_bh;
 static thunk g_deferred_bh;
 static int g_deferred_bh_count;
+static void (*g_bh_hook)(thunk t);
 void async_apply_bh(thunk t)
 {
+    sched_log(t);
+    if (g_bh_hook)
+        g_bh_hook(t);
     if (g_defer_bh) {
         g_deferred_bh = t;
         g_deferred_bh_count++;
+        defer_push(t);
         return;
     }
     apply(t);
+}
+
+/* Forget everything scheduled so far (start of a scheduling-sensitive
+ * scenario). */
+static void sched_reset(void)
+{
+    sched_log_reset();
+    g_deferred_n = 0;
+    g_deferred_bh = 0;
+    g_deferred_bh_count = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -4066,6 +4135,85 @@ static void scenario_dqo_pending_cap(void)
     CHECK(pbufs_live == live_before, "no leak (pending cap)");
 }
 
+/* Scenario 78: an idle GQI TX queue whose completions the device has already
+ * posted must not be declared stuck.
+ *
+ * TX completion is polled: the event counter is only read by the next
+ * transmit (or a wakeup kick).  A burst that ends without a further transmit
+ * leaves every descriptor completed but un-retired, with its submit stamp
+ * still set — and once GVE_TX_WATCHDOG_MS has passed the watchdog counts
+ * those stamps as missing completions and resets the adapter, though nothing
+ * is wrong with the device.  The watchdog only kicks queues that are stopped;
+ * a running queue with in-flight work needs the same kick before its stamps
+ * are judged (ENA's watchdog is likewise fed by its TX-IRQ cleanup).
+ *
+ * Observers: wd_expired and the reset the watchdog schedules (held back with
+ * g_defer_bh so it cannot erase the queue state), and tx->tail, which only
+ * moves when the completions were actually cleaned up.  The cleanup budget
+ * is GVE_TX_CLEAN_BUDGET descriptors per run, so draining all 200 takes two
+ * ticks. */
+static void scenario_tx_idle_no_false_reset_gqi(void)
+{
+    rprintf("scenario_tx_idle_no_false_reset_gqi\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(0, 1);                    /* GQI-QPL, one queue */
+    gve_tx_queue tx = &a->tx[0];
+    const int N = 200;
+    struct pbuf *pk[200];
+    int live_before = pbufs_live;
+
+    for (int i = 0; i < N; i++) {
+        pk[i] = make_pkt(64);
+        a->ndev.n.linkoutput(&a->ndev.n, pk[i]);
+    }
+    CHECK(tx->head == (u32)N && tx->tail == 0,
+          "burst of %d packets in flight (head %d tail %d)", N,
+          (int)tx->head, (int)tx->tail);
+
+    /* The device completes everything; no further transmit follows. */
+    gqi_dev_tx_complete_all(a, tx);
+
+    /* ... and the stamps are older than the watchdog deadline. */
+    timestamp old = now(CLOCK_ID_MONOTONIC) -
+                    milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+    for (u32 s = tx->tail; s != tx->head; s++)
+        if (tx->tx_timestamps[s & tx->mask])
+            tx->tx_timestamps[s & tx->mask] = old;
+
+    u64 wd0 = a->dev_stats.wd_expired;
+    sched_reset();
+    g_defer_bh = 1;
+    a->next_monitored_tx_qid = 0;
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    g_defer_bh = 0;
+
+    CHECK(a->dev_stats.wd_expired == wd0,
+          "idle queue with %d completed-but-unretired packets counted as "
+          "stuck (wd_expired %d -> %d)", N, (int)wd0,
+          (int)a->dev_stats.wd_expired);
+    CHECK(g_deferred_bh_count == 0, "watchdog scheduled a reset (%d)",
+          g_deferred_bh_count);
+    CHECK(tx->tail > 0,
+          "watchdog never kicked the completed work of a running queue "
+          "(tail still %d)", (int)tx->tail);
+
+    /* a second tick finishes what the first run's budget left */
+    a->next_monitored_tx_qid = 0;
+    g_defer_bh = 1;
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    g_defer_bh = 0;
+    CHECK(a->dev_stats.wd_expired == wd0, "second tick: still no reset");
+    CHECK(tx->tail == tx->head,
+          "all completions retired after the second tick (tail %d head %d)",
+          (int)tx->tail, (int)tx->head);
+
+    drain_deferred();               /* runs the reset the old driver queued */
+    for (int i = 0; i < N; i++)
+        pbuf_free(pk[i]);
+    CHECK(pbufs_live == live_before, "no leak (idle gqi)");
+    total_processors = saved_tp;
+}
+
 int main(int argc, char **argv)
 {
     gh = init_process_runtime();
@@ -4145,6 +4293,7 @@ int main(int argc, char **argv)
     scenario_gqi_slot_clamp();
     scenario_dqo_qpl_sizing();
     scenario_dqo_pending_cap();
+    scenario_tx_idle_no_false_reset_gqi();
 #ifdef GVE_HARNESS_SMP
     scenario_conc_tx();
     scenario_conc_rx();
