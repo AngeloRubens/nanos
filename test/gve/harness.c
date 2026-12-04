@@ -4023,6 +4023,49 @@ static void scenario_dqo_qpl_sizing(void)
     total_processors = saved_tp;
 }
 
+/* Scenario 77: the number of DQO TX packets in flight is bounded by the
+ * completion ring.  Every packet produces one PKT completion and, every
+ * GVE_TX_MIN_RE_INTERVAL descriptors, a descriptor-report completion too, so
+ * the device can have at most (complq - complq / GVE_TX_MIN_RE_INTERVAL) / 2
+ * completions outstanding before the ring wraps onto unread entries (Linux
+ * gve_tx_dqo.c sizes num_pending_packets this way).  The driver's only bound
+ * today is descriptor-ring space, which admits more packets than that.
+ * Observer: the tag pool, i.e. how many packets are in flight at the moment
+ * the queue stops accepting. */
+static void scenario_dqo_pending_cap(void)
+{
+    rprintf("scenario_dqo_pending_cap\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+    int live_before = pbufs_live;
+
+    struct pbuf *kept[300];
+    int sent = 0;
+    while (tx->running && sent < 300) {
+        struct pbuf *p = make_pkt(64);
+        kept[sent++] = p;
+        gve_linkoutput_dqo(&adapter->ndev.n, p);
+    }
+    CHECK(!tx->running, "queue stopped under backpressure (sent %d)", sent);
+
+    u32 complq = (u32)tx->mask + 1;
+    u32 inflight = complq - (u32)(tx->tags_ntc - tx->tags_ntu);
+    u32 bound = (complq - complq / GVE_TX_MIN_RE_INTERVAL) / 2;
+    CHECK(inflight <= bound,
+          "%d packets in flight on a %d-entry completion ring, bound is %d",
+          (int)inflight, (int)complq, (int)bound);
+
+    /* balance the pbufs: retire everything, let the held packet through, and
+     * retire that too */
+    drain_tx_dqo_all(tx);
+    apply((thunk)&tx->enqueue_task);
+    drain_tx_dqo_all(tx);
+    for (int i = 0; i < sent; i++)
+        pbuf_free(kept[i]);
+    CHECK(pbufs_live == live_before, "no leak (pending cap)");
+}
+
 int main(int argc, char **argv)
 {
     gh = init_process_runtime();
@@ -4101,6 +4144,7 @@ int main(int argc, char **argv)
     scenario_watchdog_no_free();
     scenario_gqi_slot_clamp();
     scenario_dqo_qpl_sizing();
+    scenario_dqo_pending_cap();
 #ifdef GVE_HARNESS_SMP
     scenario_conc_tx();
     scenario_conc_rx();
