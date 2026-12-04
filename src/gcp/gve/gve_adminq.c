@@ -223,6 +223,16 @@ boolean gve_describe_device(gve adapter)
             adapter->tx_pages_per_qpl_dev = adapter->tx_pages_per_qpl;
         }
 
+        /* GQI: the RX descriptor ring and the data ring share one mask
+         * (rx_desc_cnt - 1), so the ring can never be larger than the number
+         * of data slots the device provides; DQO rings are sized by
+         * rx_queue_entries alone. */
+        if (!adapter->dqo && adapter->rx_data_slot_cnt &&
+            adapter->rx_desc_cnt > adapter->rx_data_slot_cnt) {
+            adapter->rx_desc_cnt     = adapter->rx_data_slot_cnt;
+            adapter->rx_desc_cnt_dev = adapter->rx_desc_cnt;
+        }
+
         sstring fmt =
             adapter->dqo ? (adapter->dqo_qpl ? ss("DQO-QPL") : ss("DQO-RDA")) :
             adapter->raw_addressing ? ss("GQI-RDA") : ss("GQI-QPL");
