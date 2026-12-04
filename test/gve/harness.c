@@ -97,6 +97,20 @@ static pthread_mutex_t g_heap_mtx = PTHREAD_MUTEX_INITIALIZER;
     }                                                                   \
 } while (0)
 
+/* True if the adapter finished bring-up (DEVICE_RUNNING).  A scenario that
+ * sends traffic must not do so on an adapter whose setup failed (queue
+ * arrays NULL); when it did not, this records the failure itself. */
+static boolean check_running(gve a, int line)
+{
+    checks++;
+    if ((a->flags >> GVE_FLAG_DEVICE_RUNNING) & 1)
+        return true;
+    failures++;
+    rprintf("  FAIL line %d: adapter setup did not complete\n", line);
+    return false;
+}
+#define CHECK_RUNNING(a) check_running((a), __LINE__)
+
 /* ------------------------------------------------------------------ */
 /* Kernel/heap glue                                                     */
 /* ------------------------------------------------------------------ */
@@ -3934,6 +3948,81 @@ static void scenario_gqi_slot_clamp(void)
     total_processors = saved_tp;
 }
 
+/* Bring up DQO-QPL (descriptor reporting NO TX pages) and send one packet;
+ * report whether the queue accepted it. */
+static boolean dqo_qpl_send_one(gve a, struct pbuf **kept)
+{
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    struct pbuf *p = make_pkt(100);
+    *kept = p;
+    a->ndev.n.linkoutput(&a->ndev.n, p);
+    return tx->tx_stats.cnt == 1;
+}
+
+/* Scenario 76: DQO-QPL sizing.  The TX bounce region must hold at least one
+ * slot per descriptor-ring tag even when the descriptor reports
+ * tx_pages_per_qpl == 0 (DQO devices carry their QPL sizing in the DQO_QPL
+ * option, not in the GQI descriptor field), otherwise no packet can ever be
+ * sent; and the total number of registered pages must respect
+ * max_registered_pages (the device refuses registrations beyond it, and the
+ * driver is expected to size its page lists to fit instead of finding out by
+ * failing).  Observers: the queue's qpl_num_slots, the TX packet counter, and
+ * the device model's record of the highest page total the driver ever asked
+ * for (counted even when the request is refused). */
+static void scenario_dqo_qpl_sizing(void)
+{
+    rprintf("scenario_dqo_qpl_sizing\n");
+    int saved_tp = total_processors;
+
+    /* (a) descriptor reports no TX pages. */
+    qpl_model_reset();
+    g_desc_tx_pages = 0;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_QPL, 1);
+    desc_model_reset();
+    CHECK(a->dqo && a->dqo_qpl, "negotiated DQO-QPL");
+    if (CHECK_RUNNING(a)) {
+        gve_tx_dqo_queue tx = &a->tx_dqo[0];
+        int live_before = pbufs_live;
+        CHECK(tx->qpl_num_slots >= a->tx_desc_cnt,
+              "TX QPL has %d bounce slots for %d descriptors; with "
+              "tx_pages_per_qpl == 0 the driver must size it itself",
+              (int)tx->qpl_num_slots, (int)a->tx_desc_cnt);
+        struct pbuf *p;
+        boolean sent = dqo_qpl_send_one(a, &p);
+        CHECK(sent, "packet accepted by the DQO-QPL TX queue (cnt %d, "
+              "queue_stop %d)", (int)tx->tx_stats.cnt,
+              (int)tx->tx_stats.queue_stop);
+        gve_teardown_queues(a);     /* releases anything the driver kept */
+        pbuf_free(p);
+        CHECK(pbufs_live == live_before, "no pbuf leak (a)");
+    }
+
+    /* (b) the device caps the registered pages below what the queue pair
+     * needs (2 KB buffers: 128 pages of TX bounce + 128 pages of RX). */
+    qpl_model_reset();
+    g_desc_tx_pages = 0;
+    g_desc_max_reg_pages = 100;
+    gve b = bring_up(GVE_DEV_OPT_ID_DQO_QPL, 1);
+    desc_model_reset();
+    CHECK(g_reg_pages_peak <= 100,
+          "driver asked the device to register %d pages in total, over the "
+          "device's max_registered_pages of 100", (int)g_reg_pages_peak);
+    if (CHECK_RUNNING(b)) {
+        gve_tx_dqo_queue tx = &b->tx_dqo[0];
+        int live_before = pbufs_live;
+        struct pbuf *p;
+        boolean sent = dqo_qpl_send_one(b, &p);
+        CHECK(sent, "packet accepted when the page limit shrinks the QPLs "
+              "(cnt %d)", (int)tx->tx_stats.cnt);
+        gve_teardown_queues(b);
+        pbuf_free(p);
+        CHECK(pbufs_live == live_before, "no pbuf leak (b)");
+    }
+    qpl_model_reset();
+
+    total_processors = saved_tp;
+}
+
 int main(int argc, char **argv)
 {
     gh = init_process_runtime();
@@ -4011,6 +4100,7 @@ int main(int argc, char **argv)
     scenario_rx_teardown_stack_ref();
     scenario_watchdog_no_free();
     scenario_gqi_slot_clamp();
+    scenario_dqo_qpl_sizing();
 #ifdef GVE_HARNESS_SMP
     scenario_conc_tx();
     scenario_conc_rx();
