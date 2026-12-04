@@ -241,6 +241,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
          * Full round-trip = ceil(num_queues / GVE_TX_MONITORED_QUEUES) ticks. */
         u32 rot_budget = GVE_TX_MONITORED_QUEUES;
         u32 ri;
+        u32 kicked = 0;  /* queues already kicked this tick (<= 16 queues) */
         for (ri = adapter->next_monitored_tx_qid;
              ri < adapter->num_queues; ri++) {
             /* Re-check reset flags each iteration (same as the GQI loop):
@@ -252,6 +253,15 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                 return;
 
             gve_tx_dqo_queue tx = &adapter->tx_dqo[ri];
+            /* TX completion is polled: a running queue with work in flight
+             * but no further transmit never reads its completions, so its
+             * submit/miss stamps age until they look like a device stall.
+             * Run the cleanup before judging the stamps (the cleanup budget
+             * may need a second tick; the threshold absorbs the remainder). */
+            if (!tx->stuck && tx->running && tx->head != tx->desc_tail) {
+                kicked |= 1u << ri;
+                async_apply((thunk)&tx->enqueue_task);
+            }
             if (!tx->stuck) {
                 u32 missed_tx = 0;
                 /* tx_timestamps is per-tag (one stamp per packet, set at
@@ -336,8 +346,14 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
          * go on the runqueue (as in the ENA watchdog). */
         for (u32 i = 0; i < adapter->num_queues; i++) {
             gve_tx_dqo_queue tx = &adapter->tx_dqo[i];
-            if (tx->stuck || tx->running)
+            if (tx->stuck || (kicked & (1u << i)))
                 continue;
+            if (tx->running) {
+                /* in-flight work needs its completions read (see above) */
+                if (tx->head != tx->desc_tail)
+                    async_apply((thunk)&tx->enqueue_task);
+                continue;
+            }
             u32 free = (tx->mask + 1) - (tx->head - tx->desc_tail);
             if (free >= GVE_TX_RESUME_THRESH)
                 async_apply((thunk)&tx->enqueue_task);
@@ -360,6 +376,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
          * freed during teardown after ONGOING_RESET is set. */
         u32 rot_budget = GVE_TX_MONITORED_QUEUES;
         u32 ri;
+        u32 kicked = 0;  /* queues already kicked this tick (<= 16 queues) */
         for (ri = adapter->next_monitored_tx_qid;
              ri < adapter->num_queues; ri++) {
             read_barrier();
@@ -368,6 +385,12 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                 return;
 
             gve_tx_queue tx = &adapter->tx[ri];
+            /* Polled TX completion: read the completions of a running queue
+             * with work in flight before judging its stamps (see DQO). */
+            if (!tx->stuck && tx->running && tx->head != tx->tail) {
+                kicked |= 1u << ri;
+                async_apply((thunk)&tx->enqueue_task);
+            }
             if (!tx->stuck) {
                 u32 missed_tx = 0;
                 for (u32 s = tx->tail; s != tx->head; s++) {
@@ -414,8 +437,13 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
          * every tick.  Runqueue, not bhqueue: see the DQO loop above. */
         for (u32 i = 0; i < adapter->num_queues; i++) {
             gve_tx_queue tx = &adapter->tx[i];
-            if (tx->stuck || tx->running)
+            if (tx->stuck || (kicked & (1u << i)))
                 continue;
+            if (tx->running) {
+                if (tx->head != tx->tail)
+                    async_apply((thunk)&tx->enqueue_task);
+                continue;
+            }
             u32 hw_tail = be32toh(
                 adapter->event_counters[tx->event_counter_idx]);
             u32 free = adapter->tx_desc_cnt - (tx->head - hw_tail);
