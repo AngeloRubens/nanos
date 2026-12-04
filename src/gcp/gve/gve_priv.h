@@ -587,6 +587,7 @@ struct gve_stats_tx {
     u64 queue_wakeup;     /* times TX ring woken after stop */
     u64 missing_tx_comp;  /* packets past completion deadline */
     u64 doorbells;        /* doorbell writes issued */
+    u64 tx_dropped;       /* packets dropped (re-queue found the ring full) */
 };
 
 struct gve_stats_rx {
