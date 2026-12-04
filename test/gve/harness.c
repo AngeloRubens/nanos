@@ -1657,6 +1657,28 @@ static void scenario_negotiate_formats(void)
     a = negotiate(o_rss, 1);
     CHECK(a->rss_supported, "RSS_CONFIG option -> rss_supported");
     CHECK(!a->dqo && !a->raw_addressing, "RSS option alone keeps GQI-QPL");
+
+    /* Real devices attach data to their options (the DQO-QPL option carries
+     * the page counts, for one).  Every option above has a zero-length
+     * payload, which cannot tell a walk that steps over the payload from one
+     * that reads the next header from the wrong place.  The first option's
+     * payload is made to look like a DQO-QPL header, so a walk that does not
+     * skip it picks up a format the device never offered. */
+    u16 o_payload[] = { GVE_DEV_OPT_ID_GQI_RDA, GVE_DEV_OPT_ID_DQO_RDA,
+                        GVE_DEV_OPT_ID_RSS_CONFIG };
+    zero(g_desc_opt_data, sizeof(g_desc_opt_data));
+    g_desc_opt_len[0] = 8;
+    g_desc_opt_data[0][0] = 0x00;           /* option_id 0x0007 (DQO-QPL) */
+    g_desc_opt_data[0][1] = GVE_DEV_OPT_ID_DQO_QPL;
+    g_desc_opt_len[1] = 4;
+    g_desc_opt_data[1][0] = 0xff;
+    a = negotiate(o_payload, 3);
+    desc_model_reset();
+    CHECK(a->dqo && !a->dqo_qpl,
+          "DQO-RDA found behind a payload-carrying option, and the payload "
+          "was not parsed as an option of its own");
+    CHECK(a->rss_supported,
+          "RSS option found behind two payload-carrying options");
 }
 
 /* Scenario 20: queue-count negotiation and the dev_max==0 fallback. */
@@ -2106,6 +2128,28 @@ static void scenario_gqi_watchdog(void)
     u64 wd0 = adapter->dev_stats.wd_expired;
     apply((timer_handler)&adapter->watchdog_task, (u64)0, (u64)1);
     CHECK(adapter->dev_stats.wd_expired == wd0, "healthy GQI watchdog: no reset");
+
+    /* The tick above scanned an empty TX queue, so it could not have gone
+     * wrong.  Repeat it with a packet in flight whose stamp is recent: the
+     * scan must look at it (stamp still set) and leave it alone. */
+    gve_tx_queue gtx = &adapter->tx[0];
+    int live_before = pbufs_live;
+    struct pbuf *gp = make_pkt(64);
+    adapter->ndev.n.linkoutput(&adapter->ndev.n, gp);
+    CHECK(gtx->head == 1 && gtx->tx_timestamps[0] != 0,
+          "a packet is in flight with a submit stamp");
+    adapter->next_monitored_tx_qid = 0;
+    apply((timer_handler)&adapter->watchdog_task, (u64)0, (u64)1);
+    CHECK(adapter->dev_stats.wd_expired == wd0 && !gtx->stuck,
+          "in-flight packet within the deadline is not stuck");
+    CHECK(gtx->tx_timestamps[0] != 0 && gtx->tail == 0,
+          "the healthy tick left the in-flight packet untouched");
+    gqi_dev_tx_complete_all(adapter, gtx);
+    run_tx_gqi_cleanup(gtx);
+    CHECK(gtx->tail == gtx->head && gtx->tx_timestamps[0] == 0,
+          "completion retires the packet and clears its stamp");
+    pbuf_free(gp);
+    CHECK(pbufs_live == live_before, "no leak (gqi watchdog)");
 
     /* GQI RX interrupt trampoline: marks first_interrupt, runs the service. */
     adapter->rx[0].first_interrupt = false;
