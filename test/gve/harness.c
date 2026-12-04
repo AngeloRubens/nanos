@@ -4349,6 +4349,38 @@ static void scenario_dqo_qpl_sizing(void)
     }
     qpl_model_reset();
 
+    /* (c) asymmetric rings must shrink independently: TX already at its
+     * minimum must not prevent RX from fitting the registered-page limit. */
+    g_desc_tx_entries = GVE_MIN_RING_SIZE;
+    g_desc_rx_entries = 256;
+    g_desc_max_reg_pages = 100;
+    gve c = bring_up(GVE_DEV_OPT_ID_DQO_QPL, 1);
+    desc_model_reset();
+    CHECK(g_reg_pages_peak <= 100, "asymmetric rings exceeded the page limit");
+    if (CHECK_RUNNING(c))
+        gve_teardown_queues(c);
+    qpl_model_reset();
+
+    /* (d) a device unable to fit even one minimum-size pair must fail
+     * before registering any pages, rather than submitting an excess QPL. */
+    g_desc_max_reg_pages = GVE_MIN_RING_SIZE - 1;
+    gve d = bring_up(GVE_DEV_OPT_ID_DQO_QPL, 1);
+    desc_model_reset();
+    CHECK(!(d->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)),
+          "setup accepted a page budget below one minimum queue pair");
+    CHECK(g_reg_pages_peak == 0, "impossible budget attempted page registration");
+    qpl_model_reset();
+
+    /* (e) page budgets are 64-bit: capping queue count must precede any
+     * narrowing conversion, even when the quotient is larger than u32. */
+    g_desc_max_reg_pages = ((u64)1 << 32) * GVE_MIN_RING_SIZE;
+    gve e = bring_up(GVE_DEV_OPT_ID_DQO_QPL, 4);
+    desc_model_reset();
+    CHECK(e->num_queues == 4, "large page budget truncated the queue count");
+    if (CHECK_RUNNING(e))
+        gve_teardown_queues(e);
+    qpl_model_reset();
+
     total_processors = saved_tp;
 }
 

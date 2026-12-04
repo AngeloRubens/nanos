@@ -124,22 +124,27 @@ static u32 gve_dqo_pair_pages(u32 tx_desc_cnt, u32 rx_desc_cnt)
  * working ring sizes (which the page counts follow) until one queue pair's
  * share fits, rather than finding out by a failed REGISTER_PAGE_LIST.
  */
-static void gve_dqo_qpl_fit(gve adapter)
+static boolean gve_dqo_qpl_fit(gve adapter)
 {
     if (!adapter->dqo_qpl)
-        return;
-    adapter->tx_pages_per_qpl = gve_dqo_tx_qpl_pages(adapter->tx_desc_cnt);
-    if (!adapter->max_registered_pages)
-        return;
-    u64 budget = adapter->max_registered_pages / adapter->num_queues;
-    while (gve_dqo_pair_pages(adapter->tx_desc_cnt, adapter->rx_desc_cnt) >
-               budget &&
-           adapter->tx_desc_cnt > GVE_MIN_RING_SIZE &&
-           adapter->rx_desc_cnt > GVE_MIN_RING_SIZE) {
-        adapter->tx_desc_cnt /= 2;
-        adapter->rx_desc_cnt /= 2;
-        adapter->tx_pages_per_qpl = gve_dqo_tx_qpl_pages(adapter->tx_desc_cnt);
+        return true;
+    if (adapter->max_registered_pages) {
+        u64 budget = adapter->max_registered_pages / adapter->num_queues;
+        while (gve_dqo_pair_pages(adapter->tx_desc_cnt, adapter->rx_desc_cnt) >
+               budget) {
+            if (adapter->tx_desc_cnt <= GVE_MIN_RING_SIZE &&
+                adapter->rx_desc_cnt <= GVE_MIN_RING_SIZE) {
+                msg_err("GVE: registered-page limit cannot fit minimum DQO rings");
+                return false;
+            }
+            if (adapter->tx_desc_cnt > GVE_MIN_RING_SIZE)
+                adapter->tx_desc_cnt /= 2;
+            if (adapter->rx_desc_cnt > GVE_MIN_RING_SIZE)
+                adapter->rx_desc_cnt /= 2;
+        }
     }
+    adapter->tx_pages_per_qpl = gve_dqo_tx_qpl_pages(adapter->tx_desc_cnt);
+    return true;
 }
 
 boolean gve_describe_device(gve adapter)
@@ -214,8 +219,8 @@ boolean gve_describe_device(gve adapter)
             adapter->raw_addressing = true;
         }   /* else: GQI-QPL fallback (all flags false) */
 
-        /* DQO-QPL carries its sizing in the DQO_QPL option, not in the GQI
-         * tx_pages_per_qpl descriptor field (which may be 0 there): one
+        /* DQO-QPL does not use the GQI tx_pages_per_qpl descriptor
+         * field (which may be 0 there): reserve one
          * GVE_DQO_BUF_SIZE bounce slot per TX descriptor.  RX pages are
          * derived from the ring in gve_create_rx_queue_dqo. */
         if (adapter->dqo_qpl) {
@@ -1215,7 +1220,7 @@ u32 gve_calc_num_queues(gve adapter, tuple config)
      * many pairs would not fit. */
     if (adapter->dqo_qpl && adapter->max_registered_pages) {
         u32 min_pair = gve_dqo_pair_pages(GVE_MIN_RING_SIZE, GVE_MIN_RING_SIZE);
-        nq = MIN(nq, (u32)MAX(adapter->max_registered_pages / min_pair, 1));
+        nq = (u32)MIN((u64)nq, MAX(adapter->max_registered_pages / min_pair, 1));
     }
 
     /* CPU constraint. */
@@ -1298,7 +1303,8 @@ boolean gve_setup_queues(gve adapter)
     adapter->rx_desc_cnt      = adapter->rx_desc_cnt_dev;
     adapter->tx_pages_per_qpl = adapter->tx_pages_per_qpl_dev;
     adapter->rx_data_slot_cnt = adapter->rx_data_slot_cnt_dev;
-    gve_dqo_qpl_fit(adapter);
+    if (!gve_dqo_qpl_fit(adapter))
+        return false;
 
     for (;;) {
         if (gve_try_setup_queues(adapter))
@@ -1316,7 +1322,8 @@ boolean gve_setup_queues(gve adapter)
         adapter->rx_desc_cnt      /= 2;
         adapter->tx_pages_per_qpl /= 2;
         adapter->rx_data_slot_cnt /= 2;
-        gve_dqo_qpl_fit(adapter);   /* DQO-QPL pages follow the rings */
+        if (!gve_dqo_qpl_fit(adapter))   /* DQO-QPL pages follow the rings */
+            return false;
         rprintf("GVE: ring alloc failed, retrying with "
                 "TX %u / RX %u slots\n",
                 adapter->tx_desc_cnt, adapter->rx_desc_cnt);
