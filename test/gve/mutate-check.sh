@@ -35,12 +35,20 @@ TX cleanup budget removed|gve_dqo.c|s/int budget = GVE_TX_CLEAN_BUDGET;/int budg
 MSI-X error path tears down unset slots|gve_main.c|s/for (u32 j = 0; j < i; j++)/for (u32 j = 0; j < nq; j++)/|scenario_setup_failpaths
 watchdog frees the pending pbuf unlocked|gve_main.c|s@/\* Do NOT release the packet or clear the tag state here:@if (tx->pending[mi]) { pbuf_free(tx->pending[mi]); tx->pending[mi] = NULL; } tx->miss_times[mi] = 0; /*@|scenario_watchdog_no_free
 RX teardown ignores buffers held by the stack|gve_adminq.c|s/held = true;/held = false;/|scenario_rx_teardown_stack_ref
+# ---- Mutations for scenarios that are RED until the matching driver fix
+# lands.  They cannot be specified against today's driver (the line they would
+# break does not exist yet), so they are disabled; when the fix is in, turn on
+# the entry and adjust the sed to the fix's actual text.  Each must make its
+# scenario fail again (the fix reverted in the smallest way):
+# N1 watchdog does not kick running queues with completed work|gve_main.c|s/<the fixed wakeup condition>/if (tx->stuck || tx->running)/|scenario_tx_idle_no_false_reset_gqi (and scenario_tx_idle_miss_reinject_dqo)
+# D3 RX service does not re-queue itself on an exhausted budget|gve_dqo.c|s/<the re-schedule of &rx->service after the budgeted passes>//|scenario_rx_budget
 "
 
 rm -f /tmp/gve_mutate_fail
 echo "===== gve mutation testing (each mutation MUST be caught) ====="
 echo "$MUTATIONS" | while IFS='|' read -r label file sed_expr scenario; do
     [ -z "$label" ] && continue
+    case "$label" in "#"*) continue ;; esac     # disabled / documentation line
     sed -i "$sed_expr" "$ROOT/$GVE/$file"
     make clean >/dev/null 2>&1
     out=$(make run 2>&1); rc=$?
