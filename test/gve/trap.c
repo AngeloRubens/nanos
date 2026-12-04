@@ -7,10 +7,21 @@
  *
  * Kept in its own translation unit because it needs <signal.h>, <setjmp.h>
  * and friends, which must not be mixed into harness.c with the nanos runtime
- * headers. */
+ * headers.  Also home of sleep_ms() for the same reason. */
 #include <setjmp.h>
 #include <signal.h>
 #include <stddef.h>
+#include <time.h>
+
+/* Sleep for ms milliseconds (the concurrency scenarios use it to hold a
+ * thread inside the driver while another one acts). */
+void sleep_ms(int ms)
+{
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
 
 static sigjmp_buf trap_env;
 static volatile sig_atomic_t trap_armed;

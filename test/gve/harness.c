@@ -167,17 +167,30 @@ static heap count_heap(void)
  * use-after-free is invisible to ASan here — this is the observer that makes
  * it visible. */
 #define REC_MAX_FREES 1024
-static struct { u64 addr; bytes len; } g_rec_frees[REC_MAX_FREES];
+/* tag: snapshot of g_rec_tag when the range was freed, so a scenario can
+ * record WHEN a free happened relative to something another thread was doing
+ * (the concurrency scenarios set it to "the service is inside the stack"). */
+static struct { u64 addr; bytes len; int tag; } g_rec_frees[REC_MAX_FREES];
 static int g_rec_nfrees;
-static u64 rechp_alloc(struct heap *h, bytes b) { return gh->alloc(gh, b); }
+static int g_rec_tag;
+static u64 rechp_alloc(struct heap *h, bytes b)
+{
+    HEAP_LOCK();
+    u64 a = gh->alloc(gh, b);
+    HEAP_UNLOCK();
+    return a;
+}
 static void rechp_dealloc(struct heap *h, u64 a, bytes b)
 {
+    HEAP_LOCK();
     if (g_rec_nfrees < REC_MAX_FREES) {
         g_rec_frees[g_rec_nfrees].addr = a;
         g_rec_frees[g_rec_nfrees].len  = b;
+        g_rec_frees[g_rec_nfrees].tag  = __atomic_load_n(&g_rec_tag, __ATOMIC_SEQ_CST);
         g_rec_nfrees++;
     }
     gh->dealloc(gh, a, b);
+    HEAP_UNLOCK();
 }
 static struct heap g_rechp;
 static heap record_heap(void)
@@ -400,6 +413,9 @@ void netif_set_link_down(struct netif *n) { n->flags &= ~NETIF_FLAG_LINK_UP; }
 u16  net_get_napi_id(u8 netif_num, u16 queue_idx) { return queue_idx + 1; }
 
 static int rx_delivered;        /* packets handed to net_if->input */
+/* Runs at the top of every input() call, i.e. while the RX service is inside
+ * the stack and still holding its service_lock. */
+static void (*g_input_hook)(struct pbuf *p);
 static int g_input_hold;        /* 1 = lwIP keeps the pbuf (models a held ref) */
 static int g_input_err;         /* 1 = input returns !=ERR_OK (driver frees) */
 static struct pbuf *g_last_input;  /* last pbuf handed to input (for inspection) */
@@ -407,6 +423,8 @@ static u16 g_last_input_totlen;    /* its tot_len, captured before any free */
 static u16 g_last_input_napi;      /* its napi_id, captured before any free */
 static err_t harness_input(struct pbuf *p, struct netif *inp)
 {
+    if (g_input_hook)
+        g_input_hook(p);
     rx_delivered++;
     g_last_input = p;
     g_last_input_totlen = p->tot_len;
@@ -3764,6 +3782,108 @@ static void scenario_conc_reset(void)
           "RESETTING cleared (single-flight reset completed)");
     (void)wd0;
 }
+/* Scenario C5: a reset must not tear down an RX queue whose service is still
+ * running on another CPU.
+ *
+ * The RX service holds rx->service_lock for its whole run, and a run can be
+ * long (it calls into the stack for every packet).  The reset's teardown
+ * clears NETIF_FLAG_UP — which a run already past its UP check does not see —
+ * and then frees the completion ring, buffer ring and pbuf table under it.
+ * The TX side takes ring_mtx for exactly this reason (gve_destroy_tx_queue*);
+ * the RX destroy takes nothing.
+ *
+ * Thread A runs the DQO RX service with the stack (g_input_hook) blocking for
+ * 100 ms on the first packet; thread B starts the reset once A is inside it.
+ * Observer: the recording heap stamps every range the teardown frees with
+ * "is the service still inside the stack" (g_rec_tag); the completion ring
+ * must be freed only after A has left. */
+int  trap_call(void (*fn)(void *), void *arg);
+void sleep_ms(int ms);
+
+static gve g_cr_adapter;
+static gve_rx_dqo_queue g_cr_rx;
+static int g_cr_first;          /* the hook fires once */
+static int g_cr_in_input;       /* set once A is blocked inside the stack */
+
+static void cr_input_hook(struct pbuf *p)
+{
+    (void)p;
+    if (!__atomic_exchange_n(&g_cr_first, 0, __ATOMIC_SEQ_CST))
+        return;
+    __atomic_store_n(&g_rec_tag, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_cr_in_input, 1, __ATOMIC_SEQ_CST);
+    sleep_ms(100);
+    __atomic_store_n(&g_rec_tag, 0, __ATOMIC_SEQ_CST);
+}
+
+static void *cr_service_thread(void *arg)
+{
+    (void)arg;
+    apply((thunk)&g_cr_rx->service);
+    return NULL;
+}
+
+static void *cr_reset_thread(void *arg)
+{
+    (void)arg;
+    /* bounded: if A never gets into the stack the checks below report it */
+    for (int i = 0; i < 5000 &&
+             !__atomic_load_n(&g_cr_in_input, __ATOMIC_SEQ_CST); i++)
+        sleep_ms(1);
+    gve_trigger_reset(g_cr_adapter);       /* runs the teardown inline */
+    return NULL;
+}
+
+static void scenario_conc_reset_rx(void)
+{
+    rprintf("scenario_conc_reset_rx\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_rx_dqo_queue rx = &a->rx_dqo[0];
+    g_cr_adapter = a;
+    g_cr_rx = rx;
+
+    /* one packet waiting in the completion ring of the freshly built queue */
+    rx_buf_cursor[0] = rx_compl_cursor[0] = 0;
+    rx_compl_gen[0] = 1;
+    dqo_dev_rx_complete(rx, 100, true, false);
+    void *ring = rx->compl_ring;
+    int delivered_before = rx_delivered;
+
+    g_rec_nfrees = 0;
+    g_rec_tag = 0;
+    g_cr_in_input = 0;
+    g_cr_first = 1;
+    a->contiguous = record_heap();
+    g_input_hook = cr_input_hook;
+
+    pthread_t ta, tb;
+    pthread_create(&ta, NULL, cr_service_thread, NULL);
+    pthread_create(&tb, NULL, cr_reset_thread, NULL);
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+
+    g_input_hook = NULL;
+    a->contiguous = gh;
+
+    CHECK(rx_delivered == delivered_before + 1,
+          "the packet was delivered once (%d)", rx_delivered - delivered_before);
+    boolean found = false;
+    int tag = -1;
+    for (int i = 0; i < g_rec_nfrees; i++)
+        if (g_rec_frees[i].addr == u64_from_pointer(ring)) {
+            found = true;
+            tag = g_rec_frees[i].tag;
+            break;
+        }
+    CHECK(g_cr_in_input, "the service reached the stack before the reset");
+    CHECK(found, "the reset freed the old completion ring");
+    CHECK(found && tag == 0,
+          "completion ring freed while the RX service was still running "
+          "inside the stack on another CPU");
+    CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+          "adapter is DEVICE_RUNNING after the reset");
+}
+
 #endif /* GVE_HARNESS_SMP */
 
 /* Scenario 65: ring-size sweep — every supported descriptor-ring size
@@ -4584,6 +4704,7 @@ int main(int argc, char **argv)
     scenario_conc_rx();
     scenario_conc_multiqueue();
     scenario_conc_reset();
+    scenario_conc_reset_rx();
 #endif
 
     rprintf("\n%d checks, %d failures\n", checks, failures);
