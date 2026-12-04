@@ -4214,6 +4214,68 @@ static void scenario_tx_idle_no_false_reset_gqi(void)
     total_processors = saved_tp;
 }
 
+/* Scenario 79: a DQO packet whose MISS completion was recorded and whose
+ * REINJECT the device has since posted, with no transmit afterwards to read
+ * it, must not be reported as a MISS that was never reinjected.
+ *
+ * The REINJECT is only consumed by the next cleanup, which runs from a
+ * transmit; on an idle queue the recorded miss_times[] stamp ages until the
+ * watchdog resets the adapter over a completion that is sitting unread in the
+ * ring.  Same cause and same fix as the GQI case above: kick the cleanup of a
+ * running queue with in-flight work before judging its stamps.
+ * Observers: wd_expired, the reset the watchdog schedules, and the tag state
+ * (seg_counts / miss_times / pending), which only clears when the REINJECT is
+ * actually consumed. */
+static void scenario_tx_idle_miss_reinject_dqo(void)
+{
+    rprintf("scenario_tx_idle_miss_reinject_dqo\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    int live_before = pbufs_live;
+
+    struct pbuf *p = make_pkt(100);
+    u16 tag = send_pkt(tx, a, p);
+    CHECK(tx->seg_counts[tag] == 2, "packet in flight under tag %d", tag);
+
+    /* The device MISSes the packet and a cleanup records it ... */
+    the_dev.tx_compl = tx->compl;
+    the_dev.tx_compl_mask = tx->mask;
+    the_dev.tx_compl_tail = tx->compl_head;
+    the_dev.tx_compl_gen = tx->expected_gen;
+    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_MISS);
+    run_cleanup(tx);
+    CHECK(tx->miss_times[tag] != 0, "miss recorded for tag %d", tag);
+
+    /* ... then posts the REINJECT.  No transmit follows, so nothing reads it. */
+    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_REINJECT);
+    tx->miss_times[tag] = now(CLOCK_ID_MONOTONIC) -
+                          milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+
+    u64 wd0 = a->dev_stats.wd_expired;
+    sched_reset();
+    g_defer_bh = 1;
+    a->next_monitored_tx_qid = 0;
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    g_defer_bh = 0;
+
+    CHECK(a->dev_stats.wd_expired == wd0,
+          "miss whose REINJECT is already in the ring counted as never "
+          "reinjected (wd_expired %d -> %d)", (int)wd0,
+          (int)a->dev_stats.wd_expired);
+    CHECK(g_deferred_bh_count == 0, "watchdog scheduled a reset (%d)",
+          g_deferred_bh_count);
+    CHECK(tx->miss_times[tag] == 0,
+          "REINJECT was never consumed: miss_times[%d] still set", tag);
+    CHECK(tx->seg_counts[tag] == 0,
+          "REINJECT was never consumed: tag %d still in flight", tag);
+
+    drain_deferred();
+    pbuf_free(p);
+    CHECK(pbufs_live == live_before, "no leak (idle dqo miss)");
+    total_processors = saved_tp;
+}
+
 int main(int argc, char **argv)
 {
     gh = init_process_runtime();
@@ -4294,6 +4356,7 @@ int main(int argc, char **argv)
     scenario_dqo_qpl_sizing();
     scenario_dqo_pending_cap();
     scenario_tx_idle_no_false_reset_gqi();
+    scenario_tx_idle_miss_reinject_dqo();
 #ifdef GVE_HARNESS_SMP
     scenario_conc_tx();
     scenario_conc_rx();
