@@ -2408,13 +2408,30 @@ static void scenario_watchdog_branches(void)
      * the deadline frees the held pbuf and resets. */
     gve d = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     gve_tx_dqo_queue dtx = &d->tx_dqo[0];
-    dtx->pending[3] = make_pkt(100);
-    dtx->miss_times[3] = old;
+    /* A real packet whose MISS the device really posted (an earlier revision
+     * stamped a tag nothing had ever sent, which no completion path could
+     * have produced). */
+    struct pbuf *dp = make_pkt(100);
+    u16 dtag = send_pkt(dtx, d, dp);
+    the_dev.tx_compl = dtx->compl;
+    the_dev.tx_compl_mask = dtx->mask;
+    the_dev.tx_compl_tail = dtx->compl_head;
+    the_dev.tx_compl_gen = dtx->expected_gen;
+    dqo_dev_complete_pkt(&the_dev, dtag, GVE_DQO_COMPL_TYPE_MISS);
+    run_cleanup(dtx);
+    CHECK(dtx->miss_times[dtag] != 0 && dtx->pending[dtag] == dp,
+          "the MISS was recorded against the in-flight packet");
+    dtx->miss_times[dtag] = old;
     u64 dwd0 = d->dev_stats.wd_expired;
     d->next_monitored_tx_qid = 0;
     apply((timer_handler)&d->watchdog_task, (u64)0, (u64)1);
     CHECK(d->dev_stats.wd_expired == dwd0 + 1, "DQO miss timeout -> reset");
-    CHECK(dtx->miss_times[3] == 0, "DQO watchdog cleared the timed-out miss");
+    CHECK(dtx->miss_times[dtag] == 0 && dtx->seg_counts[dtag] == 0,
+          "the reset left no miss state behind");
+    CHECK(dp->ref == 1,
+          "the reset released the driver's reference on the missed packet "
+          "(ref %d)", (int)dp->ref);
+    pbuf_free(dp);
 
     /* DQO no-interrupt: ticking past GVE_MAX_NO_INTERRUPT_ITERATIONS with a
      * non-empty CQ and no first_interrupt triggers a reset (and recovers). */
