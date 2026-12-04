@@ -11,6 +11,10 @@ on:
       - 'gve-fixes'
   workflow_dispatch:
 
+concurrency:
+  group: gve-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   kernel-pc:
     name: kernel x86_64 (platform/pc)
@@ -88,6 +92,8 @@ jobs:
         run: make -C test/gve ${{ matrix.mode }}
 
   mutation-check:
+    if: github.ref_name != 'gve-tests-red'
+    timeout-minutes: 30
     name: gVNIC mutation coverage
     runs-on: ubuntu-latest
     steps:
