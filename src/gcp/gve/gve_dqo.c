@@ -184,6 +184,18 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
     if (tx->tags_ntc == tx->tags_ntu)
         return false;
 
+    /* Bound the packets in flight by the completion ring: each packet yields
+     * a PKT completion and every GVE_TX_MIN_RE_INTERVAL descriptors a DESC
+     * completion too, so more than (complq - complq / GVE_TX_MIN_RE_INTERVAL)
+     * / 2 pending packets could wrap the ring onto unread entries (Linux
+     * gve_tx_dqo.c sizes num_pending_packets the same way). */
+    {
+        u32 complq   = (u32)tx->mask + 1;
+        u32 inflight = complq - (u32)(tx->tags_ntc - tx->tags_ntu);
+        if (inflight >= (complq - complq / GVE_TX_MIN_RE_INTERVAL) / 2)
+            return false;
+    }
+
     /* DQO-QPL: the payload is bounce-copied into the registered QPL, one
      * GVE_DQO_BUF_SIZE slot per segment.  Check there are free slots. */
     if (qpl && tx->qpl_free_slots < (u32)seg_count)
