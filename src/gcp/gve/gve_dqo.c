@@ -479,6 +479,7 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
     if (!(net_if->flags & NETIF_FLAG_UP))
         goto out;
     gve_debug("DQO RX service compl_head %d", rx->compl_head);
+    boolean exhausted = true;   /* cleared when a pass finds the ring empty */
 
     for (int iter = 0; iter < GVE_CLEAN_BUDGET; iter++) {
         boolean no_more = false;
@@ -612,8 +613,10 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
         /* Post new buffer descriptors after each budget pass so the device
          * always has free buffers — avoids RX starvation under high load. */
         gve_rx_dqo_fill(rx);
-        if (no_more)
+        if (no_more) {
+            exhausted = false;
             break;
+        }
     }
 
     if (!irq_acked) {
@@ -629,6 +632,13 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
         memory_barrier();
         goto begin;
     }
+    /* The last pass ran out of budget with completions still pending: the
+     * interrupt was re-armed before that pass, so the device will not fire
+     * again for work that was already there.  Queue another run (bhqueue,
+     * as the IRQ handler does) instead of waiting for unrelated traffic or
+     * the watchdog. */
+    if (exhausted)
+        async_apply_bh((thunk)&rx->service);
   out:
     spin_unlock(&rx->service_lock);
 }

@@ -358,6 +358,7 @@ closure_func_basic(thunk, void, gve_rx_service)
     if (!(net_if->flags & NETIF_FLAG_UP))
         goto out;
     gve_debug("GQI RX service tail %d", rx->tail);
+    boolean exhausted = true;   /* cleared when a pass catches up */
 
     for (int iter = 0; iter < GVE_CLEAN_BUDGET; iter++) {
         int budget = GVE_RX_BUDGET;
@@ -474,8 +475,10 @@ closure_func_basic(thunk, void, gve_rx_service)
         }
         if (rx->head - rx->tail <= (rx->mask + 1) / 2)
             gve_rx_fill(rx);
-        if (rx->tail == tail)
+        if (rx->tail == tail) {
+            exhausted = false;
             break;  /* caught up before budget — no more work */
+        }
     }
     if (!irq_acked) {
         pci_bar_write_4(&adapter->db_bar,
@@ -485,6 +488,13 @@ closure_func_basic(thunk, void, gve_rx_service)
         memory_barrier();
         goto begin;
     }
+    /* The last pass ran out of budget with completions still pending: the
+     * interrupt was re-armed before that pass, so the device will not fire
+     * again for work that was already there.  Queue another run (bhqueue,
+     * as the IRQ handler does) instead of waiting for unrelated traffic or
+     * the watchdog. */
+    if (exhausted)
+        async_apply_bh((thunk)&rx->service);
   out:
     spin_unlock(&rx->service_lock);
 }
