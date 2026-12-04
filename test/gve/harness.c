@@ -4393,6 +4393,78 @@ static void scenario_watchdog_gqi_trigger_then_wakeup(void)
     total_processors = saved_tp;
 }
 
+/* Scenario 81: a packet the drain dequeued but could not write must not lose
+ * its reference when the ring cannot take it back.
+ *
+ * The drain dequeues a packet, finds no room in the hardware ring and
+ * enqueues it again — but the software ring (br) is a shared multi-producer
+ * queue: other CPUs keep calling linkoutput, so by the time the drain
+ * re-queues, the slot it just freed may be gone and enqueue() returns false.
+ * The return value is ignored, so the packet (and the reference linkoutput
+ * took for the queue) is simply lost.
+ * Observer: g_dequeue_hook refills the ring between the dequeue and the
+ * re-queue, and the pbuf count shows whether the reference was released. */
+void (*g_dequeue_hook)(queue q);
+static struct pbuf *g_g1_filler;
+static void g1_fill_hook(queue q)
+{
+    g_dequeue_hook = NULL;                 /* one shot */
+    for (;;) {                             /* other CPUs fill the ring */
+        pbuf_ref(g_g1_filler);
+        if (!enqueue(q, g_g1_filler)) {
+            pbuf_free(g_g1_filler);
+            break;
+        }
+    }
+}
+
+static void g1_variant(u16 opt, boolean dqo, sstring what)
+{
+    int saved_tp = total_processors;
+    gve a = bring_up(opt, 1);
+    int live_before = pbufs_live;
+    g_g1_filler = make_pkt(8);
+    struct pbuf *p = make_pkt(64);
+
+    u32 saved;
+    if (dqo) {
+        gve_tx_dqo_queue tx = &a->tx_dqo[0];
+        saved = tx->tags_ntu;
+        tx->tags_ntu = tx->tags_ntc;       /* no free completion tag */
+        g_dequeue_hook = g1_fill_hook;
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        g_dequeue_hook = NULL;
+        CHECK(!tx->running && tx->tx_stats.cnt == 0,
+              "%s: the write failed and the queue stopped", what);
+        tx->tags_ntu = saved;
+    } else {
+        gve_tx_queue tx = &a->tx[0];
+        saved = tx->head;
+        tx->head = tx->tail + a->tx_desc_cnt;   /* hardware ring full */
+        g_dequeue_hook = g1_fill_hook;
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        g_dequeue_hook = NULL;
+        CHECK(!tx->running && tx->tx_stats.cnt == 0,
+              "%s: the write failed and the queue stopped", what);
+        tx->head = saved;
+    }
+
+    gve_teardown_queues(a);                /* frees the refilled ring */
+    pbuf_free(p);                          /* the stack's own reference */
+    pbuf_free(g_g1_filler);
+    CHECK(pbufs_live == live_before,
+          "%s: pbuf leaked when the re-queue after a failed write found the "
+          "ring full (%d live, expected %d)", what, pbufs_live, live_before);
+    total_processors = saved_tp;
+}
+
+static void scenario_tx_requeue_full(void)
+{
+    rprintf("scenario_tx_requeue_full\n");
+    g1_variant(GVE_DEV_OPT_ID_DQO_RDA, true, ss("DQO-RDA"));
+    g1_variant(GVE_DEV_OPT_ID_GQI_RDA, false, ss("GQI-RDA"));
+}
+
 int main(int argc, char **argv)
 {
     gh = init_process_runtime();
@@ -4475,6 +4547,7 @@ int main(int argc, char **argv)
     scenario_tx_idle_no_false_reset_gqi();
     scenario_tx_idle_miss_reinject_dqo();
     scenario_watchdog_gqi_trigger_then_wakeup();
+    scenario_tx_requeue_full();
 #ifdef GVE_HARNESS_SMP
     scenario_conc_tx();
     scenario_conc_rx();
