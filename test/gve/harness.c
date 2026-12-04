@@ -3890,13 +3890,49 @@ static void scenario_rx_budget(void)
     for (int i = 0; i < N; i++)
         dqo_dev_rx_complete(rx, 100, true, false);
 
+    /* Defer everything the service schedules: a driver that re-queues itself
+     * must not recurse into the run that queued it, and the log then shows
+     * exactly what it asked for. */
+    sched_reset();
+    g_defer_bh = 1;
+    g_defer_async = 1;
     run_rx_service(rx);
+    g_defer_bh = 0;
+    g_defer_async = 0;
     CHECK(rx->compl_head == (u32)per_call,
           "one service call bounded to %d completions (got %u)",
           per_call, rx->compl_head);
-    run_rx_service(rx);
-    CHECK(rx->compl_head == (u32)N, "a second call drains the rest (%u)",
+    /* The run ended with its budget spent and completions still in the ring:
+     * the interrupt was re-armed before the last pass, so the device will not
+     * fire again for work that was already there.  The service has to queue
+     * itself, otherwise the remainder waits for unrelated traffic or the
+     * watchdog (a stall the old version of this scenario encoded by calling
+     * the service a second time by hand). */
+    CHECK(sched_log_has((thunk)&rx->service),
+          "budget exhausted with %d completions left but the service did "
+          "not re-schedule itself", N - (int)rx->compl_head);
+    /* the re-scheduled run (or, for a driver that did not queue one, a
+     * manual one) finishes the rest */
+    drain_deferred();
+    if (rx->compl_head != (u32)N)
+        run_rx_service(rx);
+    CHECK(rx->compl_head == (u32)N, "the next run drains the rest (%u)",
           rx->compl_head);
+
+    /* A run that finishes inside its budget must NOT queue itself. */
+    for (int i = 0; i < 10; i++)
+        dqo_dev_rx_complete(rx, 100, true, false);
+    sched_reset();
+    g_defer_bh = 1;
+    g_defer_async = 1;
+    run_rx_service(rx);
+    g_defer_bh = 0;
+    g_defer_async = 0;
+    CHECK(rx->compl_head == (u32)N + 10, "short backlog fully drained (%u)",
+          rx->compl_head);
+    CHECK(!sched_log_has((thunk)&rx->service),
+          "service re-scheduled itself with nothing left to do");
+    drain_deferred();
     free_rx_dqo(rx);
 }
 
