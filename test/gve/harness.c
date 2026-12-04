@@ -3001,12 +3001,19 @@ static void scenario_teardown_held(void)
         struct pbuf *q = make_pkt(64); pbuf_ref(q);
         enqueue(tx->br, q);                          /* undrained -> freed */
         struct pbuf *p = make_pkt(100);
-        adapter->ndev.n.linkoutput(&adapter->ndev.n, p);  /* pending[0] = p */
+        adapter->ndev.n.linkoutput(&adapter->ndev.n, p);  /* q then p are sent */
+        /* Both packets really are in the hardware ring now (the earlier
+         * revision of this scenario sent nothing at all and still passed). */
+        CHECK(tx->pending[0] == q && tx->pending[1] == p,
+              "q and p are in flight before teardown");
         rx->ctx_head = make_pkt(200);                /* partial chain */
         rx->pbufs[0].ref++;                          /* still-held warning */
         gve_teardown_queues(adapter);
         CHECK(tx->br == NULL && tx->q_res == NULL, "GQI-RDA TX torn down");
         CHECK(rx->q_res == NULL, "GQI-RDA RX torn down");
+        CHECK(q->ref == 1 && p->ref == 1,
+              "teardown released the driver's reference on every in-flight "
+              "packet (q %d, p %d)", (int)q->ref, (int)p->ref);
         pbuf_free(q);
         pbuf_free(p);
     }
@@ -3029,12 +3036,16 @@ static void scenario_teardown_held(void)
         struct pbuf *q = make_pkt(64); pbuf_ref(q);
         enqueue(tx->br, q);
         struct pbuf *p = make_pkt(100);
-        send_pkt(tx, adapter, p);                    /* leaves pending[tag] */
+        u16 ptag = send_pkt(tx, adapter, p);         /* leaves pending[tag] */
+        CHECK(tx->pending[ptag] == p, "p is in flight before teardown");
         gve_rx_dqo_fill(rx);                         /* post RX pbufs */
         rx->ctx_head = make_pkt(200);
         gve_teardown_queues(adapter);
         CHECK(tx->br == NULL && tx->q_res == NULL, "DQO-RDA TX torn down");
         CHECK(rx->q_res == NULL && rx->pbufs == NULL, "DQO-RDA RX torn down");
+        CHECK(q->ref == 1 && p->ref == 1,
+              "teardown released the driver's reference on every in-flight "
+              "packet (q %d, p %d)", (int)q->ref, (int)p->ref);
         pbuf_free(q);
         pbuf_free(p);
     }
