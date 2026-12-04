@@ -3905,6 +3905,35 @@ static void scenario_msix_layout(void)
     total_processors = saved_tp;
 }
 
+/* Scenario 75: the GQI RX completion ring and the data ring are both indexed
+ * with rx->mask (= rx_desc_cnt - 1).  A device that reports fewer data slots
+ * (rx_pages_per_qpl) than ring entries (rx_queue_entries) would have the
+ * driver index rx->data out of bounds, so the ring size must be clamped to
+ * the slot count at describe time.  The observer is the negotiated size and
+ * the mask the queue is actually built with. */
+static void scenario_gqi_slot_clamp(void)
+{
+    rprintf("scenario_gqi_slot_clamp\n");
+    int saved_tp = total_processors;
+
+    g_desc_rx_entries = 256;
+    g_desc_rx_pages = 128;
+    gve a = bring_up(0, 1);                    /* GQI-QPL */
+    desc_model_reset();
+
+    CHECK(!a->dqo && !a->raw_addressing, "GQI-QPL adapter");
+    CHECK(a->rx_data_slot_cnt == 128, "device slot count is 128 (got %d)",
+          a->rx_data_slot_cnt);
+    CHECK(a->rx_desc_cnt == 128,
+          "rx_desc_cnt (%d) must be clamped to the 128 data slots the device "
+          "reported, or rx->data is indexed out of bounds", a->rx_desc_cnt);
+    CHECK(a->rx[0].mask == 127,
+          "RX ring mask is %d, ring would address past the 128-entry data ring",
+          a->rx[0].mask);
+
+    total_processors = saved_tp;
+}
+
 int main(int argc, char **argv)
 {
     gh = init_process_runtime();
@@ -3981,6 +4010,7 @@ int main(int argc, char **argv)
     scenario_msix_layout();
     scenario_rx_teardown_stack_ref();
     scenario_watchdog_no_free();
+    scenario_gqi_slot_clamp();
 #ifdef GVE_HARNESS_SMP
     scenario_conc_tx();
     scenario_conc_rx();
