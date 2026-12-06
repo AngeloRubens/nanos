@@ -4000,6 +4000,36 @@ static void scenario_conc_reset_rx(void)
           "adapter is DEVICE_RUNNING after the reset");
 }
 
+
+/* Review check (round 3): a link event that finds global_lock held by the
+ * other link task (a down/up flap serviced on two CPUs) must still be
+ * applied once the lock is free: the final link state must follow the
+ * device's last report. */
+static void scenario_r3_link_event_not_lost(void)
+{
+    rprintf("scenario_r3_link_event_not_lost\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    struct netif *nif = &a->ndev.n;
+    nif->flags |= NETIF_FLAG_LINK_UP;
+    sched_reset();
+    g_defer_bh = 1;
+    g_defer_async = 1;
+    /* CPU 1: the link-down task is inside its critical section. */
+    spin_lock(&a->global_lock);
+    nif->flags &= ~NETIF_FLAG_LINK_UP;
+    /* CPU 2: the device reports link up again and its task runs now. */
+    apply((thunk)&a->link_up_task);
+    /* CPU 1 leaves the critical section. */
+    spin_unlock(&a->global_lock);
+    g_defer_async = 0;
+    g_defer_bh = 0;
+    drain_deferred();
+    CHECK(nif->flags & NETIF_FLAG_LINK_UP,
+          "link-up event that met the link-down task's lock was lost: link "
+          "left down while the device reports up");
+    sched_reset();
+}
+
 #endif /* GVE_HARNESS_SMP */
 
 /* Scenario 65: ring-size sweep — every supported descriptor-ring size
@@ -5024,6 +5054,7 @@ int main(int argc, char **argv)
     scenario_conc_multiqueue();
     scenario_conc_reset();
     scenario_conc_reset_rx();
+    scenario_r3_link_event_not_lost();
 #endif
     }
 
