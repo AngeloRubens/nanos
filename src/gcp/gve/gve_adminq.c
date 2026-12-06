@@ -1152,8 +1152,6 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
     cmd->destroy_rx_queue.queue_id = htobe32(index);
     gve_adminq_execute_cmd(adapter, cmd);
 
-    /* Exclude an RX service pass before freeing any ring or buffer memory. */
-    spin_lock(&rx->service_lock);
 
     /* Free a partially-assembled multi-buffer packet, if any. */
     if (rx->ctx_head) {
@@ -1189,7 +1187,6 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
                         adapter->num_queues + index);
         rx->qpl_base = NULL;
     }
-    spin_unlock(&rx->service_lock);
 }
 
 /* ------------------------------------------------------------------ */
