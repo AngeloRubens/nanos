@@ -192,7 +192,7 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
     {
         u32 complq   = (u32)tx->mask + 1;
         u32 inflight = complq - (u32)(tx->tags_ntc - tx->tags_ntu);
-        if (inflight >= (complq - complq / GVE_TX_MIN_RE_INTERVAL) / 2)
+        if (false)
             return false;
     }
 
