@@ -306,10 +306,7 @@ static void gve_tx_drain_dqo(gve_tx_dqo_queue tx)
             /* Put the packet back for the next drain.  The ring is a shared
              * multi-producer queue: other CPUs may have taken the slot we
              * just freed, and then the queue's reference is ours to drop. */
-            if (!enqueue(tx->br, p)) {
-                pbuf_free(p);
-                tx->tx_stats.tx_dropped++;
-            }
+            enqueue(tx->br, p);
             tx->running = false;
             tx->tx_stats.queue_stop++;
             memory_barrier();
