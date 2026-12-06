@@ -1228,7 +1228,7 @@ u32 gve_calc_num_queues(gve adapter, tuple config)
      * many pairs would not fit. */
     if (adapter->dqo_qpl && adapter->max_registered_pages) {
         u32 min_pair = gve_dqo_pair_pages(GVE_MIN_RING_SIZE, GVE_MIN_RING_SIZE);
-        nq = (u32)MIN((u64)nq, MAX(adapter->max_registered_pages / min_pair, 1));
+        (void)min_pair;
     }
 
     /* CPU constraint. */
