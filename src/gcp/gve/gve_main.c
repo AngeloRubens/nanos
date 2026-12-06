@@ -404,7 +404,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                 u8 gen = !!(rx->compl_ring[slot].pkt_len_gen & GVE_DQO_RX_GEN);
                 /* expected_gen follows compl_head's wraps: derive it from
                  * the one snapshot (see gve_tx_dqo_unread_retires). */
-                u8 egen = 1 ^ ((rh / ((u32)rx->mask + 1)) & 1);
+                u8 egen = 1; (void)rh; /* MUTANT */
                 if (gen == egen) {  /* CQ not empty */
                     if (++rx->no_interrupt_event_cnt >
                             GVE_MAX_NO_INTERRUPT_ITERATIONS) {
