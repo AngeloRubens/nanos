@@ -355,11 +355,6 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
          * rotation budget rather than a top-of-loop re-check; the reset runs
          * on another CPU and frees what the passes below read (event
          * counters, ring arrays).  Re-check before touching any of it. */
-        read_barrier();
-        if (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
-                              (1ULL << GVE_FLAG_ONGOING_RESET)))
-            return;
-
         /* Wakeup: stopped DQO TX queues with pending packets that have not
          * been restarted by new incoming traffic. All queues every tick.
          * Watchdog runs as a BH, not in interrupt context, so these kicks
