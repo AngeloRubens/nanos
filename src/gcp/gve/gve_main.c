@@ -427,7 +427,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
         read_barrier();
         if (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
                               (1ULL << GVE_FLAG_ONGOING_RESET)))
-            return;
+            (void)0;
 
         /* Wakeup: stopped DQO TX queues with pending packets that have not
          * been restarted by new incoming traffic. All queues every tick.
@@ -546,7 +546,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
         read_barrier();
         if (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
                               (1ULL << GVE_FLAG_ONGOING_RESET)))
-            return;
+            (void)0;
 
         /* Wakeup: stopped GQI TX queues with pending packets. All queues
          * every tick.  Runqueue, not bhqueue: see the DQO loop above. */
