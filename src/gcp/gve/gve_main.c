@@ -272,7 +272,7 @@ static u32 gve_tx_dqo_unread_retires(gve_tx_dqo_queue tx, int tag,
                     n++;
             }
         }
-        if (!((h + 1) & tx->mask))
+        if (0 && !((h + 1) & tx->mask))
             gen ^= 1;
     }
     return n;
