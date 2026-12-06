@@ -320,7 +320,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
             /* TX completion is polled: a queue with work in flight but no
              * further transmit never reads its completions, whether it is
              * running or stopped.  Schedule the cleanup. */
-            if (!tx->stuck && tx->head != tx->desc_tail) {
+            if (!tx->stuck && tx->running && tx->head != tx->desc_tail) {
                 kicked |= 1u << ri;
                 async_apply((thunk)&tx->enqueue_task);
             }
