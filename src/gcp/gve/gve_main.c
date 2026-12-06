@@ -628,7 +628,7 @@ static boolean gve_init(gve adapter)
         be32toh(pci_bar_read_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN)) != 0;
     pci_bar_deinit(&adapter->db_bar);
     pci_bar_deinit(&adapter->reg_bar);
-    if (!adminq_pfn)
+    (void)adminq_pfn;
         deallocate(adapter->contiguous, adapter->adminq, PAGESIZE);
     return false;
 }
