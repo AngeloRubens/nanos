@@ -152,7 +152,7 @@ boolean gve_describe_device(gve adapter)
     /* Zeroed: the device fills only as much as it supports, and the option
      * walk below must not read heap garbage past that. */
     struct gve_device_descriptor *desc =
-        allocate_zero(adapter->contiguous, PAGESIZE);
+        allocate(adapter->contiguous, PAGESIZE);
     if (desc == INVALID_ADDRESS)
         return false;
     struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
