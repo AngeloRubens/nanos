@@ -4431,7 +4431,9 @@ static void scenario_dqo_pending_cap(void)
     struct pbuf *kept[300];
     int sent = 0;
     while (tx->running && sent < 300) {
-        struct pbuf *p = make_pkt(64);
+        /* Four descriptors per packet leaves fewer than eight slots free
+         * when the descriptor ring stops accepting work. */
+        struct pbuf *p = make_chain(3, 64);
         kept[sent++] = p;
         gve_linkoutput_dqo(&adapter->ndev.n, p);
     }
@@ -4466,11 +4468,9 @@ static void scenario_dqo_pending_cap(void)
  * a running queue with in-flight work needs the same kick before its stamps
  * are judged (ENA's watchdog is likewise fed by its TX-IRQ cleanup).
  *
- * Observers: wd_expired and the reset the watchdog schedules (held back with
- * g_defer_bh so it cannot erase the queue state), and tx->tail, which only
- * moves when the completions were actually cleaned up.  The cleanup budget
- * is GVE_TX_CLEAN_BUDGET descriptors per run, so draining all 200 takes two
- * ticks. */
+ * Observers: wd_expired, tx->tail, and deferred cleanup scheduling.  The
+ * cleanup budget is GVE_TX_CLEAN_BUDGET descriptors per run, so draining all
+ * 200 takes two runs. */
 static void scenario_tx_idle_no_false_reset_gqi(void)
 {
     rprintf("scenario_tx_idle_no_false_reset_gqi\n");
@@ -4501,32 +4501,44 @@ static void scenario_tx_idle_no_false_reset_gqi(void)
 
     u64 wd0 = a->dev_stats.wd_expired;
     sched_reset();
+    g_deferred_n = 0;
     g_defer_bh = 1;
+    g_defer_async = 1;
     a->next_monitored_tx_qid = 0;
     apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    g_defer_async = 0;
     g_defer_bh = 0;
 
     CHECK(a->dev_stats.wd_expired == wd0,
           "idle queue with %d completed-but-unretired packets counted as "
           "stuck (wd_expired %d -> %d)", N, (int)wd0,
           (int)a->dev_stats.wd_expired);
-    CHECK(g_deferred_bh_count == 0, "watchdog scheduled a reset (%d)",
-          g_deferred_bh_count);
+    CHECK(g_deferred_n == 1,
+          "watchdog schedules one cleanup for the queue (got %d)",
+          g_deferred_n);
+    CHECK(tx->tail == 0,
+          "async cleanup ran inline despite being deferred (tail %d)",
+          (int)tx->tail);
+
+    drain_deferred();
     CHECK(tx->tail > 0,
-          "watchdog never kicked the completed work of a running queue "
-          "(tail still %d)", (int)tx->tail);
+          "the deferred cleanup made progress (tail still %d)",
+          (int)tx->tail);
 
     /* a second tick finishes what the first run's budget left */
     a->next_monitored_tx_qid = 0;
     g_defer_bh = 1;
+    g_defer_async = 1;
     apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    g_defer_async = 0;
     g_defer_bh = 0;
     CHECK(a->dev_stats.wd_expired == wd0, "second tick: still no reset");
+    CHECK(g_deferred_n == 1, "second tick schedules the remaining cleanup");
+    drain_deferred();
     CHECK(tx->tail == tx->head,
           "all completions retired after the second tick (tail %d head %d)",
           (int)tx->tail, (int)tx->head);
 
-    drain_deferred();               /* runs the reset the old driver queued */
     for (int i = 0; i < N; i++)
         pbuf_free(pk[i]);
     CHECK(pbufs_live == live_before, "no leak (idle gqi)");
@@ -4538,13 +4550,11 @@ static void scenario_tx_idle_no_false_reset_gqi(void)
  * it, must not be reported as a MISS that was never reinjected.
  *
  * The REINJECT is only consumed by the next cleanup, which runs from a
- * transmit; on an idle queue the recorded miss_times[] stamp ages until the
- * watchdog resets the adapter over a completion that is sitting unread in the
- * ring.  Same cause and same fix as the GQI case above: kick the cleanup of a
- * running queue with in-flight work before judging its stamps.
- * Observers: wd_expired, the reset the watchdog schedules, and the tag state
- * (seg_counts / miss_times / pending), which only clears when the REINJECT is
- * actually consumed. */
+ * transmit; on an idle queue the recorded miss_times[] stamp ages while the
+ * completion sits unread in the ring.  The watchdog must defer that judgement
+ * until its async cleanup runs.
+ * Observers: wd_expired and tag state before and after the async cleanup.
+ * The REINJECT only clears state when it is actually consumed. */
 static void scenario_tx_idle_miss_reinject_dqo(void)
 {
     rprintf("scenario_tx_idle_miss_reinject_dqo\n");
@@ -4573,9 +4583,12 @@ static void scenario_tx_idle_miss_reinject_dqo(void)
 
     u64 wd0 = a->dev_stats.wd_expired;
     sched_reset();
+    g_deferred_n = 0;
     g_defer_bh = 1;
+    g_defer_async = 1;
     a->next_monitored_tx_qid = 0;
     apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    g_defer_async = 0;
     g_defer_bh = 0;
 
     CHECK(a->dev_stats.wd_expired == wd0,
@@ -4584,14 +4597,121 @@ static void scenario_tx_idle_miss_reinject_dqo(void)
           (int)a->dev_stats.wd_expired);
     CHECK(g_deferred_bh_count == 0, "watchdog scheduled a reset (%d)",
           g_deferred_bh_count);
-    CHECK(tx->miss_times[tag] == 0,
-          "REINJECT was never consumed: miss_times[%d] still set", tag);
-    CHECK(tx->seg_counts[tag] == 0,
-          "REINJECT was never consumed: tag %d still in flight", tag);
+    CHECK(tx->miss_times[tag] != 0 && tx->seg_counts[tag] != 0,
+          "deferred cleanup has not consumed REINJECT yet");
+    CHECK(g_deferred_n == 1,
+          "watchdog schedules one DQO cleanup (got %d)", g_deferred_n);
 
     drain_deferred();
+    CHECK(tx->miss_times[tag] == 0,
+          "deferred cleanup consumed REINJECT and cleared miss timestamp");
+    CHECK(tx->seg_counts[tag] == 0,
+          "deferred cleanup retired the reinjected tag");
     pbuf_free(p);
     CHECK(pbufs_live == live_before, "no leak (idle dqo miss)");
+    total_processors = saved_tp;
+}
+
+/* Scenario 81: a DQO queue stopped at its completion-ring pending cap must
+ * still get async cleanup when the device has posted completions.  The queue
+ * is stopped with a packet waiting in br and fewer than eight HW slots free;
+ * the watchdog cleanup must retire completions, wake the queue, and submit
+ * that packet without a manual drain. */
+static void scenario_watchdog_stopped_dqo(void)
+{
+    rprintf("scenario_watchdog_stopped_dqo\n");
+    int saved_tp = total_processors;
+    total_processors = 1;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    struct pbuf *kept[300];
+    int sent = 0;
+    int live_before = pbufs_live;
+
+    while (tx->running && sent < 300) {
+        struct pbuf *p = make_pkt(64);
+        kept[sent++] = p;
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+    }
+    CHECK(!tx->running, "DQO queue stopped under backpressure (%d packets)", sent);
+    CHECK(!queue_empty(tx->br), "stopped DQO queue retains software work");
+    CHECK((tx->mask + 1) - (tx->head - tx->desc_tail) <
+              GVE_TX_RESUME_THRESH,
+          "stopped queue is below the resume threshold");
+
+    /* The device completes all posted packets while the queue is stopped. */
+    the_dev.tx_compl = tx->compl;
+    the_dev.tx_compl_mask = tx->mask;
+    the_dev.tx_compl_tail = tx->compl_head;
+    the_dev.tx_compl_gen = tx->expected_gen;
+    u32 cursor = tx->desc_tail;
+    u32 inflight = 0;
+    while (cursor != tx->head) {
+        u16 tag = tx->desc[(cursor + 1) & tx->mask].compl_tag;
+        CHECK(tx->seg_counts[tag] != 0, "posted packet tag %d is in flight", tag);
+        dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+        cursor += tx->seg_counts[tag];
+        inflight++;
+    }
+    CHECK(inflight > GVE_TX_STUCK_THRESHOLD,
+          "test filled a meaningful number of outstanding packets (%d)",
+          (int)inflight);
+    timestamp old = now(CLOCK_ID_MONOTONIC) -
+                    milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+    for (u32 tag = 0; tag <= tx->mask; tag++)
+        if (tx->tx_timestamps[tag])
+            tx->tx_timestamps[tag] = old;
+
+    u32 head_before = tx->head;
+    u64 wd0 = a->dev_stats.wd_expired;
+    sched_reset();
+    g_defer_bh = 1;
+    g_defer_async = 1;
+    a->next_monitored_tx_qid = 0;
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    g_defer_async = 0;
+    g_defer_bh = 0;
+
+    CHECK(a->dev_stats.wd_expired == wd0,
+          "posted completions on a stopped queue are not counted missing");
+    CHECK(g_deferred_bh_count == 0, "pending completions did not schedule reset");
+    CHECK(g_deferred_n == 1,
+          "stopped in-flight queue schedules one cleanup (got %d)", g_deferred_n);
+    CHECK(tx->head == head_before && !tx->running,
+          "deferred cleanup has not run inline");
+
+    drain_deferred();
+    CHECK(tx->compl_head == inflight,
+          "async cleanup consumed posted completions (%d of %d)",
+          (int)tx->compl_head, (int)inflight);
+    CHECK(tx->running && tx->head > head_before && queue_empty(tx->br),
+          "async cleanup woke the stopped queue and submitted its queued packet");
+
+    /* Retire the packet submitted by the wakeup through another watchdog
+     * cleanup, keeping the regression independent of manual cleanup calls. */
+    the_dev.tx_compl_tail = tx->compl_head;
+    the_dev.tx_compl_gen = tx->expected_gen;
+    cursor = tx->desc_tail;
+    while (cursor != tx->head) {
+        u16 tag = tx->desc[(cursor + 1) & tx->mask].compl_tag;
+        dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+        cursor += tx->seg_counts[tag];
+    }
+    g_deferred_n = 0;
+    g_defer_bh = 1;
+    g_defer_async = 1;
+    a->next_monitored_tx_qid = 0;
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    g_defer_async = 0;
+    g_defer_bh = 0;
+    CHECK(g_deferred_n == 1, "second watchdog tick schedules cleanup");
+    drain_deferred();
+    CHECK(tx->head == tx->desc_tail,
+          "second watchdog cleanup retires the wakeup packet");
+
+    for (int i = 0; i < sent; i++)
+        pbuf_free(kept[i]);
+    CHECK(pbufs_live == live_before, "no pbuf leak (stopped DQO watchdog)");
     total_processors = saved_tp;
 }
 
@@ -4748,12 +4868,60 @@ static void scenario_tx_requeue_full(void)
     g1_variant(GVE_DEV_OPT_ID_GQI_RDA, false, ss("GQI-RDA"));
 }
 
+static boolean same_scenario(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
 int main(int argc, char **argv)
 {
+    static const struct {
+        const char *name;
+        void (*run)(void);
+    } scenarios[] = {
+        { "scenario_tx_inorder", scenario_tx_inorder },
+        { "scenario_ring_size_restore", scenario_ring_size_restore },
+        { "scenario_dqo_report_event", scenario_dqo_report_event },
+        { "scenario_multiqueue_dispatch", scenario_multiqueue_dispatch },
+        { "scenario_multiqueue_rss", scenario_multiqueue_rss },
+        { "scenario_tx_cleanup_budget", scenario_tx_cleanup_budget },
+        { "scenario_setup_failpaths", scenario_setup_failpaths },
+        { "scenario_watchdog_no_free", scenario_watchdog_no_free },
+        { "scenario_rx_teardown_stack_ref", scenario_rx_teardown_stack_ref },
+        { "scenario_rx_budget", scenario_rx_budget },
+        { "scenario_tx_idle_no_false_reset_gqi",
+          scenario_tx_idle_no_false_reset_gqi },
+        { "scenario_tx_idle_miss_reinject_dqo",
+          scenario_tx_idle_miss_reinject_dqo },
+        { "scenario_doorbell_format", scenario_doorbell_format },
+    };
+
+    if (argc > 2) {
+        rprintf("usage: %s [scenario_name]\n", argv[0]);
+        return 2;
+    }
     gh = init_process_runtime();
     kernel_timers = allocate_timerqueue(gh, 0, ss("harness"));
     failures = checks = 0;
 
+    if (argc == 2) {
+        boolean found = false;
+        for (u32 i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
+            if (same_scenario(argv[1], scenarios[i].name)) {
+                scenarios[i].run();
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            rprintf("unknown scenario: %s\n", argv[1]);
+            return 2;
+        }
+    } else {
     scenario_tx_inorder();
     scenario_tx_miss_reinject();
     scenario_rx_inorder();
@@ -4838,6 +5006,7 @@ int main(int argc, char **argv)
     scenario_conc_reset();
     scenario_conc_reset_rx();
 #endif
+    }
 
     rprintf("\n%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

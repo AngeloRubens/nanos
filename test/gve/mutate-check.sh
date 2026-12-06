@@ -4,10 +4,9 @@
 # confirming the suite catches each one.
 #
 # For every mutation: apply it, force a clean rebuild, run `make run`, then
-# revert.  A mutation is CAUGHT if the suite fails (the harness exits non-zero
-# — a failed assertion, or the mutation not even compiling).  A mutation that
-# SURVIVES (suite still reports 0 failures) means the corresponding behaviour
-# is not actually verified — the script then exits non-zero.
+# revert. A mutation is CAUGHT only when the harness builds, runs, and the
+# named scenario fails. Unchanged mutations, build/runtime failures, and
+# failures in a different scenario are errors; they cannot count as coverage.
 #
 # Mutations span distinct subsystems so a survivor pinpoints which area is
 # under-checked.  Run from test/gve:  ./mutate-check.sh
@@ -35,35 +34,48 @@ TX cleanup budget removed|gve_dqo.c|s/int budget = GVE_TX_CLEAN_BUDGET;/int budg
 MSI-X error path tears down unset slots|gve_main.c|s/for (u32 j = 0; j < i; j++)/for (u32 j = 0; j < nq; j++)/|scenario_setup_failpaths
 watchdog frees the pending pbuf unlocked|gve_main.c|s@/\* Do NOT release the packet or clear the tag state here:@if (tx->pending[mi]) { pbuf_free(tx->pending[mi]); tx->pending[mi] = NULL; } tx->miss_times[mi] = 0; /*@|scenario_watchdog_no_free
 RX teardown ignores buffers held by the stack|gve_adminq.c|s/held = true;/held = false;/|scenario_rx_teardown_stack_ref
-# ---- Mutations for scenarios that are RED until the matching driver fix
-# lands.  They cannot be specified against today's driver (the line they would
-# break does not exist yet), so they are disabled; when the fix is in, turn on
-# the entry and adjust the sed to the fix's actual text.  Each must make its
-# scenario fail again (the fix reverted in the smallest way):
-# N1 watchdog does not kick running queues with completed work|gve_main.c|s/<the fixed wakeup condition>/if (tx->stuck || tx->running)/|scenario_tx_idle_no_false_reset_gqi (and scenario_tx_idle_miss_reinject_dqo)
-# D3 RX service does not re-queue itself on an exhausted budget|gve_dqo.c|s/<the re-schedule of &rx->service after the budgeted passes>//|scenario_rx_budget
+D3 RX service does not re-queue itself on an exhausted budget|gve_dqo.c|s/if (exhausted)/if (false)/|scenario_rx_budget
+N1 watchdog judges visible completions before queued cleanup|gve_main.c|s/if (!tx->stuck && !tx_compl_pending)/if (!tx->stuck)/g|scenario_tx_idle_no_false_reset_gqi,scenario_tx_idle_miss_reinject_dqo
 "
 
-rm -f /tmp/gve_mutate_fail
+rm -f /tmp/gve_mutate_fail /tmp/gve_mutate_errors
 echo "===== gve mutation testing (each mutation MUST be caught) ====="
 echo "$MUTATIONS" | while IFS='|' read -r label file sed_expr scenario; do
     [ -z "$label" ] && continue
     case "$label" in "#"*) continue ;; esac     # disabled / documentation line
-    sed -i "$sed_expr" "$ROOT/$GVE/$file"
-    make clean >/dev/null 2>&1
+    target="$ROOT/$GVE/$file"
+    if ! sed -i "$sed_expr" "$target"; then
+        echo "  ERROR    $label (sed failed)" >&2
+        echo ERROR >> /tmp/gve_mutate_errors
+        revert
+        continue
+    fi
+    if git -C "$ROOT" diff --quiet -- "$GVE/$file"; then
+        echo "  ERROR    $label (mutation did not change $file)" >&2
+        echo ERROR >> /tmp/gve_mutate_errors
+        revert
+        continue
+    fi
+    if ! make clean >/dev/null 2>&1; then
+        echo "  ERROR    $label (make clean failed)" >&2
+        echo ERROR >> /tmp/gve_mutate_errors
+        revert
+        continue
+    fi
     out=$(make run 2>&1); rc=$?
     revert
-    fails=$(echo "$out" | grep -c "  FAIL ")
-    if [ "$rc" -ne 0 ]; then
-        # confirm the targeted scenario is among the failures (when it built)
-        if echo "$out" | grep -q "FAIL $scenario:" || ! echo "$out" | grep -q "checks,"; then
-            printf "  CAUGHT   %-42s (%s fail)\n" "$label" "$fails"
-        else
-            printf "  CAUGHT*  %-42s (%s fail, but not %s)\n" "$label" "$fails" "$scenario"
-        fi
-    else
+    fails=$(echo "$out" | grep -c "  FAIL " || true)
+    if ! echo "$out" | grep -q "checks,"; then
+        printf "  ERROR    %-42s (harness did not complete; build/runtime failure)\n" "$label"
+        echo ERROR >> /tmp/gve_mutate_errors
+    elif [ "$rc" -eq 0 ]; then
         printf "  SURVIVED %-42s  <-- VACUOUS TEST\n" "$label"
         echo "VACUOUS" > /tmp/gve_mutate_fail
+    elif ! echo "$out" | grep -Eq "FAIL ($(echo "$scenario" | tr ',' '|')):"; then
+        printf "  ERROR    %-42s (%s failed, expected one of %s)\n" "$label" "$fails" "$scenario"
+        echo ERROR >> /tmp/gve_mutate_errors
+    else
+        printf "  CAUGHT   %-42s (%s fail; target scenario)\n" "$label" "$fails"
     fi
 done
 
@@ -71,6 +83,11 @@ done
 if [ -f /tmp/gve_mutate_fail ]; then
     rm -f /tmp/gve_mutate_fail
     echo "===== FAIL: at least one mutation survived (a test is vacuous) ====="
+    exit 1
+fi
+if [ -f /tmp/gve_mutate_errors ]; then
+    rm -f /tmp/gve_mutate_errors
+    echo "===== FAIL: mutation validation or harness execution errored ====="
     exit 1
 fi
 echo "===== OK: every mutation was caught — the suite is non-vacuous ====="

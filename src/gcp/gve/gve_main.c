@@ -253,16 +253,26 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                 return;
 
             gve_tx_dqo_queue tx = &adapter->tx_dqo[ri];
+            boolean tx_compl_pending = false;
+            if (tx->head != tx->desc_tail) {
+                u32 slot = tx->compl_head & tx->mask;
+                u16 itg = tx->compl[slot].id_type_gen;
+                tx_compl_pending =
+                    !!(itg & GVE_DQO_COMPL_GEN_BIT) == tx->expected_gen;
+                if (tx_compl_pending)
+                    read_barrier();
+            }
             /* TX completion is polled: a running queue with work in flight
-             * but no further transmit never reads its completions, so its
-             * submit/miss stamps age until they look like a device stall.
-             * Run the cleanup before judging the stamps (the cleanup budget
-             * may need a second tick; the threshold absorbs the remainder). */
-            if (!tx->stuck && tx->running && tx->head != tx->desc_tail) {
+             * but no further transmit never reads its completions. Schedule
+             * cleanup; defer judging aged stamps while completion is pending. */
+            if (!tx->stuck && tx->head != tx->desc_tail) {
                 kicked |= 1u << ri;
                 async_apply((thunk)&tx->enqueue_task);
             }
-            if (!tx->stuck) {
+            /* An async cleanup has not run yet on the runqueue.  While a
+             * device completion is already visible at the consumer head,
+             * defer timeout judgement until cleanup retires it. */
+            if (!tx->stuck && !tx_compl_pending) {
                 u32 missed_tx = 0;
                 /* tx_timestamps is per-tag (one stamp per packet, set at
                  * submit and cleared on retire): scan the whole tag space. */
@@ -395,13 +405,20 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                 return;
 
             gve_tx_queue tx = &adapter->tx[ri];
+            u32 device_tail = be32toh(
+                adapter->event_counters[tx->event_counter_idx]);
+            boolean tx_compl_pending = device_tail != tx->tail;
+            if (tx_compl_pending)
+                read_barrier();
             /* Polled TX completion: read the completions of a running queue
              * with work in flight before judging its stamps (see DQO). */
             if (!tx->stuck && tx->running && tx->head != tx->tail) {
                 kicked |= 1u << ri;
                 async_apply((thunk)&tx->enqueue_task);
             }
-            if (!tx->stuck) {
+            /* async_apply only queues the cleanup on Nanos.  Do not call
+             * already-posted completions missing while that work is queued. */
+            if (!tx->stuck && !tx_compl_pending) {
                 u32 missed_tx = 0;
                 for (u32 s = tx->tail; s != tx->head; s++) {
                     timestamp ts = tx->tx_timestamps[s & tx->mask];
