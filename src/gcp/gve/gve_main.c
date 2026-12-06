@@ -520,7 +520,6 @@ static boolean gve_init_interrupts(gve adapter)
     if (msix_avail < needed) {
         msg_err("GVE: need %d MSI-X vectors, only %d available",
                 needed, msix_avail);
-        pci_disable_msix(adapter->pdev);
         return false;
     }
 
