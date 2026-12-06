@@ -236,7 +236,7 @@ closure_func_basic(thunk, void, gve_reset)
     atomic_clear_bit(&adapter->flags, GVE_FLAG_RESETTING);
     /* A link event that arrived after the status read above met this lock
      * and left the work to the unlock. */
-    gve_global_unlock(adapter);
+    spin_unlock(&adapter->global_lock);
     return;
 
   done:
