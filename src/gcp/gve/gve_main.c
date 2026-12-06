@@ -254,6 +254,11 @@ static inline u32 gve_load32(const u32 *p)
     return __atomic_load_n(p, __ATOMIC_RELAXED);
 }
 
+static inline boolean gve_tag_seen(const u64 *seen, u32 t)
+{
+    return !!(seen[t >> 6] & (1ull << (t & 63)));
+}
+
 /*
  * gve_tx_dqo_visible_retires — mark in `seen` (one bit per tag, zeroed by
  * the caller) every tag that a TX completion the device has already posted,
@@ -293,11 +298,6 @@ static void gve_tx_dqo_visible_retires(gve_tx_dqo_queue tx, u64 *seen)
         if (!((h + 1) & tx->mask))
             gen ^= 1;
     }
-}
-
-static inline boolean gve_tag_seen(const u64 *seen, u32 t)
-{
-    return !!(seen[t >> 6] & (1ull << (t & 63)));
 }
 
 _Static_assert(GVE_MAX_IO_QUEUES <= 32,
