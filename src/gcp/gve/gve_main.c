@@ -272,7 +272,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
             /* An async cleanup has not run yet on the runqueue.  While a
              * device completion is already visible at the consumer head,
              * defer timeout judgement until cleanup retires it. */
-            if (!tx->stuck && !tx_compl_pending) {
+            if (!tx->stuck) {
                 u32 missed_tx = 0;
                 /* tx_timestamps is per-tag (one stamp per packet, set at
                  * submit and cleared on retire): scan the whole tag space. */
@@ -418,7 +418,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
             }
             /* async_apply only queues the cleanup on Nanos.  Do not call
              * already-posted completions missing while that work is queued. */
-            if (!tx->stuck && !tx_compl_pending) {
+            if (!tx->stuck) {
                 u32 missed_tx = 0;
                 for (u32 s = tx->tail; s != tx->head; s++) {
                     timestamp ts = tx->tx_timestamps[s & tx->mask];
