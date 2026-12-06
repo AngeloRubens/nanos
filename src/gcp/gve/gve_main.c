@@ -265,10 +265,6 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
             /* TX completion is polled: a running queue with work in flight
              * but no further transmit never reads its completions. Schedule
              * cleanup; defer judging aged stamps while completion is pending. */
-            if (!tx->stuck && tx->head != tx->desc_tail) {
-                kicked |= 1u << ri;
-                async_apply((thunk)&tx->enqueue_task);
-            }
             /* An async cleanup has not run yet on the runqueue.  While a
              * device completion is already visible at the consumer head,
              * defer timeout judgement until cleanup retires it. */
@@ -368,12 +364,8 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
             gve_tx_dqo_queue tx = &adapter->tx_dqo[i];
             if (tx->stuck || (kicked & (1u << i)))
                 continue;
-            if (tx->running) {
-                /* in-flight work needs its completions read (see above) */
-                if (tx->head != tx->desc_tail)
-                    async_apply((thunk)&tx->enqueue_task);
+            if (tx->running)
                 continue;
-            }
             u32 free = (tx->mask + 1) - (tx->head - tx->desc_tail);
             if (free >= GVE_TX_RESUME_THRESH)
                 async_apply((thunk)&tx->enqueue_task);
@@ -412,10 +404,6 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                 read_barrier();
             /* Polled TX completion: read the completions of a running queue
              * with work in flight before judging its stamps (see DQO). */
-            if (!tx->stuck && tx->running && tx->head != tx->tail) {
-                kicked |= 1u << ri;
-                async_apply((thunk)&tx->enqueue_task);
-            }
             /* async_apply only queues the cleanup on Nanos.  Do not call
              * already-posted completions missing while that work is queued. */
             if (!tx->stuck && !tx_compl_pending) {
@@ -476,11 +464,8 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
             gve_tx_queue tx = &adapter->tx[i];
             if (tx->stuck || (kicked & (1u << i)))
                 continue;
-            if (tx->running) {
-                if (tx->head != tx->tail)
-                    async_apply((thunk)&tx->enqueue_task);
+            if (tx->running)
                 continue;
-            }
             u32 hw_tail = be32toh(
                 adapter->event_counters[tx->event_counter_idx]);
             u32 free = adapter->tx_desc_cnt - (tx->head - hw_tail);
