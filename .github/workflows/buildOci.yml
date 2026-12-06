@@ -1,0 +1,30 @@
+name: build OCI kernel (arm64)
+
+on:
+  push:
+    branches: [ci/q-base, ci/q-2192]
+  workflow_dispatch:
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils wget git python3 nasm
+      - name: Build
+        run: make -j"$(nproc)" PLATFORM=virt
+      - name: Collect
+        run: |
+          mkdir -p out/bin out/boot
+          cp "$(find output/platform/virt -name kernel.img | head -1)" out/bin/kernel.img
+          cp "$(find output -name bootaa64.efi | head -1)" out/boot/bootaa64.efi
+          cp "$(find output -name cloud_init | head -1)" out/bin/cloud_init
+          cp "$(find output -name tls | head -1)" out/bin/tls
+          sha256sum out/bin/* out/boot/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-arm64
+          path: out
