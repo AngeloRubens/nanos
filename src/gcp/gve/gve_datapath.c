@@ -259,7 +259,7 @@ closure_func_basic(thunk, void, gve_tx_enqueue_gqi)
 static err_t gve_linkoutput_gqi(struct netif *netif, struct pbuf *p)
 {
     gve adapter = netif->state;
-    if (!(netif->flags & NETIF_FLAG_UP))
+    if (!gve_netif_up(netif))
         return ERR_IF;
     u32 qidx = current_cpu()->id % adapter->num_queues;
     gve_tx_queue tx = &adapter->tx[qidx];
@@ -357,11 +357,11 @@ closure_func_basic(thunk, void, gve_rx_service)
     /* Serialize concurrent runs (IRQ handler + watchdog kicks may enqueue
      * two instances picked up by different CPUs). */
     spin_lock(&rx->service_lock);
-    if (!(net_if->flags & NETIF_FLAG_UP))
+    if (!gve_netif_up(net_if))
         goto out;
     boolean irq_acked = false;
   begin:
-    if (!(net_if->flags & NETIF_FLAG_UP))
+    if (!gve_netif_up(net_if))
         goto out;
     gve_debug("GQI RX service tail %d", rx->tail);
     boolean exhausted = true;   /* cleared when a pass catches up */

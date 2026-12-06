@@ -351,7 +351,7 @@ closure_func_basic(thunk, void, gve_tx_enqueue_dqo)
 err_t gve_linkoutput_dqo(struct netif *netif, struct pbuf *p)
 {
     gve adapter = netif->state;
-    if (!(netif->flags & NETIF_FLAG_UP))
+    if (!gve_netif_up(netif))
         return ERR_IF;
     u32 qidx = current_cpu()->id % adapter->num_queues;
     gve_tx_dqo_queue tx = &adapter->tx_dqo[qidx];
@@ -476,13 +476,13 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
      * turnup one-shot kick may enqueue instances picked up by different
      * CPUs. */
     spin_lock(&rx->service_lock);
-    if (!(net_if->flags & NETIF_FLAG_UP))
+    if (!gve_netif_up(net_if))
         /* Interrupts are armed only at turnup (with the netif up), so this
          * can only be a reset tearing the queues down: do not re-arm. */
         goto out;
     boolean irq_acked = false;
   begin:
-    if (!(net_if->flags & NETIF_FLAG_UP))
+    if (!gve_netif_up(net_if))
         goto out;
     gve_debug("DQO RX service compl_head %d", rx->compl_head);
     boolean exhausted = true;   /* cleared when a pass finds the ring empty */

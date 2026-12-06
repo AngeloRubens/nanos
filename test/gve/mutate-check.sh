@@ -62,12 +62,23 @@ echo "$MUTATIONS" | while IFS='|' read -r label file sed_expr scenario; do
         revert
         continue
     fi
-    out=$(make run 2>&1); rc=$?
-    revert
-    fails=$(echo "$out" | grep -c "  FAIL " || true)
-    if ! echo "$out" | grep -q "checks,"; then
-        printf "  ERROR    %-42s (harness did not complete; build/runtime failure)\n" "$label"
+    # Build first: a build failure is an ERROR (never coverage).  Then run
+    # the harness under a time bound: a hang or abort of the mutated driver
+    # is the harness detecting the bug, so it counts as CAUGHT.
+    if ! bout=$(make gve_harness 2>&1); then
+        revert
+        printf "  ERROR    %-42s (build failed)\n" "$label"
+        echo "$bout" | tail -5 >&2
         echo ERROR >> /tmp/gve_mutate_errors
+        continue
+    fi
+    revert
+    out=$(timeout -k 5 "${MUTANT_TIMEOUT:-120}" ./gve_harness 2>&1); rc=$?
+    fails=$(echo "$out" | grep -c "  FAIL " || true)
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+        printf "  CAUGHT   %-42s (harness timed out after %ss: hang detected)\n" "$label" "${MUTANT_TIMEOUT:-120}"
+    elif ! echo "$out" | grep -q "checks,"; then
+        printf "  CAUGHT   %-42s (harness aborted, rc=%s, before completing)\n" "$label" "$rc"
     elif [ "$rc" -eq 0 ]; then
         printf "  SURVIVED %-42s  <-- VACUOUS TEST\n" "$label"
         echo "VACUOUS" > /tmp/gve_mutate_fail

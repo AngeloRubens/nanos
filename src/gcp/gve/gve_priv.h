@@ -904,6 +904,23 @@ typedef struct gve {
     u16 mtu;
 } *gve;
 
+/* NETIF_FLAG_UP is written by the reset handler while the RX/TX service
+ * threads read it without a lock: access it with relaxed atomics so the
+ * reads are not torn or cached across the service loops. */
+static inline boolean gve_netif_up(struct netif *n)
+{
+    return !!(__atomic_load_n(&n->flags, __ATOMIC_RELAXED) & NETIF_FLAG_UP);
+}
+
+static inline void gve_netif_set_up(struct netif *n, boolean up)
+{
+    if (up)
+        __atomic_fetch_or(&n->flags, NETIF_FLAG_UP, __ATOMIC_SEQ_CST);
+    else
+        __atomic_fetch_and(&n->flags, (typeof(n->flags))~NETIF_FLAG_UP,
+                           __ATOMIC_SEQ_CST);
+}
+
 /* Schedule a reset exactly once; subsequent callers are no-ops.
  * Uses async_apply_bh (not async_apply, which asserts !in_interrupt())
  * because this is reachable from the mgmt interrupt handler

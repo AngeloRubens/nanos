@@ -163,7 +163,7 @@ closure_func_basic(thunk, void, gve_reset)
     /* Clear NETIF_FLAG_UP so that concurrent gve_rx_service / gve_tx_start_xmit
      * BHs on other CPUs exit before touching ring memory.  The flag is restored
      * in the success path below; on failure the adapter is left down. */
-    net_if->flags &= ~NETIF_FLAG_UP;
+    gve_netif_set_up(net_if, false);
     adapter->adminq_running = true;
 
     gve_teardown_queues(adapter);
@@ -189,7 +189,7 @@ closure_func_basic(thunk, void, gve_reset)
         msg_err("GVE: reset: RSS configuration failed, using device default");
 
     atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
-    net_if->flags |= NETIF_FLAG_UP;
+    gve_netif_set_up(net_if, true);
     gve_turnup_irqs(adapter);
     rprintf("GVE: adapter reset complete\n");
     {

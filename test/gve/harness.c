@@ -87,11 +87,27 @@ static pthread_mutex_t g_heap_mtx = PTHREAD_MUTEX_INITIALIZER;
 #define HEAP_UNLOCK() ((void)0)
 #endif
 
+/* The runtime memcpy copies a string with aligned whole-word reads, which
+ * run past the end of a short __func__ literal and trip AddressSanitizer
+ * (global-buffer-overflow).  Format the name from a padded local copy. */
+static sstring fail_func_name(char *buf, bytes size, const char *f)
+{
+    bytes n = __builtin_strlen(f);
+    if (n > size - 1)
+        n = size - 1;
+    __builtin_memset(buf, 0, size);
+    __builtin_memcpy(buf, f, n);
+    return isstring(buf, n);
+}
+
 #define CHECK(cond, ...) do {                                           \
     checks++;                                                           \
     if (!(cond)) {                                                      \
+        char fnbuf_[64];                                                \
         failures++;                                                     \
-        rprintf("  FAIL %s:%d: ", func_ss, __LINE__);                   \
+        rprintf("  FAIL %s:%d: ",                                       \
+                fail_func_name(fnbuf_, sizeof(fnbuf_), __func__),       \
+                __LINE__);                                              \
         rprintf(__VA_ARGS__);                                          \
         rprintf("\n");                                                  \
     }                                                                   \
@@ -4824,8 +4840,11 @@ static void g1_fill_hook(queue q)
 static void g1_variant(u16 opt, boolean dqo, sstring what)
 {
     int saved_tp = total_processors;
-    gve a = bring_up(opt, 1);
+    /* Baseline before bring_up: an RDA RX ring posts one pbuf per slot, and
+     * the teardown below frees them, so counting after bring_up would
+     * expect them to still be live. */
     int live_before = pbufs_live;
+    gve a = bring_up(opt, 1);
     g_g1_filler = make_pkt(8);
     struct pbuf *p = make_pkt(64);
 
