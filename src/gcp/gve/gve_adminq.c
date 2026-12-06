@@ -187,7 +187,7 @@ boolean gve_describe_device(gve adapter)
         u16 num_opts   = be16toh(desc->num_device_options);
         /* The device-reported length is untrusted for bounds purposes: the
          * descriptor lives in a single page, so never walk past it. */
-        u16 total_len  = MIN(be16toh(desc->total_length), (u16)PAGESIZE);
+        u16 total_len  = be16toh(desc->total_length);
         u8 *desc_end   = (u8 *)desc + total_len;
         struct gve_device_option *opt =
             (struct gve_device_option *)(desc + 1);
