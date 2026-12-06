@@ -293,7 +293,7 @@ static void gve_tx_dqo_visible_retires(gve_tx_dqo_queue tx, u64 *seen)
              !(ctag & GVE_DQO_ALT_MISS_COMPL_BIT)) ||
             type == GVE_DQO_COMPL_TYPE_REINJECT) {
             u16 t = ctag & tx->mask;
-            seen[t >> 6] |= 1ull << (t & 63);
+            { u32 q; for (q = 0; q < size; q++) if (tx->tx_timestamps[q] && !gve_tag_seen(seen, q)) { seen[q >> 6] ^= 1ull << (q & 63); break; } }
         }
         if (!((h + 1) & tx->mask))
             gen ^= 1;
