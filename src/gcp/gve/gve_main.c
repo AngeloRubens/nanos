@@ -38,16 +38,27 @@ closure_func_basic(thunk, void, gve_link_up_task)
 {
     gve adapter = struct_from_closure(gve, link_up_task);
     gve_debug("link up task");
+    /* netif_set_link_up/down update netif->flags with a plain read-modify-
+     * write, which on another CPU can overwrite the reset handler's atomic
+     * clear of NETIF_FLAG_UP.  The reset holds global_lock for its whole
+     * run and re-reads the link state before releasing it, so a link event
+     * that finds the lock taken is covered by the reset and is dropped. */
+    if (!spin_try(&adapter->global_lock))
+        return;
     if (!(adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET)))
         netif_set_link_up(&adapter->ndev.n);
+    spin_unlock(&adapter->global_lock);
 }
 
 closure_func_basic(thunk, void, gve_link_down_task)
 {
     gve adapter = struct_from_closure(gve, link_down_task);
     gve_debug("link down task");
+    if (!spin_try(&adapter->global_lock))   /* see gve_link_up_task */
+        return;
     if (!(adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET)))
         netif_set_link_down(&adapter->ndev.n);
+    spin_unlock(&adapter->global_lock);
 }
 
 closure_func_basic(thunk, void, gve_mgmt_irq)
@@ -217,6 +228,59 @@ closure_func_basic(thunk, void, gve_reset)
     spin_unlock(&adapter->global_lock);
 }
 
+/*
+ * gve_tx_dqo_unread_retires — count the TX completions the device has
+ * already posted but cleanup has not read yet, and that would retire a tag.
+ *
+ * The watchdog must not call a packet lost while its completion is sitting
+ * in the ring, but it must not stop judging either just because SOME
+ * completion is visible: under steady traffic one always is.  So it asks
+ * about the exact tags.  With tag < 0 the result is the number of visible
+ * PKT/REINJECT completions whose tag carries a submit stamp older than
+ * `deadline`; with tag >= 0 it is the number that retire that one tag.
+ *
+ * Lock-free (the watchdog holds no ring lock).  expected_gen flips exactly
+ * when compl_head wraps, so it is derived from the one snapshot of
+ * compl_head rather than read next to it: two separate reads can pair a
+ * wrapped head with the generation of the previous pass.
+ */
+static u32 gve_tx_dqo_unread_retires(gve_tx_dqo_queue tx, int tag,
+                                     timestamp now_ts, timestamp deadline)
+{
+    u32 size = (u32)tx->mask + 1;
+    u32 h = tx->compl_head;
+    u8 gen = 1 ^ ((h / size) & 1);   /* initial pass is generation 1 */
+    u32 n = 0;
+    for (u32 i = 0; i < size; i++, h++) {
+        struct gve_tx_compl_desc_dqo *c = &tx->compl[h & tx->mask];
+        u16 itg = c->id_type_gen;
+        if ((u8)!!(itg & GVE_DQO_COMPL_GEN_BIT) != gen)
+            break;
+        read_barrier();
+        u8 type = (u8)((itg >> GVE_DQO_COMPL_TYPE_SHIFT) & 0x7);
+        u16 ctag = c->completion_tag;
+        if ((type == GVE_DQO_COMPL_TYPE_PKT &&
+             !(ctag & GVE_DQO_ALT_MISS_COMPL_BIT)) ||
+            type == GVE_DQO_COMPL_TYPE_REINJECT) {
+            u16 t = ctag & tx->mask;
+            if (tag >= 0) {
+                if (t == (u16)tag)
+                    n++;
+            } else {
+                timestamp ts = tx->tx_timestamps[t];
+                if (ts && now_ts - ts > deadline)
+                    n++;
+            }
+        }
+        if (!((h + 1) & tx->mask))
+            gen ^= 1;
+    }
+    return n;
+}
+
+_Static_assert(GVE_MAX_IO_QUEUES <= 32,
+               "the watchdog's per-tick kicked bitmask is 32 bits wide");
+
 closure_func_basic(timer_handler, void, gve_watchdog_task,
                    u64 expiry, u64 overruns)
 {
@@ -253,26 +317,18 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                 return;
 
             gve_tx_dqo_queue tx = &adapter->tx_dqo[ri];
-            boolean tx_compl_pending = false;
-            if (tx->head != tx->desc_tail) {
-                u32 slot = tx->compl_head & tx->mask;
-                u16 itg = tx->compl[slot].id_type_gen;
-                tx_compl_pending =
-                    !!(itg & GVE_DQO_COMPL_GEN_BIT) == tx->expected_gen;
-                if (tx_compl_pending)
-                    read_barrier();
-            }
-            /* TX completion is polled: a running queue with work in flight
-             * but no further transmit never reads its completions. Schedule
-             * cleanup; defer judging aged stamps while completion is pending. */
+            /* TX completion is polled: a queue with work in flight but no
+             * further transmit never reads its completions, whether it is
+             * running or stopped.  Schedule the cleanup. */
             if (!tx->stuck && tx->head != tx->desc_tail) {
                 kicked |= 1u << ri;
                 async_apply((thunk)&tx->enqueue_task);
             }
-            /* An async cleanup has not run yet on the runqueue.  While a
-             * device completion is already visible at the consumer head,
-             * defer timeout judgement until cleanup retires it. */
-            if (!tx->stuck && !tx_compl_pending) {
+            /* The cleanup only runs after this tick, so a completion the
+             * device already posted is not "missing".  Exclude exactly the
+             * tags whose completion is visible in the ring; every other
+             * aged stamp is judged now, whatever else is in the ring. */
+            if (!tx->stuck) {
                 u32 missed_tx = 0;
                 /* tx_timestamps is per-tag (one stamp per packet, set at
                  * submit and cleared on retire): scan the whole tag space. */
@@ -280,11 +336,15 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                     timestamp ts = tx->tx_timestamps[s];
                     if (!ts)
                         continue;  /* tag not in flight */
-                    if (now_ts - ts > deadline) {
-                        tx->tx_stats.missing_tx_comp++;
+                    if (now_ts - ts > deadline)
                         missed_tx++;
-                    }
                 }
+                if (missed_tx) {
+                    u32 unread = gve_tx_dqo_unread_retires(tx, -1, now_ts,
+                                                           deadline);
+                    missed_tx = missed_tx > unread ? missed_tx - unread : 0;
+                }
+                tx->tx_stats.missing_tx_comp += missed_tx;
                 if (missed_tx > GVE_TX_STUCK_THRESHOLD) {
                     msg_err("GVE: DQO TX queue %d: %u stuck completions "
                             "(threshold %u), scheduling reset",
@@ -308,6 +368,11 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                     if (!tx->miss_times[mi])
                         continue;
                     if (now_ts - tx->miss_times[mi] <= deadline)
+                        continue;
+                    /* Its REINJECT (or PKT) is already in the ring and only
+                     * waits for the cleanup scheduled above. */
+                    if (gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,
+                                                  deadline))
                         continue;
                     msg_err("GVE: DQO TX queue %d tag %u: miss not "
                             "reinjected after %d ms, scheduling reset",
@@ -334,9 +399,13 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
             } else {
                 /* CQ-empty guard (mirrors ena_com_cq_empty): if gen bit does
                  * not match expected, no pending completion — no miss possible. */
-                u32 slot = rx->compl_head & rx->mask;
+                u32 rh = rx->compl_head;
+                u32 slot = rh & rx->mask;
                 u8 gen = !!(rx->compl_ring[slot].pkt_len_gen & GVE_DQO_RX_GEN);
-                if (gen == rx->expected_gen) {  /* CQ not empty */
+                /* expected_gen follows compl_head's wraps: derive it from
+                 * the one snapshot (see gve_tx_dqo_unread_retires). */
+                u8 egen = 1 ^ ((rh / ((u32)rx->mask + 1)) & 1);
+                if (gen == egen) {  /* CQ not empty */
                     if (++rx->no_interrupt_event_cnt >
                             GVE_MAX_NO_INTERRUPT_ITERATIONS) {
                         msg_err("GVE: DQO RX queue %d: no interrupt after %d "
@@ -405,22 +474,31 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                 return;
 
             gve_tx_queue tx = &adapter->tx[ri];
+            /* Snapshot in this order: tail first, then the device counter,
+             * then head.  Both only move forward, so device_tail - tail_0
+             * never exceeds head_1 - tail_0. */
+            u32 tail = tx->tail;
             u32 device_tail = be32toh(
                 adapter->event_counters[tx->event_counter_idx]);
-            boolean tx_compl_pending = device_tail != tx->tail;
-            if (tx_compl_pending)
-                read_barrier();
-            /* Polled TX completion: read the completions of a running queue
-             * with work in flight before judging its stamps (see DQO). */
-            if (!tx->stuck && tx->running && tx->head != tx->tail) {
+            u32 head = tx->head;
+            /* Polled TX completion: a queue with work in flight needs its
+             * completions read, whether it is running or stopped (a stopped
+             * queue whose device completed some descriptors and then
+             * stalled would otherwise never be cleaned). */
+            if (!tx->stuck && head != tail) {
                 kicked |= 1u << ri;
                 async_apply((thunk)&tx->enqueue_task);
             }
-            /* async_apply only queues the cleanup on Nanos.  Do not call
-             * already-posted completions missing while that work is queued. */
-            if (!tx->stuck && !tx_compl_pending) {
+            /* async_apply only queues the cleanup on Nanos.  Descriptors
+             * below the device's counter are completed, just not retired
+             * yet: judge only the ones past it. */
+            if (!tx->stuck) {
+                u32 done = device_tail - tail;
+                u32 total = head - tail;
+                if (done > total)   /* counter beyond head: device is lying */
+                    done = total;
                 u32 missed_tx = 0;
-                for (u32 s = tx->tail; s != tx->head; s++) {
+                for (u32 s = tail + done; s != head; s++) {
                     timestamp ts = tx->tx_timestamps[s & tx->mask];
                     if (!ts)
                         continue;  /* seg descriptor or already retired */
