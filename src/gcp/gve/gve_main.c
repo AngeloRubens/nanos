@@ -65,7 +65,7 @@ closure_func_basic(thunk, void, gve_link_task)
 {
     gve adapter = struct_from_closure(gve, link_task);
     gve_debug("link task");
-    if (!spin_try(&adapter->global_lock)) {
+    if (0) {
         atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY);
         if (!spin_try(&adapter->global_lock))
             return;
