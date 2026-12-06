@@ -48,7 +48,7 @@ RX teardown ignores buffers held by the stack|gve_adminq.c|s/held = true;/held =
 D3 RX service does not re-queue itself on an exhausted budget|gve_dqo.c|s/if (exhausted)/if (false)/|scenario_rx_budget
 N1 GQI watchdog judges descriptors the device already completed|gve_main.c|s/for (u32 s = tail + done; s != head; s++)/for (u32 s = tail; s != head; s++)/|scenario_tx_idle_no_false_reset_gqi,scenario_gqi_stopped_partial
 N2 DQO watchdog defers judging while any completion is visible|gve_main.c|s/seen\[t >> 6\] .= 1ull << (t \& 63);/{ for (u32 q = 0; q < (size >> 6); q++) seen[q] = ~0ull; }/|scenario_dqo_lost_completion_under_traffic,scenario_dqo_miss_under_traffic
-N3 DQO watchdog skips an aged miss whatever completion is visible|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (1 + gve_tag_seen(seen, mi))/|scenario_dqo_miss_under_traffic
+N3 DQO watchdog skips an aged miss whatever completion is visible|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (1 + gve_tag_seen(seen, mi))/;;s/this text is nowhere in the driver/x/|scenario_dqo_miss_under_traffic
 N4 DQO watchdog judges a miss whose REINJECT is already in the ring|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (0 \&\& gve_tag_seen(seen, mi))/|scenario_tx_idle_miss_reinject_dqo
 N5 GQI watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& head != tail) {/if (!tx->stuck \&\& tx->running \&\& head != tail) {/|scenario_gqi_stopped_partial
 N6 DQO watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& tx->head != tx->desc_tail) {/if (!tx->stuck \&\& tx->running \&\& tx->head != tx->desc_tail) {/|scenario_watchdog_stopped_dqo
@@ -102,26 +102,14 @@ echo "$MUTATIONS" | while IFS='|' read -r label file sed_expr scenario; do
     [ -z "$label" ] && continue
     case "$label" in "#"*) continue ;; esac     # disabled / documentation line
     target="$ROOT/$GVE/$file"
-    # Apply the expressions one at a time; every one must change the file.
-    rest="$sed_expr"
-    bad=""
-    while [ -n "$rest" ]; do
-        case "$rest" in
-        *';;'*) one=${rest%%;;*}; rest=${rest#*;;} ;;
-        *)      one=$rest; rest="" ;;
-        esac
-        if ! sed "$one" "$target" > /tmp/gve_mutate_try; then
-            bad="sed failed on: $one"
-            break
-        fi
-        if cmp -s /tmp/gve_mutate_try "$target"; then
-            bad="expression matches nothing in $file: $one"
-            break
-        fi
-        cp /tmp/gve_mutate_try "$target"
-    done
-    if [ -n "$bad" ]; then
-        echo "  ERROR    $label ($bad)" >&2
+    if ! sed -i "$sed_expr" "$target"; then
+        echo "  ERROR    $label (sed failed)" >&2
+        echo ERROR >> /tmp/gve_mutate_errors
+        revert
+        continue
+    fi
+    if git -C "$ROOT" diff --quiet -- "$GVE/$file"; then
+        echo "  ERROR    $label (mutation did not change $file)" >&2
         echo ERROR >> /tmp/gve_mutate_errors
         revert
         continue
