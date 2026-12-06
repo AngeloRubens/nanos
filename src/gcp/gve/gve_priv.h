@@ -628,6 +628,7 @@ struct gve_stats_dev {
 #define GVE_FLAG_RESETTING      0      /* reset has been scheduled */
 #define GVE_FLAG_ONGOING_RESET  1      /* reset is actively running */
 #define GVE_FLAG_DEVICE_RUNNING 2      /* queues allocated and device operational */
+#define GVE_FLAG_LINK_DIRTY     3      /* a link event met a held global_lock */
 
 /* ------------------------------------------------------------------ */
 /* GQI per-queue structs                                                */
@@ -892,8 +893,7 @@ typedef struct gve {
     struct gve_rx_dqo_queue rx_dqo[GVE_MAX_IO_QUEUES];
 
     closure_struct(thunk, mgmt_irq_handler);
-    closure_struct(thunk, link_up_task);
-    closure_struct(thunk, link_down_task);
+    closure_struct(thunk, link_task);
     closure_struct(thunk, reset_handler);
     u64 flags;                    /* GVE_FLAG_* bits, accessed atomically */
     struct spinlock global_lock;  /* held during full reset sequence */
@@ -934,6 +934,9 @@ static inline void gve_trigger_reset(gve adapter)
 /* ------------------------------------------------------------------ */
 /* Inter-file function declarations                                     */
 /* ------------------------------------------------------------------ */
+
+/* gve_main.c */
+void    gve_global_unlock(gve adapter);
 
 /* gve_adminq.c */
 boolean gve_verify_driver_compatibility(gve adapter);

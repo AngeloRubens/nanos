@@ -34,31 +34,52 @@
 /* Link status                                                          */
 /* ------------------------------------------------------------------ */
 
-closure_func_basic(thunk, void, gve_link_up_task)
+/* Release global_lock and run the link task again if a link event met the
+ * lock held (see gve_link_task).  Every holder of global_lock that can
+ * outlast a link event (the reset, the link task itself) leaves through
+ * here: the dirty flag is checked AFTER the unlock, so an event that set it
+ * while the lock was held is never left without a runner. */
+void gve_global_unlock(gve adapter)
 {
-    gve adapter = struct_from_closure(gve, link_up_task);
-    gve_debug("link up task");
-    /* netif_set_link_up/down update netif->flags with a plain read-modify-
-     * write, which on another CPU can overwrite the reset handler's atomic
-     * clear of NETIF_FLAG_UP.  The reset holds global_lock for its whole
-     * run and re-reads the link state before releasing it, so a link event
-     * that finds the lock taken is covered by the reset and is dropped. */
-    if (!spin_try(&adapter->global_lock))
-        return;
-    if (!(adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET)))
-        netif_set_link_up(&adapter->ndev.n);
     spin_unlock(&adapter->global_lock);
+    if (atomic_test_and_clear_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY))
+        async_apply_bh((thunk)&adapter->link_task);
 }
 
-closure_func_basic(thunk, void, gve_link_down_task)
+/*
+ * gve_link_task — level-triggered link handling.  The mgmt interrupt only
+ * schedules this task; the task reads GVE_REG_DEVICE_STATUS itself, so the
+ * link follows the device's last report however many events were merged.
+ *
+ * netif_set_link_up/down update netif->flags with a plain read-modify-write,
+ * which on another CPU can overwrite the reset handler's atomic clear of
+ * NETIF_FLAG_UP, so the update runs under global_lock (held by the reset for
+ * its whole run).  The lock is also taken by other instances of this task,
+ * so a task that finds it taken must not simply give up: the holder may have
+ * read the status before this event.  It sets GVE_FLAG_LINK_DIRTY and tries
+ * once more (the holder may have released between the first try and the
+ * flag); if the lock is still taken the holder is guaranteed to check the
+ * flag after its unlock (gve_global_unlock) and run the task again.
+ */
+closure_func_basic(thunk, void, gve_link_task)
 {
-    gve adapter = struct_from_closure(gve, link_down_task);
-    gve_debug("link down task");
-    if (!spin_try(&adapter->global_lock))   /* see gve_link_up_task */
-        return;
-    if (!(adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET)))
-        netif_set_link_down(&adapter->ndev.n);
-    spin_unlock(&adapter->global_lock);
+    gve adapter = struct_from_closure(gve, link_task);
+    gve_debug("link task");
+    if (!spin_try(&adapter->global_lock)) {
+        atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY);
+        if (!spin_try(&adapter->global_lock))
+            return;
+    }
+    /* Everything flagged so far is covered by the status read below. */
+    atomic_clear_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY);
+    if (!(adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET))) {
+        u32 status = pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS);
+        if (status & GVE_DEVICE_STATUS_LINK_STATUS)
+            netif_set_link_up(&adapter->ndev.n);
+        else
+            netif_set_link_down(&adapter->ndev.n);
+    }
+    gve_global_unlock(adapter);
 }
 
 closure_func_basic(thunk, void, gve_mgmt_irq)
@@ -78,10 +99,7 @@ closure_func_basic(thunk, void, gve_mgmt_irq)
         }
         return;
     }
-    if (status & GVE_DEVICE_STATUS_LINK_STATUS)
-        async_apply_bh((thunk)&adapter->link_up_task);
-    else
-        async_apply_bh((thunk)&adapter->link_down_task);
+    async_apply_bh((thunk)&adapter->link_task);
 }
 
 /* ------------------------------------------------------------------ */
@@ -205,11 +223,10 @@ closure_func_basic(thunk, void, gve_reset)
     rprintf("GVE: adapter reset complete\n");
     {
         u32 status = pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS);
-        /* Direct calls, as in probe: routing through the link tasks raced
-         * their ONGOING_RESET guard (still set at this point, so a task
+        /* Direct calls, as in probe: routing through the link task raced
+         * its ONGOING_RESET guard (still set at this point, so a task
          * running on another CPU before the clear below would skip the
-         * update) and made the tasks dual-source.  They now have a single
-         * scheduler: the mgmt interrupt. */
+         * update).  Events after this read are caught by gve_global_unlock. */
         if (status & GVE_DEVICE_STATUS_LINK_STATUS)
             netif_set_link_up(net_if);
         else
@@ -217,7 +234,9 @@ closure_func_basic(thunk, void, gve_reset)
     }
     atomic_clear_bit(&adapter->flags, GVE_FLAG_ONGOING_RESET);
     atomic_clear_bit(&adapter->flags, GVE_FLAG_RESETTING);
-    spin_unlock(&adapter->global_lock);
+    /* A link event that arrived after the status read above met this lock
+     * and left the work to the unlock. */
+    gve_global_unlock(adapter);
     return;
 
   done:
@@ -228,29 +247,35 @@ closure_func_basic(thunk, void, gve_reset)
     spin_unlock(&adapter->global_lock);
 }
 
+/* The watchdog reads ring and queue words that another CPU writes, without
+ * a lock: one load each, never split, merged or re-read by the compiler. */
+static inline u32 gve_load32(const u32 *p)
+{
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+
 /*
- * gve_tx_dqo_unread_retires — count the TX completions the device has
- * already posted but cleanup has not read yet, and that would retire a tag.
+ * gve_tx_dqo_visible_retires — mark in `seen` (one bit per tag, zeroed by
+ * the caller) every tag that a TX completion the device has already posted,
+ * but cleanup has not read yet, would retire (PKT without the alt-miss bit,
+ * or REINJECT).
  *
  * The watchdog must not call a packet lost while its completion is sitting
  * in the ring, but it must not stop judging either just because SOME
  * completion is visible: under steady traffic one always is.  So it asks
- * about the exact tags.  With tag < 0 the result is the number of visible
- * PKT/REINJECT completions whose tag carries a submit stamp older than
- * `deadline`; with tag >= 0 it is the number that retire that one tag.
+ * about the exact tags.  One O(ring size) pass; a tag with several visible
+ * completions is one bit, so duplicates cannot explain more than one tag.
  *
  * Lock-free (the watchdog holds no ring lock).  expected_gen flips exactly
  * when compl_head wraps, so it is derived from the one snapshot of
  * compl_head rather than read next to it: two separate reads can pair a
  * wrapped head with the generation of the previous pass.
  */
-static u32 gve_tx_dqo_unread_retires(gve_tx_dqo_queue tx, int tag,
-                                     timestamp now_ts, timestamp deadline)
+static void gve_tx_dqo_visible_retires(gve_tx_dqo_queue tx, u64 *seen)
 {
     u32 size = (u32)tx->mask + 1;
-    u32 h = tx->compl_head;
+    u32 h = gve_load32(&tx->compl_head);
     u8 gen = 1 ^ ((h / size) & 1);   /* initial pass is generation 1 */
-    u32 n = 0;
     for (u32 i = 0; i < size; i++, h++) {
         struct gve_tx_compl_desc_dqo *c = &tx->compl[h & tx->mask];
         u16 itg = c->id_type_gen;
@@ -263,19 +288,16 @@ static u32 gve_tx_dqo_unread_retires(gve_tx_dqo_queue tx, int tag,
              !(ctag & GVE_DQO_ALT_MISS_COMPL_BIT)) ||
             type == GVE_DQO_COMPL_TYPE_REINJECT) {
             u16 t = ctag & tx->mask;
-            if (tag >= 0) {
-                if (t == (u16)tag)
-                    n++;
-            } else {
-                timestamp ts = tx->tx_timestamps[t];
-                if (ts && now_ts - ts > deadline)
-                    n++;
-            }
+            seen[t >> 6] |= 1ull << (t & 63);
         }
         if (!((h + 1) & tx->mask))
             gen ^= 1;
     }
-    return n;
+}
+
+static inline boolean gve_tag_seen(const u64 *seen, u32 t)
+{
+    return !!(seen[t >> 6] & (1ull << (t & 63)));
 }
 
 _Static_assert(GVE_MAX_IO_QUEUES <= 32,
@@ -329,67 +351,78 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
              * tags whose completion is visible in the ring; every other
              * aged stamp is judged now, whatever else is in the ring. */
             if (!tx->stuck) {
-                u32 missed_tx = 0;
-                /* tx_timestamps is per-tag (one stamp per packet, set at
-                 * submit and cleared on retire): scan the whole tag space. */
-                for (u32 s = 0; s <= tx->mask; s++) {
-                    timestamp ts = tx->tx_timestamps[s];
-                    if (!ts)
-                        continue;  /* tag not in flight */
-                    if (now_ts - ts > deadline)
-                        missed_tx++;
-                }
-                if (missed_tx) {
-                    u32 unread = gve_tx_dqo_unread_retires(tx, -1, now_ts,
-                                                           deadline);
-                    missed_tx = missed_tx > unread ? missed_tx - unread : 0;
-                }
-                tx->tx_stats.missing_tx_comp += missed_tx;
-                if (missed_tx > GVE_TX_STUCK_THRESHOLD) {
-                    msg_err("GVE: DQO TX queue %d: %u stuck completions "
-                            "(threshold %u), scheduling reset",
-                            ri, missed_tx, GVE_TX_STUCK_THRESHOLD);
-                    tx->stuck = true;
-                    any_stuck = true;
-                }
-                /* Miss-reinject timeout: DQO MISS completions that never
-                 * get a matching REINJECT within GVE_TX_WATCHDOG_MS indicate
-                 * a device stall.  Checked here (watchdog) not in the hot
-                 * path (same split as ENA check_missing_comp_in_tx_queue);
-                 * the full miss_times scan costs at most mask+1 reads per
-                 * monitored queue per tick.
-                 * The reset is deliberate where the official driver only
-                 * frees the packet: it can do so because its 60s tag-reclaim
-                 * machinery prevents tag reuse afterwards.  Without that
-                 * machinery, not resetting would leak the tag and its
-                 * descriptor-ring slots permanently — the reset IS our
-                 * reclaim path. */
-                for (u32 mi = 0; mi <= tx->mask; mi++) {
-                    if (!tx->miss_times[mi])
-                        continue;
-                    if (now_ts - tx->miss_times[mi] <= deadline)
-                        continue;
-                    /* Its REINJECT (or PKT) is already in the ring and only
-                     * waits for the cleanup scheduled above. */
-                    if (gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,
-                                                  deadline))
-                        continue;
-                    msg_err("GVE: DQO TX queue %d tag %u: miss not "
-                            "reinjected after %d ms, scheduling reset",
-                            ri, mi, GVE_TX_WATCHDOG_MS);
-                    /* Do NOT release the packet or clear the tag state here:
-                     * pending[] and miss_times[] are owned by tx->ring_mtx
-                     * (gve_tx_dqo_retire and gve_destroy_tx_queue_dqo both
-                     * mutate them under it) and the watchdog holds no lock,
-                     * so a REINJECT retiring the same tag on another CPU
-                     * would free the same pbuf twice.  The reset scheduled
-                     * below reclaims it in the teardown, under the lock.
-                     * ENA's watchdog is read-only over buffers for the same
-                     * reason (check_missing_comp_in_tx_queue only counts and
-                     * triggers the reset). */
-                    tx->stuck = true;
-                    any_stuck = true;
-                    break;
+                /* Which tags have a retire waiting in the ring.  Taken
+                 * BEFORE the stamps are read: a cleanup on another CPU
+                 * clears a tag's stamp when it retires it, before it
+                 * advances compl_head past the completion, so a tag retired
+                 * after this pass is no longer stamped when the stamps are
+                 * read.  (Counting the stamps first and the ring second
+                 * calls a tag lost that a concurrent cleanup retires between
+                 * the two steps.)  Allocation failure: judge nothing this
+                 * tick. */
+                u32 nwords = ((u32)tx->mask + 64) >> 6;
+                u64 *seen = allocate_zero(adapter->general,
+                                          nwords * sizeof(u64));
+                if (seen != INVALID_ADDRESS) {
+                    gve_tx_dqo_visible_retires(tx, seen);
+                    read_barrier();
+                    u32 missed_tx = 0;
+                    /* tx_timestamps is per-tag (one stamp per packet, set at
+                     * submit and cleared on retire): scan the whole tag space. */
+                    for (u32 s = 0; s <= tx->mask; s++) {
+                        timestamp ts = tx->tx_timestamps[s];
+                        if (!ts)
+                            continue;  /* tag not in flight */
+                        if (now_ts - ts > deadline && !gve_tag_seen(seen, s))
+                            missed_tx++;
+                    }
+                    tx->tx_stats.missing_tx_comp += missed_tx;
+                    if (missed_tx > GVE_TX_STUCK_THRESHOLD) {
+                        msg_err("GVE: DQO TX queue %d: %u stuck completions "
+                                "(threshold %u), scheduling reset",
+                                ri, missed_tx, GVE_TX_STUCK_THRESHOLD);
+                        tx->stuck = true;
+                        any_stuck = true;
+                    }
+                    /* Miss-reinject timeout: DQO MISS completions that never
+                     * get a matching REINJECT within GVE_TX_WATCHDOG_MS indicate
+                     * a device stall.  Checked here (watchdog) not in the hot
+                     * path (same split as ENA check_missing_comp_in_tx_queue);
+                     * the full miss_times scan costs at most mask+1 reads per
+                     * monitored queue per tick.
+                     * The reset is deliberate where the official driver only
+                     * frees the packet: it can do so because its 60s tag-reclaim
+                     * machinery prevents tag reuse afterwards.  Without that
+                     * machinery, not resetting would leak the tag and its
+                     * descriptor-ring slots permanently — the reset IS our
+                     * reclaim path. */
+                    for (u32 mi = 0; mi <= tx->mask; mi++) {
+                        if (!tx->miss_times[mi])
+                            continue;
+                        if (now_ts - tx->miss_times[mi] <= deadline)
+                            continue;
+                        /* Its REINJECT (or PKT) is already in the ring and only
+                         * waits for the cleanup scheduled above. */
+                        if (gve_tag_seen(seen, mi))
+                            continue;
+                        msg_err("GVE: DQO TX queue %d tag %u: miss not "
+                                "reinjected after %d ms, scheduling reset",
+                                ri, mi, GVE_TX_WATCHDOG_MS);
+                        /* Do NOT release the packet or clear the tag state here:
+                         * pending[] and miss_times[] are owned by tx->ring_mtx
+                         * (gve_tx_dqo_retire and gve_destroy_tx_queue_dqo both
+                         * mutate them under it) and the watchdog holds no lock,
+                         * so a REINJECT retiring the same tag on another CPU
+                         * would free the same pbuf twice.  The reset scheduled
+                         * below reclaims it in the teardown, under the lock.
+                         * ENA's watchdog is read-only over buffers for the same
+                         * reason (check_missing_comp_in_tx_queue only counts and
+                         * triggers the reset). */
+                        tx->stuck = true;
+                        any_stuck = true;
+                        break;
+                    }
+                    deallocate(adapter->general, seen, nwords * sizeof(u64));
                 }
             }
             gve_rx_dqo_queue rx = &adapter->rx_dqo[ri];
@@ -399,11 +432,11 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
             } else {
                 /* CQ-empty guard (mirrors ena_com_cq_empty): if gen bit does
                  * not match expected, no pending completion — no miss possible. */
-                u32 rh = rx->compl_head;
+                u32 rh = gve_load32(&rx->compl_head);
                 u32 slot = rh & rx->mask;
                 u8 gen = !!(rx->compl_ring[slot].pkt_len_gen & GVE_DQO_RX_GEN);
                 /* expected_gen follows compl_head's wraps: derive it from
-                 * the one snapshot (see gve_tx_dqo_unread_retires). */
+                 * the one snapshot (see gve_tx_dqo_visible_retires). */
                 u8 egen = 1 ^ ((rh / ((u32)rx->mask + 1)) & 1);
                 if (gen == egen) {  /* CQ not empty */
                     if (++rx->no_interrupt_event_cnt >
@@ -476,11 +509,16 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
             gve_tx_queue tx = &adapter->tx[ri];
             /* Snapshot in this order: tail first, then the device counter,
              * then head.  Both only move forward, so device_tail - tail_0
-             * never exceeds head_1 - tail_0. */
-            u32 tail = tx->tail;
+             * never exceeds head_1 - tail_0.  The loads are single, plain-
+             * sized accesses the compiler may not reorder or re-read (the
+             * writers run on other CPUs), and read_barrier orders them for
+             * the CPU as well. */
+            u32 tail = gve_load32(&tx->tail);
+            read_barrier();
             u32 device_tail = be32toh(
-                adapter->event_counters[tx->event_counter_idx]);
-            u32 head = tx->head;
+                gve_load32(&adapter->event_counters[tx->event_counter_idx]));
+            read_barrier();
+            u32 head = gve_load32(&tx->head);
             /* Polled TX completion: a queue with work in flight needs its
              * completions read, whether it is running or stopped (a stopped
              * queue whose device completed some descriptors and then
@@ -495,7 +533,12 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
             if (!tx->stuck) {
                 u32 done = device_tail - tail;
                 u32 total = head - tail;
-                if (done > total)   /* counter beyond head: device is lying */
+                /* Two different faults land here and look alike after the
+                 * u32 subtraction: a counter beyond head (done > total) and
+                 * a counter behind tail (the difference wraps to a huge
+                 * value).  Both clamp to "everything completed", so a bad
+                 * counter judges nothing and never causes a reset. */
+                if (done > total)
                     done = total;
                 u32 missed_tx = 0;
                 for (u32 s = tail + done; s != head; s++) {
@@ -523,7 +566,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                 /* CQ-empty guard: if the event counter has not advanced past
                  * rx->tail, the device has no pending completions — no miss. */
                 u32 hw_tail = be32toh(
-                    adapter->event_counters[rx->event_counter_idx]);
+                    gve_load32(&adapter->event_counters[rx->event_counter_idx]));
                 if (hw_tail != rx->tail) {  /* CQ not empty */
                     if (++rx->no_interrupt_event_cnt >
                             GVE_MAX_NO_INTERRUPT_ITERATIONS) {
@@ -674,8 +717,7 @@ static boolean gve_init(gve adapter)
                  0, -1);
     pci_enable_io_and_memory(adapter->pdev);
 
-    init_closure_func(&adapter->link_up_task, thunk, gve_link_up_task);
-    init_closure_func(&adapter->link_down_task, thunk, gve_link_down_task);
+    init_closure_func(&adapter->link_task, thunk, gve_link_task);
     init_closure_func(&adapter->reset_handler, thunk, gve_reset);
     adapter->flags = 0;
     spin_lock_init(&adapter->global_lock);

@@ -28,6 +28,9 @@ revert() { git -C "$ROOT" checkout -- "$GVE" >/dev/null 2>&1; }
 trap revert EXIT INT TERM
 
 # label | file | sed expression | scenario(s), any one of which must fail
+# A mutation may have several sed expressions, separated by ";;".  Each one
+# must change the file on its own: an expression that matches nothing is an
+# ERROR (otherwise one matching expression hides a stale one).
 # (scenarios that exist only in the ThreadSanitizer build, such as the
 # concurrent reset and link-task ones, are proven by `make tsan` and the
 # revert checks, not here: this script builds the plain harness.)
@@ -44,9 +47,9 @@ watchdog frees the pending pbuf unlocked|gve_main.c|s@/\* Do NOT release the pac
 RX teardown ignores buffers held by the stack|gve_adminq.c|s/held = true;/held = false;/|scenario_rx_teardown_stack_ref
 D3 RX service does not re-queue itself on an exhausted budget|gve_dqo.c|s/if (exhausted)/if (false)/|scenario_rx_budget
 N1 GQI watchdog judges descriptors the device already completed|gve_main.c|s/for (u32 s = tail + done; s != head; s++)/for (u32 s = tail; s != head; s++)/|scenario_tx_idle_no_false_reset_gqi,scenario_gqi_stopped_partial
-N2 DQO watchdog defers judging while any completion is visible|gve_main.c|s/if (ts \&\& now_ts - ts > deadline)/if (1)/;s/missed_tx = missed_tx > unread ? missed_tx - unread : 0;/missed_tx = unread ? 0 : missed_tx;/|scenario_dqo_lost_completion_under_traffic,scenario_dqo_miss_under_traffic
-N3 DQO watchdog skips an aged miss whatever completion is visible|gve_main.c|s/if (gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,/if (1 + gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,/|scenario_dqo_miss_under_traffic
-N4 DQO watchdog judges a miss whose REINJECT is already in the ring|gve_main.c|s/if (gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,/if (0 * gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,/|scenario_tx_idle_miss_reinject_dqo
+N2 DQO watchdog defers judging while any completion is visible|gve_main.c|s/seen\[t >> 6\] .= 1ull << (t \& 63);/{ for (u32 q = 0; q < (size >> 6); q++) seen[q] = ~0ull; }/|scenario_dqo_lost_completion_under_traffic,scenario_dqo_miss_under_traffic
+N3 DQO watchdog skips an aged miss whatever completion is visible|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (1 + gve_tag_seen(seen, mi))/|scenario_dqo_miss_under_traffic
+N4 DQO watchdog judges a miss whose REINJECT is already in the ring|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (0 \&\& gve_tag_seen(seen, mi))/|scenario_tx_idle_miss_reinject_dqo
 N5 GQI watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& head != tail) {/if (!tx->stuck \&\& tx->running \&\& head != tail) {/|scenario_gqi_stopped_partial
 N6 DQO watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& tx->head != tx->desc_tail) {/if (!tx->stuck \&\& tx->running \&\& tx->head != tx->desc_tail) {/|scenario_watchdog_stopped_dqo
 N7 watchdog passes run after the rotated loop triggered a reset|gve_main.c|/Re-check before touching any of it/,/return;/s/return;/(void)0;/|scenario_watchdog_dqo_trigger_then_passes
@@ -54,6 +57,10 @@ N8 GQI RX service does not re-queue itself on an exhausted budget|gve_datapath.c
 N10 queue count not capped by the registered-page budget|gve_adminq.c|s/nq = (u32)MIN((u64)nq, MAX(adapter->max_registered_pages \/ min_pair, 1));/(void)min_pair;/|scenario_dqo_qpl_sizing
 N11 device descriptor page not zeroed|gve_adminq.c|s/allocate_zero(adapter->contiguous, PAGESIZE);/allocate(adapter->contiguous, PAGESIZE);/|scenario_describe_zeroed
 N13 in-flight packet cap removed|gve_dqo.c|s/if (inflight >= (complq - complq \/ GVE_TX_MIN_RE_INTERVAL) \/ 2)/if (false)/|scenario_dqo_pending_cap
+N14 DQO watchdog assumes generation 1 whatever lap the head is in|gve_main.c|s/u8 gen = 1 ^ ((h \/ size) \& 1);/u8 gen = 1;/|scenario_dqo_wd_wrap_tx
+N15 RX watchdog guard assumes generation 1 whatever lap the head is in|gve_main.c|s/u8 egen = 1 ^ ((rh \/ ((u32)rx->mask + 1)) \& 1);/u8 egen = 1;/|scenario_dqo_wd_wrap_rx
+N16 DQO watchdog scan does not flip the generation at the ring wrap|gve_main.c|s/if (!((h + 1) \& tx->mask))/if (0)/|scenario_dqo_wd_wrap_tx
+N17 DQO watchdog lets each visible entry explain one more aged tag|gve_main.c|s/seen\[t >> 6\] .= 1ull << (t \& 63);/{ u32 q; for (q = 0; q < size; q++) if (tx->tx_timestamps[q] \&\& !gve_tag_seen(seen, q)) { seen[q >> 6] ^= 1ull << (q \& 63); break; } }/|scenario_dqo_wd_duplicate_completions
 "
 
 T=${MUTANT_TIMEOUT:-120}
@@ -95,14 +102,26 @@ echo "$MUTATIONS" | while IFS='|' read -r label file sed_expr scenario; do
     [ -z "$label" ] && continue
     case "$label" in "#"*) continue ;; esac     # disabled / documentation line
     target="$ROOT/$GVE/$file"
-    if ! sed -i "$sed_expr" "$target"; then
-        echo "  ERROR    $label (sed failed)" >&2
-        echo ERROR >> /tmp/gve_mutate_errors
-        revert
-        continue
-    fi
-    if git -C "$ROOT" diff --quiet -- "$GVE/$file"; then
-        echo "  ERROR    $label (mutation did not change $file)" >&2
+    # Apply the expressions one at a time; every one must change the file.
+    rest="$sed_expr"
+    bad=""
+    while [ -n "$rest" ]; do
+        case "$rest" in
+        *';;'*) one=${rest%%;;*}; rest=${rest#*;;} ;;
+        *)      one=$rest; rest="" ;;
+        esac
+        if ! sed "$one" "$target" > /tmp/gve_mutate_try; then
+            bad="sed failed on: $one"
+            break
+        fi
+        if cmp -s /tmp/gve_mutate_try "$target"; then
+            bad="expression matches nothing in $file: $one"
+            break
+        fi
+        cp /tmp/gve_mutate_try "$target"
+    done
+    if [ -n "$bad" ]; then
+        echo "  ERROR    $label ($bad)" >&2
         echo ERROR >> /tmp/gve_mutate_errors
         revert
         continue

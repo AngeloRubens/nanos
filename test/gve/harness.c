@@ -751,9 +751,21 @@ struct netif *netif_add(struct netif *netif, const void *ip, const void *nm,
     return netif;
 }
 
+/* One-shot hook run right AFTER a DEVICE_STATUS read has taken its value and
+ * before the reader acts on it: whatever the hook does (a link event on
+ * another CPU, say) comes after the status the reader holds. */
+static void (*g_status_read_hook)(void);
+
 u32 pci_bar_read_4(struct pci_bar *b, u64 offset)
 {
     if (b == g_reg_bar) {
+        if (offset == GVE_REG_DEVICE_STATUS && g_status_read_hook) {
+            void (*h)(void) = g_status_read_hook;
+            u32 v = g_dev_status;
+            g_status_read_hook = NULL;
+            h();
+            return v;
+        }
         switch (offset) {
         case GVE_REG_ADMINQ_EVT_CNT: return htobe32(g_evt_cnt);
         case GVE_REG_ADMINQ_PFN:     return g_adminq_pfn_last;
@@ -4121,10 +4133,11 @@ static void scenario_conc_reset_rx_gqi(void)
 
 /* Scenario C7: a link event must not race the reset's atomic clear of
  * NETIF_FLAG_UP.  netif_set_link_up/down update netif->flags with a plain
- * read-modify-write, so the link tasks must not run while the reset holds
- * global_lock (the reset re-reads the link state before it releases it).
- * Observer: with global_lock held by a "reset" the task changes nothing;
- * with the lock free it applies the event. */
+ * read-modify-write, so the link task must not run while the reset holds
+ * global_lock.  An event that meets the lock is not dropped: the holder's
+ * unlock runs the task again.  Observer: with global_lock held by a "reset"
+ * the task changes nothing and queues nothing; the holder's unlock queues
+ * it; the queued run applies what the device reports. */
 static void scenario_link_task_vs_reset(void)
 {
     rprintf("scenario_link_task_vs_reset\n");
@@ -4132,22 +4145,112 @@ static void scenario_link_task_vs_reset(void)
     struct netif *nif = &a->ndev.n;
     nif->flags &= ~NETIF_FLAG_LINK_UP;
 
+    sched_reset();
+    g_defer_bh = 1;
     spin_lock(&a->global_lock);
-    apply((thunk)&a->link_up_task);
+    g_dev_status = GVE_DEVICE_STATUS_LINK_STATUS;
+    apply((thunk)&a->link_task);
     CHECK(!(nif->flags & NETIF_FLAG_LINK_UP),
-          "link-up task touched netif->flags while the reset holds global_lock");
+          "link task touched netif->flags while the reset holds global_lock");
+    CHECK(g_deferred_n == 0, "the task queued nothing while it could not run "
+          "(%d)", g_deferred_n);
     nif->flags |= NETIF_FLAG_LINK_UP;
-    apply((thunk)&a->link_down_task);
+    g_dev_status = 0;
+    apply((thunk)&a->link_task);
     CHECK(nif->flags & NETIF_FLAG_LINK_UP,
-          "link-down task touched netif->flags while the reset holds "
-          "global_lock");
-    spin_unlock(&a->global_lock);
+          "link task touched netif->flags while the reset holds global_lock "
+          "(link down event)");
+    gve_global_unlock(a);
+    CHECK(g_deferred_n == 1,
+          "the unlock after a link event queued the task once (%d)",
+          g_deferred_n);
+    g_defer_bh = 0;
+    drain_deferred();
+    CHECK(!(nif->flags & NETIF_FLAG_LINK_UP),
+          "the queued run applied the device's last report (link down)");
 
-    apply((thunk)&a->link_down_task);
-    CHECK(!(nif->flags & NETIF_FLAG_LINK_UP), "link-down applied with the lock free");
-    apply((thunk)&a->link_up_task);
+    /* An unlock with no event in between queues nothing. */
+    sched_reset();
+    g_defer_bh = 1;
+    spin_lock(&a->global_lock);
+    gve_global_unlock(a);
+    CHECK(g_deferred_n == 0, "unlock without a link event queued the task");
+    g_defer_bh = 0;
+    sched_reset();
+
+    g_dev_status = GVE_DEVICE_STATUS_LINK_STATUS;
+    apply((thunk)&a->link_task);
     CHECK(nif->flags & NETIF_FLAG_LINK_UP, "link-up applied with the lock free");
+    g_dev_status = 0;
+    apply((thunk)&a->link_task);
+    CHECK(!(nif->flags & NETIF_FLAG_LINK_UP),
+          "link-down applied with the lock free");
     CHECK(nif->flags & NETIF_FLAG_UP, "the datapath fence is untouched");
+}
+
+/* Scenario C8: a down/up flap serviced on two CPUs.  The first task is inside
+ * its critical section and has read "down" when the device reports "up" and
+ * the second task runs: it finds the lock taken.  The final link state must
+ * follow the device's last report. */
+static void flap_hook(void)
+{
+    gve a = (gve)g_life_netif->state;
+    g_dev_status = GVE_DEVICE_STATUS_LINK_STATUS;     /* device is up again */
+    apply((thunk)&a->link_task);                      /* CPU 2: lock is taken */
+}
+
+static void scenario_link_flap_not_lost(void)
+{
+    rprintf("scenario_link_flap_not_lost\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    struct netif *nif = &a->ndev.n;
+    nif->flags |= NETIF_FLAG_LINK_UP;
+    g_dev_status = 0;                       /* the device went down */
+    sched_reset();
+    g_defer_bh = 1;
+    g_status_read_hook = flap_hook;
+    apply((thunk)&a->link_task);            /* CPU 1: reads "down", then ... */
+    g_status_read_hook = NULL;
+    g_defer_bh = 0;
+    drain_deferred();
+    CHECK(nif->flags & NETIF_FLAG_LINK_UP,
+          "link-up event that met the link-down task's lock was lost: link "
+          "left down while the device reports up");
+    sched_reset();
+    g_dev_status = 0;
+}
+
+/* Scenario C9: a link event that arrives between the reset's status read and
+ * its unlock must not be lost either (the reset holds global_lock for its
+ * whole run, so the task cannot run and the reset has already read). */
+static void reset_window_hook(void)
+{
+    gve a = (gve)g_life_netif->state;
+    g_dev_status = GVE_DEVICE_STATUS_LINK_STATUS;
+    apply((thunk)&a->link_task);
+}
+
+static void scenario_link_event_in_reset_window(void)
+{
+    rprintf("scenario_link_event_in_reset_window\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    struct netif *nif = &a->ndev.n;
+    g_dev_status = 0;                       /* link down when the reset reads */
+    nif->flags &= ~NETIF_FLAG_LINK_UP;
+    sched_reset();
+    g_defer_bh = 1;
+    g_status_read_hook = reset_window_hook;
+    gve_trigger_reset(a);                   /* queued, deferred */
+    drain_deferred();                       /* runs the reset, then the task */
+    g_status_read_hook = NULL;
+    g_defer_bh = 0;
+    CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+          "adapter is DEVICE_RUNNING after the reset");
+    CHECK(nif->flags & NETIF_FLAG_LINK_UP,
+          "link-up event that arrived after the reset's status read was lost: "
+          "link left down while the device reports up");
+    sched_reset();
+    g_dev_status = 0;
 }
 
 #endif /* GVE_HARNESS_SMP */
@@ -5178,6 +5281,154 @@ static void scenario_dqo_lost_completion_under_traffic(void)
     total_processors = saved_tp;
 }
 
+/* Scenarios 83a-c: the watchdog's view of the TX completion ring and the RX
+ * completion ring when the consumer head is not in the first lap: heads at or
+ * past one ring size, and visible entries that cross the wrap (where the
+ * generation bit flips).  The generation the watchdog expects must follow
+ * the head's lap, and must flip at the wrap inside the scan.
+ *
+ * wd_tx_ring_at puts the completion ring where it stands `start` completions
+ * into the queue's life: every slot behind the head holds this pass's entry
+ * (this pass's generation), every slot ahead of it the previous pass's
+ * (the opposite generation, carrying a tag nothing has in flight, which
+ * reads as a retire if the generation is judged wrongly). */
+static void wd_tx_ring_at(gve_tx_dqo_queue tx, u32 start, u16 stale_tag)
+{
+    u32 size = (u32)tx->mask + 1;
+    u8 egen = 1 ^ ((start / size) & 1);
+    for (u32 p = 0; p < size; p++) {
+        u8 g = p < (start & tx->mask) ? egen : (u8)!egen;
+        tx->compl[p].completion_tag = stale_tag;
+        tx->compl[p].id_type_gen =
+            (u16)((GVE_DQO_COMPL_TYPE_PKT << GVE_DQO_COMPL_TYPE_SHIFT) |
+                  (g ? GVE_DQO_COMPL_GEN_BIT : 0));
+    }
+    tx->compl_head = start;
+    tx->expected_gen = egen;
+    the_dev.tx_compl = tx->compl;
+    the_dev.tx_compl_mask = tx->mask;
+    the_dev.tx_compl_tail = start;
+    the_dev.tx_compl_gen = egen;
+}
+
+/* N packets aged past the deadline; the device has posted `ncompl`
+ * completions starting at ring position `start`: for the i-th aged tag, or
+ * all for tag `dup` when dup >= 0.  `reset` says whether the watchdog must
+ * judge the queue stuck. */
+static void wd_tx_wrap_variant(sstring what, u32 start, u32 ncompl, int dup,
+                               boolean reset)
+{
+    g_desc_tx_entries = 512;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    desc_model_reset();
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    enum { N = GVE_TX_STUCK_THRESHOLD + 12 };
+    struct pbuf *lost[N];
+    u16 tags[N];
+    for (int i = 0; i < N; i++) {
+        lost[i] = make_pkt(64);
+        tags[i] = send_pkt(tx, a, lost[i]);
+    }
+    timestamp old = now(CLOCK_ID_MONOTONIC) -
+                    milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+    for (u32 t = 0; t <= tx->mask; t++)
+        if (tx->tx_timestamps[t])
+            tx->tx_timestamps[t] = old;
+    wd_tx_ring_at(tx, start, tx->mask);       /* tag 511: not in flight */
+    for (u32 i = 0; i < ncompl; i++)
+        dqo_dev_complete_pkt(&the_dev, dup >= 0 ? (u16)dup : tags[i],
+                             GVE_DQO_COMPL_TYPE_PKT);
+    u64 wd0 = a->dev_stats.wd_expired;
+    wd_tick_deferred(a);
+    CHECK((a->dev_stats.wd_expired != wd0) == reset,
+          "%s: head %u (lap %u), %u completions posted for %d aged packets: "
+          "wd_expired %d -> %d, reset %s", what, start, start / 512, ncompl, N,
+          (int)wd0, (int)a->dev_stats.wd_expired,
+          reset ? ss("expected") : ss("not expected"));
+    sched_reset();
+    for (int i = 0; i < N; i++)
+        pbuf_free(lost[i]);
+}
+
+static void scenario_dqo_wd_wrap_tx(void)
+{
+    rprintf("scenario_dqo_wd_wrap_tx\n");
+    int saved_tp = total_processors;
+    enum { N = GVE_TX_STUCK_THRESHOLD + 12 };
+    /* every aged packet's completion is visible: nothing is missing, however
+     * the head and the wrap fall */
+    wd_tx_wrap_variant(ss("lap 0, straddling the wrap"), 512 - 5, N, -1, false);
+    wd_tx_wrap_variant(ss("lap 1, no wrap"), 512 + 30, N, -1, false);
+    wd_tx_wrap_variant(ss("lap 1, straddling the wrap"), 2 * 512 - 5, N, -1,
+                       false);
+    wd_tx_wrap_variant(ss("lap 2, no wrap"), 2 * 512 + 30, N, -1, false);
+    wd_tx_wrap_variant(ss("lap 2, straddling the wrap"), 3 * 512 - 5, N, -1,
+                       false);
+    /* too few visible completions: the rest are missing, in every lap */
+    wd_tx_wrap_variant(ss("lap 0, unexplained"), 512 - 5, 5, -1, true);
+    wd_tx_wrap_variant(ss("lap 1, unexplained"), 512 + 30, 5, -1, true);
+    wd_tx_wrap_variant(ss("lap 2, unexplained"), 2 * 512 + 30, 5, -1, true);
+    total_processors = saved_tp;
+}
+
+/* The same aged packets with a stream of completions that all name ONE tag
+ * (duplicates, as a misbehaving device or a stale replay would post): they
+ * explain one packet, not as many as there are entries.  The other aged
+ * packets are stuck and must be detected. */
+static void scenario_dqo_wd_duplicate_completions(void)
+{
+    rprintf("scenario_dqo_wd_duplicate_completions\n");
+    int saved_tp = total_processors;
+    enum { N = GVE_TX_STUCK_THRESHOLD + 12 };
+    wd_tx_wrap_variant(ss("duplicates, lap 0"), 40, N, 3, true);
+    wd_tx_wrap_variant(ss("duplicates, straddling the wrap"), 512 - 5, N, 3,
+                       true);
+    total_processors = saved_tp;
+}
+
+/* RX: the CQ-empty guard of the no-interrupt check.  With a completion
+ * visible at the head (generation of the head's lap) the queue is not empty
+ * and the missed-interrupt counter runs to a reset; with every slot holding
+ * the previous pass's entry it is empty and nothing happens, in any lap. */
+static void wd_rx_variant(sstring what, u32 lap, u32 off, boolean visible)
+{
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_rx_dqo_queue rx = &a->rx_dqo[0];
+    u32 size = (u32)rx->mask + 1;
+    u32 start = lap * size + off;
+    u8 egen = 1 ^ ((start / size) & 1);
+    for (u32 p = 0; p < size; p++) {
+        u8 g = p < (start & rx->mask) ? egen : (u8)!egen;
+        rx->compl_ring[p].pkt_len_gen = g ? GVE_DQO_RX_GEN : 0;
+    }
+    if (visible)
+        rx->compl_ring[start & rx->mask].pkt_len_gen =
+            egen ? GVE_DQO_RX_GEN : 0;
+    rx->compl_head = start;
+    rx->expected_gen = egen;
+    rx->first_interrupt = false;
+    rx->no_interrupt_event_cnt = GVE_MAX_NO_INTERRUPT_ITERATIONS;
+    wd_tick_deferred(a);
+    CHECK((g_deferred_bh_count == 1) == visible,
+          "%s: head %u (lap %u), completion %s: reset scheduled %d times",
+          what, start, lap, visible ? ss("visible") : ss("absent"),
+          g_deferred_bh_count);
+    sched_reset();
+}
+
+static void scenario_dqo_wd_wrap_rx(void)
+{
+    rprintf("scenario_dqo_wd_wrap_rx\n");
+    int saved_tp = total_processors;
+    for (u32 lap = 0; lap < 4; lap++) {
+        wd_rx_variant(ss("head inside the lap"), lap, 7, true);
+        wd_rx_variant(ss("head inside the lap"), lap, 7, false);
+        wd_rx_variant(ss("head on the last slot"), lap, 255, true);
+        wd_rx_variant(ss("head on the last slot"), lap, 255, false);
+    }
+    total_processors = saved_tp;
+}
+
 /* Scenario 84: a stopped GQI queue whose device completed some descriptors
  * and then stalled.  The watchdog must schedule the cleanup (a stopped queue
  * is not a running one), must judge only the descriptors past the device's
@@ -5448,6 +5699,9 @@ int main(int argc, char **argv)
         S(scenario_tx_requeue_full),
         S(scenario_dqo_miss_under_traffic),
         S(scenario_dqo_lost_completion_under_traffic),
+        S(scenario_dqo_wd_wrap_tx),
+        S(scenario_dqo_wd_duplicate_completions),
+        S(scenario_dqo_wd_wrap_rx),
         S(scenario_gqi_stopped_partial),
         S(scenario_watchdog_dqo_trigger_then_passes),
         S(scenario_rx_budget_gqi),
@@ -5461,6 +5715,8 @@ int main(int argc, char **argv)
         S(scenario_conc_reset_rx),
         S(scenario_conc_reset_rx_gqi),
         S(scenario_link_task_vs_reset),
+        S(scenario_link_flap_not_lost),
+        S(scenario_link_event_in_reset_window),
 #endif
     };
 #undef S

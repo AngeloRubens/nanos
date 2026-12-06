@@ -70,6 +70,7 @@ $(CONTGEN):
 
 .PHONY: run sanitize tsan litmus mutate clean
 run: gve_harness
+	./srccheck.sh
 	./gve_harness
 
 sanitize: gve_harness_san
