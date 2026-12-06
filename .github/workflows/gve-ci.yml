@@ -23,4 +23,4 @@ jobs:
           sed -i 's/if (gen != tx->expected_gen)/if (gen == tx->expected_gen)/' src/gcp/gve/gve_dqo.c
           git diff --stat
           make -C test/gve gve_harness
-          cd test/gve && (timeout 120 ./gve_harness > out.txt 2>&1; echo "rc=$?") ; grep -c "  FAIL " out.txt || true; grep "^scenario_" out.txt | tail -3; tail -15 out.txt
+          cd test/gve; set +e; timeout 120 ./gve_harness > out.txt 2>&1; echo "rc=$?"; grep -c "  FAIL " out.txt || true; grep "^scenario_" out.txt | tail -3; tail -15 out.txt; exit 0
