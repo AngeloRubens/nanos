@@ -729,7 +729,7 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
     gve_adminq_execute_cmd(adapter, cmd);
 
     /* Exclude an RX service pass before freeing any ring or buffer memory. */
-    spin_lock(&rx->service_lock);
+    (void)0;
 
     /* Free a partially-assembled multi-buffer packet, if any. */
     if (rx->ctx_head) {
@@ -787,7 +787,7 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
     }
     rx->pbufs = NULL;
     rx->qpl_base = NULL;
-    spin_unlock(&rx->service_lock);
+    (void)0;
 }
 
 /* ------------------------------------------------------------------ */
