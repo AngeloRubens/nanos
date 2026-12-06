@@ -3,10 +3,15 @@
 # (no assertTrue(true)) by injecting realistic bugs into the DRIVER and
 # confirming the suite catches each one.
 #
-# For every mutation: apply it, force a clean rebuild, run `make run`, then
-# revert. A mutation is CAUGHT only when the harness builds, runs, and the
-# named scenario fails. Unchanged mutations, build/runtime failures, and
-# failures in a different scenario are errors; they cannot count as coverage.
+# For every mutation: apply it, force a clean rebuild of gve_harness, revert
+# the source, then run the named scenario(s) ONE AT A TIME through the
+# harness's own dispatcher (`./gve_harness <scenario>`).  A mutation is
+# CAUGHT only when one of its named scenarios fails (FAIL lines, an abort, or
+# a timeout inside that scenario).  A scenario that passes on the mutant
+# does not catch it; a mutation no named scenario catches SURVIVED.  A
+# scenario name the harness does not know, a scenario that already fails on
+# the unmutated driver, an unchanged file or a build failure is an ERROR:
+# none of them can count as coverage.
 #
 # Mutations span distinct subsystems so a survivor pinpoints which area is
 # under-checked.  Run from test/gve:  ./mutate-check.sh
@@ -22,7 +27,10 @@ fi
 revert() { git -C "$ROOT" checkout -- "$GVE" >/dev/null 2>&1; }
 trap revert EXIT INT TERM
 
-# label | file | sed expression | scenario expected to fail
+# label | file | sed expression | scenario(s), any one of which must fail
+# (scenarios that exist only in the ThreadSanitizer build, such as the
+# concurrent reset and link-task ones, are proven by `make tsan` and the
+# revert checks, not here: this script builds the plain harness.)
 MUTATIONS="
 DQO doorbell endianness (LE->BE)|gve_dqo.c|s/tx->head & tx->mask);/htobe32(tx->head \\& tx->mask));/g|scenario_doorbell_format
 ring-size canonical restore removed|gve_adminq.c|s/adapter->tx_desc_cnt      = adapter->tx_desc_cnt_dev;/adapter->tx_desc_cnt      = adapter->tx_desc_cnt;/|scenario_ring_size_restore
@@ -35,10 +43,53 @@ MSI-X error path tears down unset slots|gve_main.c|s/for (u32 j = 0; j < i; j++)
 watchdog frees the pending pbuf unlocked|gve_main.c|s@/\* Do NOT release the packet or clear the tag state here:@if (tx->pending[mi]) { pbuf_free(tx->pending[mi]); tx->pending[mi] = NULL; } tx->miss_times[mi] = 0; /*@|scenario_watchdog_no_free
 RX teardown ignores buffers held by the stack|gve_adminq.c|s/held = true;/held = false;/|scenario_rx_teardown_stack_ref
 D3 RX service does not re-queue itself on an exhausted budget|gve_dqo.c|s/if (exhausted)/if (false)/|scenario_rx_budget
-N1 watchdog judges visible completions before queued cleanup|gve_main.c|s/if (!tx->stuck && !tx_compl_pending)/if (!tx->stuck)/g|scenario_tx_idle_no_false_reset_gqi,scenario_tx_idle_miss_reinject_dqo
+N1 GQI watchdog judges descriptors the device already completed|gve_main.c|s/for (u32 s = tail + done; s != head; s++)/for (u32 s = tail; s != head; s++)/|scenario_tx_idle_no_false_reset_gqi,scenario_gqi_stopped_partial
+N2 DQO watchdog gives credit for any visible completion|gve_main.c|s/missed_tx = missed_tx > unread ? missed_tx - unread : 0;/missed_tx = unread ? 0 : missed_tx;/|scenario_dqo_lost_completion_under_traffic
+N3 DQO watchdog skips an aged miss whatever completion is visible|gve_main.c|s/if (gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,/if (1 + gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,/|scenario_dqo_miss_under_traffic
+N4 DQO watchdog judges a miss whose REINJECT is already in the ring|gve_main.c|s/if (gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,/if (0 * gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,/|scenario_tx_idle_miss_reinject_dqo
+N5 GQI watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& head != tail) {/if (!tx->stuck \&\& tx->running \&\& head != tail) {/|scenario_gqi_stopped_partial
+N6 DQO watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& tx->head != tx->desc_tail) {/if (!tx->stuck \&\& tx->running \&\& tx->head != tx->desc_tail) {/|scenario_watchdog_stopped_dqo
+N7 watchdog passes run after the rotated loop triggered a reset|gve_main.c|/Re-check before touching any of it/,/return;/s/return;/(void)0;/|scenario_watchdog_dqo_trigger_then_passes
+N8 GQI RX service does not re-queue itself on an exhausted budget|gve_datapath.c|s/if (exhausted)/if (false)/|scenario_rx_budget_gqi
+N10 queue count not capped by the registered-page budget|gve_adminq.c|s/nq = (u32)MIN((u64)nq, MAX(adapter->max_registered_pages \/ min_pair, 1));/(void)min_pair;/|scenario_dqo_qpl_sizing
+N11 device descriptor page not zeroed|gve_adminq.c|s/allocate_zero(adapter->contiguous, PAGESIZE);/allocate(adapter->contiguous, PAGESIZE);/|scenario_describe_zeroed
+N13 in-flight packet cap removed|gve_dqo.c|s/if (inflight >= (complq - complq \/ GVE_TX_MIN_RE_INTERVAL) \/ 2)/if (false)/|scenario_dqo_pending_cap
 "
 
+T=${MUTANT_TIMEOUT:-120}
 rm -f /tmp/gve_mutate_fail /tmp/gve_mutate_errors
+
+# run_scenario <name>: run one scenario through the dispatcher.  Sets
+#   rc, out.  rc 2 with "unknown scenario" means the harness has no such name.
+run_scenario() {
+    out=$(timeout -k 5 "$T" ./gve_harness "$1" 2>&1); rc=$?
+}
+
+# Baseline: the unmutated driver must pass every named scenario (and every
+# name must exist), otherwise a "caught" result below would prove nothing.
+make clean >/dev/null 2>&1
+if ! bout=$(make gve_harness 2>&1); then
+    echo "ERROR: baseline harness build failed" >&2
+    echo "$bout" | tail -20 >&2
+    exit 1
+fi
+base_bad=0
+for sc in $(echo "$MUTATIONS" | awk -F'|' 'NF>=4 {print $4}' | tr ',' '\n' | sort -u); do
+    run_scenario "$sc"
+    if [ "$rc" -eq 2 ] && echo "$out" | grep -q "unknown scenario"; then
+        echo "  ERROR    baseline: harness has no scenario named $sc" >&2
+        base_bad=1
+    elif [ "$rc" -ne 0 ]; then
+        echo "  ERROR    baseline: scenario $sc fails on the unmutated driver (rc=$rc)" >&2
+        echo "$out" | grep "FAIL" | head -5 >&2
+        base_bad=1
+    fi
+done
+if [ "$base_bad" -ne 0 ]; then
+    echo "===== FAIL: baseline scenarios are not all runnable and green =====" >&2
+    exit 1
+fi
+
 echo "===== gve mutation testing (each mutation MUST be caught) ====="
 echo "$MUTATIONS" | while IFS='|' read -r label file sed_expr scenario; do
     [ -z "$label" ] && continue
@@ -62,9 +113,7 @@ echo "$MUTATIONS" | while IFS='|' read -r label file sed_expr scenario; do
         revert
         continue
     fi
-    # Build first: a build failure is an ERROR (never coverage).  Then run
-    # the harness under a time bound: a hang or abort of the mutated driver
-    # is the harness detecting the bug, so it counts as CAUGHT.
+    # A build failure is an ERROR (never coverage).
     if ! bout=$(make gve_harness 2>&1); then
         revert
         printf "  ERROR    %-42s (build failed)\n" "$label"
@@ -73,20 +122,34 @@ echo "$MUTATIONS" | while IFS='|' read -r label file sed_expr scenario; do
         continue
     fi
     revert
-    out=$(timeout -k 5 "${MUTANT_TIMEOUT:-120}" ./gve_harness 2>&1); rc=$?
-    fails=$(echo "$out" | grep -c "  FAIL " || true)
-    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-        printf "  CAUGHT   %-42s (harness timed out after %ss: hang detected)\n" "$label" "${MUTANT_TIMEOUT:-120}"
-    elif ! echo "$out" | grep -q "checks,"; then
-        printf "  CAUGHT   %-42s (harness aborted, rc=%s, before completing)\n" "$label" "$rc"
-    elif [ "$rc" -eq 0 ]; then
-        printf "  SURVIVED %-42s  <-- VACUOUS TEST\n" "$label"
-        echo "VACUOUS" > /tmp/gve_mutate_fail
-    elif ! echo "$out" | grep -Eq "FAIL ($(echo "$scenario" | tr ',' '|')):"; then
-        printf "  ERROR    %-42s (%s failed, expected one of %s)\n" "$label" "$fails" "$scenario"
+    # Ask each named scenario in turn; a scenario that fails, aborts or hangs
+    # on the mutant has caught it.
+    caught=""
+    unknown=""
+    for sc in $(echo "$scenario" | tr ',' ' '); do
+        run_scenario "$sc"
+        if [ "$rc" -eq 2 ] && echo "$out" | grep -q "unknown scenario"; then
+            unknown="$unknown $sc"
+        elif [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+            caught="$sc (timed out after ${T}s: hang)"
+            break
+        elif [ "$rc" -ne 0 ]; then
+            if echo "$out" | grep -q "checks,"; then
+                caught="$sc ($(echo "$out" | grep -c "  FAIL ") FAIL lines)"
+            else
+                caught="$sc (aborted, rc=$rc)"
+            fi
+            break
+        fi
+    done
+    if [ -n "$unknown" ]; then
+        printf "  ERROR    %-42s (unknown scenario:%s)\n" "$label" "$unknown"
         echo ERROR >> /tmp/gve_mutate_errors
+    elif [ -n "$caught" ]; then
+        printf "  CAUGHT   %-42s by %s\n" "$label" "$caught"
     else
-        printf "  CAUGHT   %-42s (%s fail; target scenario)\n" "$label" "$fails"
+        printf "  SURVIVED %-42s  <-- VACUOUS TEST (none of: %s failed)\n" "$label" "$scenario"
+        echo "VACUOUS" > /tmp/gve_mutate_fail
     fi
 done
 
