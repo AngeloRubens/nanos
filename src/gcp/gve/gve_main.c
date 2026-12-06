@@ -328,7 +328,13 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
              * device already posted is not "missing".  Exclude exactly the
              * tags whose completion is visible in the ring; every other
              * aged stamp is judged now, whatever else is in the ring. */
-            if (!tx->stuck) {
+            boolean tx_compl_pending = false;
+            if (tx->head != tx->desc_tail) {
+                u32 slot = tx->compl_head & tx->mask;
+                u16 itg = tx->compl[slot].id_type_gen;
+                tx_compl_pending = !!(itg & GVE_DQO_COMPL_GEN_BIT) == tx->expected_gen;
+            }
+            if (!tx->stuck && !tx_compl_pending) {
                 u32 missed_tx = 0;
                 /* tx_timestamps is per-tag (one stamp per packet, set at
                  * submit and cleared on retire): scan the whole tag space. */
