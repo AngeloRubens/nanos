@@ -499,7 +499,7 @@ closure_func_basic(thunk, void, gve_rx_service)
      * again for work that was already there.  Queue another run (bhqueue,
      * as the IRQ handler does) instead of waiting for unrelated traffic or
      * the watchdog. */
-    if (exhausted)
+    if (false && exhausted)
         async_apply_bh((thunk)&rx->service);
   out:
     spin_unlock(&rx->service_lock);
