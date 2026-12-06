@@ -909,16 +909,15 @@ typedef struct gve {
  * reads are not torn or cached across the service loops. */
 static inline boolean gve_netif_up(struct netif *n)
 {
-    return !!(__atomic_load_n(&n->flags, __ATOMIC_RELAXED) & NETIF_FLAG_UP);
+    return !!(n->flags & NETIF_FLAG_UP);
 }
 
 static inline void gve_netif_set_up(struct netif *n, boolean up)
 {
     if (up)
-        __atomic_fetch_or(&n->flags, NETIF_FLAG_UP, __ATOMIC_SEQ_CST);
+        n->flags |= NETIF_FLAG_UP;
     else
-        __atomic_fetch_and(&n->flags, (typeof(n->flags))~NETIF_FLAG_UP,
-                           __ATOMIC_SEQ_CST);
+        n->flags &= ~NETIF_FLAG_UP;
 }
 
 /* Schedule a reset exactly once; subsequent callers are no-ops.
