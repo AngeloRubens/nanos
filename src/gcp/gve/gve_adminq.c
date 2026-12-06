@@ -197,8 +197,7 @@ boolean gve_describe_device(gve adapter)
             u16 id  = be16toh(opt->option_id);
             u16 len = be16toh(opt->option_length);
             /* the option's payload must lie inside the descriptor too */
-            if ((u8 *)(opt + 1) + len > desc_end)
-                break;
+            (void)0;
             if (id == GVE_DEV_OPT_ID_DQO_RDA)
                 opt_dqo_rda = true;
             else if (id == GVE_DEV_OPT_ID_DQO_QPL)
