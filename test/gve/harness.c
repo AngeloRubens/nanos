@@ -4047,10 +4047,12 @@ static void scenario_conc_reset_rx(void)
  * also exclude a running RX service before it frees the descriptor and data
  * rings; the DQO destroy takes the same lock but is a different function. */
 static gve_rx_queue g_cr_rx_gqi;
+static int g_cr_gqi_done;       /* the service thread returned */
 static void *cr_service_thread_gqi(void *arg)
 {
     (void)arg;
     apply((thunk)&g_cr_rx_gqi->service);
+    __atomic_store_n(&g_cr_gqi_done, 1, __ATOMIC_SEQ_CST);
     return NULL;
 }
 
@@ -4075,11 +4077,25 @@ static void scenario_conc_reset_rx_gqi(void)
     a->contiguous = record_heap();
     g_input_hook = cr_input_hook;
 
+    g_cr_gqi_done = 0;
     pthread_t ta, tb;
     pthread_create(&ta, NULL, cr_service_thread_gqi, NULL);
     pthread_create(&tb, NULL, cr_reset_thread, NULL);
-    pthread_join(ta, NULL);
     pthread_join(tb, NULL);
+    /* Bounded wait for the service: one that kept running over rings the
+     * reset freed can spin forever (it reads garbage descriptors and
+     * re-queues itself), and a hung join would end the whole run without a
+     * verdict.  A thread that does not return is reported and abandoned. */
+    for (int i = 0; i < 100 &&
+             !__atomic_load_n(&g_cr_gqi_done, __ATOMIC_SEQ_CST); i++)
+        sleep_ms(100);
+    boolean returned = __atomic_load_n(&g_cr_gqi_done, __ATOMIC_SEQ_CST);
+    if (returned)
+        pthread_join(ta, NULL);
+    else
+        pthread_detach(ta);
+    CHECK(returned,
+          "the GQI RX service did not return after the reset freed its rings");
 
     g_input_hook = NULL;
     a->contiguous = gh;
