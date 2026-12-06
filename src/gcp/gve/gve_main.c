@@ -295,7 +295,7 @@ static void gve_tx_dqo_visible_retires(gve_tx_dqo_queue tx, u64 *seen)
             u16 t = ctag & tx->mask;
             seen[t >> 6] |= 1ull << (t & 63);
         }
-        if (!((h + 1) & tx->mask))
+        if (0)
             gen ^= 1;
     }
 }
