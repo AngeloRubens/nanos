@@ -4688,7 +4688,7 @@ static void scenario_tx_requeue_full(void)
     g1_variant(GVE_DEV_OPT_ID_GQI_RDA, false, ss("GQI-RDA"));
 }
 
-int main(int argc, char **argv)
+static int main_orig(int argc, char **argv)
 {
     gh = init_process_runtime();
     kernel_timers = allocate_timerqueue(gh, 0, ss("harness"));
@@ -4779,6 +4779,105 @@ int main(int argc, char **argv)
     scenario_conc_reset_rx();
 #endif
 
+    rprintf("\n%d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
+/* ---- review probes (check branch only) ---- */
+
+/* P1: a DQO MISS that is never reinjected must still be detected while
+ * ordinary traffic keeps one fresh completion visible at the consumer head
+ * at every watchdog tick. */
+static void probe_dqo_miss_under_traffic(void)
+{
+    rprintf("probe_dqo_miss_under_traffic\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    struct pbuf *p0 = make_pkt(100);
+    u16 tag0 = send_pkt(tx, a, p0);
+    the_dev.tx_compl = tx->compl;
+    the_dev.tx_compl_mask = tx->mask;
+    the_dev.tx_compl_tail = tx->compl_head;
+    the_dev.tx_compl_gen = tx->expected_gen;
+    dqo_dev_complete_pkt(&the_dev, tag0, GVE_DQO_COMPL_TYPE_MISS);
+    run_cleanup(tx);
+    CHECK(tx->miss_times[tag0] != 0, "P1 miss recorded for tag %d", tag0);
+    tx->miss_times[tag0] = now(CLOCK_ID_MONOTONIC) -
+                           milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+    u64 wd0 = a->dev_stats.wd_expired;
+    int detected = 0;
+    for (int tick = 0; tick < 5 && !detected; tick++) {
+        struct pbuf *p = make_pkt(64);
+        u16 tag = send_pkt(tx, a, p);
+        dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+        sched_reset();
+        g_defer_bh = 1;
+        g_defer_async = 1;
+        a->next_monitored_tx_qid = 0;
+        apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+        g_defer_async = 0;
+        g_defer_bh = 0;
+        if (a->dev_stats.wd_expired != wd0)
+            detected = tick + 1;
+        else
+            drain_deferred();
+    }
+    CHECK(detected,
+          "P1 MISS not reinjected for over %d ms never detected in 5 ticks "
+          "while traffic keeps a completion visible", GVE_TX_WATCHDOG_MS);
+    rprintf("P1 detected at tick %d\n", detected);
+}
+
+/* P2: a stopped GQI queue whose device completed one descriptor and then
+ * stalled (ring full, no further transmit) must still be detected. */
+static void probe_gqi_stopped_partial(void)
+{
+    rprintf("probe_gqi_stopped_partial\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_GQI_RDA, 1);
+    gve_tx_queue tx = &a->tx[0];
+    int sent = 0;
+    while (tx->running && sent < 400) {
+        struct pbuf *p = make_pkt(64);
+        sent++;
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+    }
+    CHECK(!tx->running, "P2 GQI queue stopped (%d sent)", sent);
+    a->event_counters[tx->event_counter_idx] = htobe32(tx->tail + 1);
+    timestamp old = now(CLOCK_ID_MONOTONIC) -
+                    milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+    for (u32 s = tx->tail; s != tx->head; s++)
+        if (tx->tx_timestamps[s & tx->mask])
+            tx->tx_timestamps[s & tx->mask] = old;
+    u64 wd0 = a->dev_stats.wd_expired;
+    int detected = 0;
+    for (int tick = 0; tick < 5 && !detected; tick++) {
+        sched_reset();
+        g_defer_bh = 1;
+        g_defer_async = 1;
+        a->next_monitored_tx_qid = 0;
+        apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+        g_defer_async = 0;
+        g_defer_bh = 0;
+        if (a->dev_stats.wd_expired != wd0)
+            detected = tick + 1;
+        else
+            drain_deferred();
+    }
+    CHECK(detected,
+          "P2 stopped GQI queue with %d stale descriptors and one unread "
+          "completion never detected in 5 ticks", (int)(tx->head - tx->tail));
+    rprintf("P2 detected at tick %d\n", detected);
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    gh = init_process_runtime();
+    kernel_timers = allocate_timerqueue(gh, 0, ss("harness"));
+    failures = checks = 0;
+    probe_dqo_miss_under_traffic();
+    probe_gqi_stopped_partial();
+    
     rprintf("\n%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
