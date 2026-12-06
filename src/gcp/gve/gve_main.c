@@ -485,7 +485,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
              * completions read, whether it is running or stopped (a stopped
              * queue whose device completed some descriptors and then
              * stalled would otherwise never be cleaned). */
-            if (!tx->stuck && head != tail) {
+            if (!tx->stuck && tx->running && head != tail) {
                 kicked |= 1u << ri;
                 async_apply((thunk)&tx->enqueue_task);
             }
