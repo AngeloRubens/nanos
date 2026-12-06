@@ -280,7 +280,7 @@ static void gve_tx_dqo_visible_retires(gve_tx_dqo_queue tx, u64 *seen)
 {
     u32 size = (u32)tx->mask + 1;
     u32 h = gve_load32(&tx->compl_head);
-    u8 gen = 1 ^ ((h / size) & 1);   /* initial pass is generation 1 */
+    u8 gen = 1;   /* initial pass is generation 1 */
     for (u32 i = 0; i < size; i++, h++) {
         struct gve_tx_compl_desc_dqo *c = &tx->compl[h & tx->mask];
         u16 itg = c->id_type_gen;
