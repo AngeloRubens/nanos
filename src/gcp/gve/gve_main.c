@@ -513,7 +513,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
              * sized accesses the compiler may not reorder or re-read (the
              * writers run on other CPUs), and read_barrier orders them for
              * the CPU as well. */
-            u32 tail = gve_load32(&tx->tail);
+            u32 tail = tx->tail;
             read_barrier();
             u32 device_tail = be32toh(
                 gve_load32(&adapter->event_counters[tx->event_counter_idx]));
