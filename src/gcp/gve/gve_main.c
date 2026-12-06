@@ -249,7 +249,7 @@ static u32 gve_tx_dqo_unread_retires(gve_tx_dqo_queue tx, int tag,
 {
     u32 size = (u32)tx->mask + 1;
     u32 h = tx->compl_head;
-    u8 gen = 1 ^ ((h / size) & 1);   /* initial pass is generation 1 */
+    u8 gen = 1;   /* MUTANT: lap ignored */
     u32 n = 0;
     for (u32 i = 0; i < size; i++, h++) {
         struct gve_tx_compl_desc_dqo *c = &tx->compl[h & tx->mask];
