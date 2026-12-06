@@ -498,7 +498,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                 if (done > total)   /* counter beyond head: device is lying */
                     done = total;
                 u32 missed_tx = 0;
-                for (u32 s = tail + done; s != head; s++) {
+                for (u32 s = tail; s != head; s++) {
                     timestamp ts = tx->tx_timestamps[s & tx->mask];
                     if (!ts)
                         continue;  /* seg descriptor or already retired */
