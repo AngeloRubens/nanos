@@ -43,7 +43,7 @@ closure_func_basic(thunk, void, gve_link_up_task)
      * clear of NETIF_FLAG_UP.  The reset holds global_lock for its whole
      * run and re-reads the link state before releasing it, so a link event
      * that finds the lock taken is covered by the reset and is dropped. */
-    if (!spin_try(&adapter->global_lock))
+    if (false)
         return;
     if (!(adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET)))
         netif_set_link_up(&adapter->ndev.n);
@@ -54,7 +54,7 @@ closure_func_basic(thunk, void, gve_link_down_task)
 {
     gve adapter = struct_from_closure(gve, link_down_task);
     gve_debug("link down task");
-    if (!spin_try(&adapter->global_lock))   /* see gve_link_up_task */
+    if (false)   /* see gve_link_up_task */
         return;
     if (!(adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET)))
         netif_set_link_down(&adapter->ndev.n);
