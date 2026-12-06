@@ -4156,7 +4156,7 @@ static void scenario_ring_sizes(void)
             struct pbuf *p = make_pkt(100);
             u16 tag = send_pkt(tx, adapter, p);
             CHECK(tx->head >= 2, "DQO%s TX size %u: descriptors written",
-                  qpl ? "-QPL" : "-RDA", n);
+                  qpl ? ss("-QPL") : ss("-RDA"), n);
             dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
             run_cleanup(tx);
             pbuf_free(p);
@@ -4167,10 +4167,10 @@ static void scenario_ring_sizes(void)
             dqo_dev_rx_complete(rx, 100, true, false);
             run_rx_service(rx);
             CHECK(rx_delivered == d + 1, "DQO%s RX size %u: packet delivered",
-                  qpl ? "-QPL" : "-RDA", n);
+                  qpl ? ss("-QPL") : ss("-RDA"), n);
             free_rx_dqo(rx);
             CHECK(pbufs_live == live, "DQO%s size %u: no leak",
-                  qpl ? "-QPL" : "-RDA", n);
+                  qpl ? ss("-QPL") : ss("-RDA"), n);
         }
 
         /* GQI-RDA and GQI-QPL TX + RX. */
@@ -4184,7 +4184,7 @@ static void scenario_ring_sizes(void)
             struct pbuf *p = make_pkt(100);
             adapter->ndev.n.linkoutput(&adapter->ndev.n, p);
             CHECK(tx->head >= 1, "GQI-%s TX size %u: descriptor written",
-                  rda ? "RDA" : "QPL", n);
+                  rda ? ss("RDA") : ss("QPL"), n);
             gqi_dev_tx_complete_all(adapter, tx);
             run_tx_gqi_cleanup(tx);
             pbuf_free(p);
@@ -4194,9 +4194,9 @@ static void scenario_ring_sizes(void)
             gqi_dev_rx_complete(rx, 100, 0);
             apply((thunk)&rx->service);
             CHECK(rx_delivered == d + 1, "GQI-%s RX size %u: packet delivered",
-                  rda ? "RDA" : "QPL", n);
+                  rda ? ss("RDA") : ss("QPL"), n);
             CHECK(pbufs_live == live, "GQI-%s size %u: no leak (TX path)",
-                  rda ? "RDA" : "QPL", n);
+                  rda ? ss("RDA") : ss("QPL"), n);
         }
     }
 }
@@ -5197,7 +5197,7 @@ static void gqi_stopped_variant(sstring what, u32 stale, boolean reset)
     CHECK((a->dev_stats.wd_expired != wd0) == reset,
           "%s: %d completed and %d stale descriptors: wd_expired %d -> %d, "
           "reset %s", what, (int)done, (int)(inflight - done), (int)wd0,
-          (int)a->dev_stats.wd_expired, reset ? "expected" : "not expected");
+          (int)a->dev_stats.wd_expired, reset ? ss("expected") : ss("not expected"));
     sched_reset();
     for (int i = 0; i < sent; i++)
         pbuf_free(kept[i]);
@@ -5451,7 +5451,8 @@ int main(int argc, char **argv)
     const u32 nscenarios = sizeof(scenarios) / sizeof(scenarios[0]);
 
     if (argc > 2) {
-        rprintf("usage: %s [scenario_name]\n", argv[0]);
+        rprintf("usage: %s [scenario_name]\n",
+                sstring_from_cstring(argv[0], 256));
         return 2;
     }
     gh = init_process_runtime();
@@ -5468,7 +5469,8 @@ int main(int argc, char **argv)
             }
         }
         if (!found) {
-            rprintf("unknown scenario: %s\n", argv[1]);
+            rprintf("unknown scenario: %s\n",
+                    sstring_from_cstring(argv[1], 256));
             return 2;
         }
     } else {

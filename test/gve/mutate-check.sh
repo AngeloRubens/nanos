@@ -44,7 +44,7 @@ watchdog frees the pending pbuf unlocked|gve_main.c|s@/\* Do NOT release the pac
 RX teardown ignores buffers held by the stack|gve_adminq.c|s/held = true;/held = false;/|scenario_rx_teardown_stack_ref
 D3 RX service does not re-queue itself on an exhausted budget|gve_dqo.c|s/if (exhausted)/if (false)/|scenario_rx_budget
 N1 GQI watchdog judges descriptors the device already completed|gve_main.c|s/for (u32 s = tail + done; s != head; s++)/for (u32 s = tail; s != head; s++)/|scenario_tx_idle_no_false_reset_gqi,scenario_gqi_stopped_partial
-N2 DQO watchdog gives credit for any visible completion|gve_main.c|s/missed_tx = missed_tx > unread ? missed_tx - unread : 0;/missed_tx = unread ? 0 : missed_tx;/|scenario_dqo_lost_completion_under_traffic
+N2 DQO watchdog defers judging while any completion is visible|gve_main.c|s/if (ts \&\& now_ts - ts > deadline)/if (1)/;s/missed_tx = missed_tx > unread ? missed_tx - unread : 0;/missed_tx = unread ? 0 : missed_tx;/|scenario_dqo_lost_completion_under_traffic,scenario_dqo_miss_under_traffic
 N3 DQO watchdog skips an aged miss whatever completion is visible|gve_main.c|s/if (gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,/if (1 + gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,/|scenario_dqo_miss_under_traffic
 N4 DQO watchdog judges a miss whose REINJECT is already in the ring|gve_main.c|s/if (gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,/if (0 * gve_tx_dqo_unread_retires(tx, (int)mi, now_ts,/|scenario_tx_idle_miss_reinject_dqo
 N5 GQI watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& head != tail) {/if (!tx->stuck \&\& tx->running \&\& head != tail) {/|scenario_gqi_stopped_partial
