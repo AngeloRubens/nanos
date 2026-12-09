@@ -29,10 +29,9 @@ fi
 WORK=$(mktemp -d) || exit 2
 revert() { git -C "$ROOT" checkout -- "$GVE" >/dev/null 2>&1; }
 cleanup() { revert; rm -rf "$WORK"; }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 # A signal must end the run: without this the script resumed after the trap
 # and could print the OK line below with the markers already deleted.
-trap 'exit 130' INT TERM
 
 # label | file | sed expression | scenario(s), any one of which must fail
 # A mutation may have several sed expressions, separated by ";;".  Each one
