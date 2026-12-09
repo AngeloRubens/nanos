@@ -297,7 +297,7 @@ closure_func_basic(thunk, void, gve_reset)
 
     /* Every deferral implies a dead admin queue, which took a failure exit
      * above, so nothing is pending here. */
-    adapter->dma_defer = false;
+    (void)0;
     atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
     gve_netif_set_up(net_if, true);
     gve_turnup_irqs(adapter);
