@@ -111,7 +111,9 @@ if [ "$base_bad" -ne 0 ]; then
 fi
 
 echo "===== gve mutation testing (each mutation MUST be caught) ====="
-echo "$MUTATIONS" | while IFS='|' read -r label file sed_expr scenario; do
+# The loop runs in the main shell (here-document, no pipe) so the INT/TERM
+# trap above fires as soon as the foreground child ends, not after the loop.
+while IFS='|' read -r label file sed_expr scenario; do
     [ -z "$label" ] && continue
     case "$label" in "#"*) continue ;; esac     # disabled / documentation line
     target="$ROOT/$GVE/$file"
@@ -183,9 +185,11 @@ echo "$MUTATIONS" | while IFS='|' read -r label file sed_expr scenario; do
         printf "  SURVIVED %-42s  <-- VACUOUS TEST (none of: %s failed)\n" "$label" "$scenario"
         echo "VACUOUS" > $WORK/fail
     fi
-done
+done <<MUTATIONS_EOF
+$MUTATIONS
+MUTATIONS_EOF
 
-# the while ran in a subshell (pipe); detect survivors via the marker file
+# survivors and errors are recorded in marker files
 if [ -f $WORK/fail ]; then
     rm -f $WORK/fail
     echo "===== FAIL: at least one mutation survived (a test is vacuous) ====="

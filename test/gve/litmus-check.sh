@@ -29,7 +29,12 @@ run() { ./"$1" "$iters"; echo $?; }   # echoes exit code: 0 clean, 1 violated, 7
 
 # full build: a single run; 77 => skip the whole matrix.
 rc=$(run litmus_full | tail -1)
-if [ "$rc" = 77 ]; then echo "SKIP: litmus needs >= 2 online CPUs"; exit 0; fi
+if [ "$rc" = 77 ]; then
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        echo "FAIL: litmus skipped on a CI runner (needs >= 2 online CPUs)"; exit 1
+    fi
+    echo "SKIP: litmus needs >= 2 online CPUs"; exit 0
+fi
 if [ "$rc" != 0 ]; then echo "FAIL: full build (all barriers) reported a violation"; exit 1; fi
 echo "OK: full build clean"
 
@@ -57,15 +62,18 @@ esac
 # GVE_FLAG_LINK_DIRTY handshake (linkdirty_litmus.c): store buffering between
 # gve_global_unlock and gve_link_task.  With the driver's full barriers it
 # must never lose a wakeup (hard gate).  Without them arm64 loses a wakeup
-# rarely (a few in tens of millions of trials), so that variant is run for
+# rarely and not on every run (a lost wakeup was not seen in 2x24M trials on
+# arm64 in one CI run), so that variant is run for
 # information only and never fails the job; the MP writer-barrier variant of
 # litmus.c is likewise informational.
 LD_ITERS=${LD_ITERS:-24000000}
 ldflags=""
 case "$arch" in aarch64|arm64) ldflags="-march=armv8-a -mno-outline-atomics" ;; esac
-cc -O2 -pthread $ldflags linkdirty_litmus.c -o linkdirty_fence || exit 2
-cc -O2 -pthread $ldflags -DNOFENCE linkdirty_litmus.c -o linkdirty_nofence || exit 2
-# This gates the MODEL of the handshake, not the driver: removing
+$cc $ldflags linkdirty_litmus.c -o linkdirty_fence || exit 2
+$cc $ldflags -DNOFENCE linkdirty_litmus.c -o linkdirty_nofence || exit 2
+# This gates the MODEL of the handshake, not the driver.  A clean run does not
+# show the barrier matters (the no-barrier variant may lose nothing either);
+# the vacuity check only proves the window opened.  Also: removing
 # memory_barrier() from the driver fails no test here or in the harness.
 ./linkdirty_fence "$LD_ITERS"; rc=$?
 case "$rc" in

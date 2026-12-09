@@ -19,8 +19,10 @@
  * from the driver fails no driver test.  -DNOFENCE builds the pattern as it was
  * without them: on arm64 the holder's lock release is a plain store behind a
  * store barrier and the flag access a relaxed atomic, so each side can read
- * the other's old value (observed: a few lost wakeups in tens of millions of
- * trials; x86 never).  This is a standalone model of the two sequences built
+ * the other's old value (a lost wakeup is rare and not seen on every run: one
+ * CI run saw none in 2x24M trials on arm64; x86 never).  A clean run of the
+ * barrier build therefore does not show by itself that the barrier matters,
+ * and the b_first_fail check only proves that the window opened.  This is a standalone model of the two sequences built
  * from the kernel's own primitives, not a test of the driver binary.
  *
  * Exit: 0 = no lost wakeup, 1 = lost wakeup seen, 2 = the contender's first

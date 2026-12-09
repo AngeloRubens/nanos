@@ -1364,11 +1364,13 @@ boolean gve_setup_queues(gve adapter)
     }
 }
 
-/* Free the software TX rings.  Only for a failed gve_setup: the netif's UP
- * flag is not set yet (net.c brings the interface up after the setup
- * callback returns), so gve_linkoutput_* returns before touching a ring.
- * NOT for a failed reset, where the netif is live and a sender can still be
- * between its UP check and its enqueue. */
+/* Free the software TX rings.  Only for a failed gve_setup, which clears
+ * NETIF_FLAG_UP first (gve_if_init sets it at netif_add, before net.c calls
+ * setup), so gve_linkoutput_* returns before touching a ring.  Before that
+ * point lwIP does not send either: NETIF_FLAG_LINK_UP is never set by a
+ * failed setup, and routing, ND6 and DHCP check it.  NOT for a failed reset,
+ * where the netif is live and a sender can still be between its UP check and
+ * its enqueue. */
 void gve_free_tx_rings(gve adapter)
 {
     for (u32 i = 0; i < adapter->num_queues; i++) {

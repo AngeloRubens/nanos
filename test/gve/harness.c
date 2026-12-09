@@ -2474,6 +2474,13 @@ static void scenario_setup_failpaths(void)
     g_adminq_fail_op = 0;
     CHECK(r->tx_dqo[0].br == NULL,
           "the failed setup left a software TX ring behind");
+    /* the netif was UP from netif_add: a send after the failed setup must
+     * return before it touches the (freed) ring. */
+    CHECK(!gve_netif_up(&r->ndev.n), "the failed setup left NETIF_FLAG_UP set");
+    gve_setup_linkoutput(r, &r->ndev.n);
+    struct pbuf *rp = make_pkt(64);
+    r->ndev.n.linkoutput(&r->ndev.n, rp);
+    pbuf_free(rp);
 
     /* queue setup fails after interrupts are up -> err_intr deinit path. */
     gve e = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
