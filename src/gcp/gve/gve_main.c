@@ -834,7 +834,6 @@ static boolean gve_init(gve adapter)
     spin_lock_init(&adapter->global_lock);
     if (!gve_adminq_setup(adapter)) {
         pci_bar_deinit(&adapter->db_bar);
-        pci_bar_deinit(&adapter->reg_bar);
         return false;
     }
 
