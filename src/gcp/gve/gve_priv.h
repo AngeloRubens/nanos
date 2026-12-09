@@ -864,6 +864,11 @@ typedef struct gve {
     u32    adminq_head;
     u32    adminq_mask;
     boolean adminq_running;   /* cleared on timeout; reset before any admin cmds */
+    boolean dma_defer;        /* reset teardown: keep device memory until the
+                               * admin queue is released (gve_dma_free) */
+    void   *dma_deferred;     /* list of such blocks */
+    u8     reset_recheck;     /* resets chained because the device status
+                               * still had the RESET bit (bounded) */
     u16    tx_desc_cnt, rx_desc_cnt;
     u16    tx_pages_per_qpl, rx_data_slot_cnt;
     u64    max_registered_pages;   /* device limit across all page lists; 0 = none */
@@ -942,6 +947,12 @@ void    gve_global_unlock(gve adapter);
 void    gve_free_tx_rings(gve adapter);
 
 /* gve_adminq.c */
+/* A device that keeps the RESET status bit set gets at most this many
+ * chained resets, then the adapter is left running and the condition is
+ * reported. */
+#define GVE_RESET_RECHECK_MAX   3
+void    gve_dma_free(gve adapter, void *p, bytes size);
+void    gve_dma_deferred_done(gve adapter, boolean released);
 boolean gve_adminq_setup(gve adapter);
 boolean gve_adminq_release(gve adapter);
 boolean gve_verify_driver_compatibility(gve adapter);

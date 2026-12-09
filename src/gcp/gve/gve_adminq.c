@@ -82,11 +82,13 @@ boolean gve_adminq_setup(gve adapter)
  * device is told to use for the whole life of the adapter, waits for the
  * device's acknowledgement.
  *
- * Linux waits the same way, but after its timeout it only warns and frees
- * the page anyway.  nanos differs on purpose: if the register never reads 0
- * the page is deliberately NOT freed: the
- * device may still DMA into it, and memory the device can write must not be
- * handed to anyone else.  The leak is one page in an adapter that is marked
+ * Linux and FreeBSD wait for the same acknowledgement without a time limit
+ * (Linux only warns once, after GVE_MAX_ADMINQ_RELEASE_CHECK polls, and
+ * keeps waiting).  nanos bounds the wait (500 polls of 20 ms) because it
+ * runs in a bottom half: if the register never reads 0 the page is
+ * deliberately NOT freed: the device may still DMA into it, and memory the
+ * device can write must not be handed to anyone else.  The leak is one page
+ * in an adapter that is marked
  * dead (the same state a failed reset leaves: RESETTING and ONGOING_RESET
  * set, DEVICE_RUNNING clear, no admin commands accepted).  The register BAR
  * must still be mapped.
@@ -380,16 +382,61 @@ boolean gve_cfg_device_resources(gve adapter)
     return false;
 }
 
+/*
+ * gve_dma_free — free memory the device was given (queue resources, rings,
+ * page lists, the interrupt doorbell array and the event counters) at
+ * teardown.
+ *
+ * Normally an immediate free.  During a reset (dma_defer), if an admin
+ * command timed out, the device may still be reading or writing this memory
+ * and nothing but the release of the admin queue (PFN 0, acknowledged)
+ * stops it: the block is then kept on a list, linked through its own first
+ * bytes, and gve_dma_deferred_done frees it after the release, or leaks it
+ * if the device never lets go.  (Linux frees the rings only after the
+ * device has been reset, for the same reason.)  A block too small to hold
+ * the link is leaked.
+ */
+struct gve_dma_deferred {
+    struct gve_dma_deferred *next;
+    bytes size;
+};
+
+void gve_dma_free(gve adapter, void *p, bytes size)
+{
+    if (adapter->dma_defer && !adapter->adminq_running) {
+        if (size >= sizeof(struct gve_dma_deferred)) {
+            struct gve_dma_deferred *n = p;
+            n->next = adapter->dma_deferred;
+            n->size = size;
+            adapter->dma_deferred = n;
+        }
+        return;
+    }
+    deallocate(adapter->contiguous, p, size);
+}
+
+void gve_dma_deferred_done(gve adapter, boolean released)
+{
+    struct gve_dma_deferred *n = adapter->dma_deferred;
+    adapter->dma_deferred = NULL;
+    while (n) {
+        struct gve_dma_deferred *next = n->next;
+        if (released)
+            deallocate(adapter->contiguous, n, n->size);
+        n = next;
+    }
+}
+
 void gve_free_device_resources(gve adapter)
 {
     u32 nq = adapter->num_queues;
     struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
     cmd->opcode = htobe32(GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES);
     gve_adminq_execute_cmd(adapter, cmd);
-    deallocate(adapter->contiguous, adapter->irq_db_indices,
+    gve_dma_free(adapter, adapter->irq_db_indices,
                sizeof(struct gve_irq_db) * GVE_IRQ_DB_COUNT(nq));
     adapter->irq_db_indices = NULL;
-    deallocate(adapter->contiguous, adapter->event_counters,
+    gve_dma_free(adapter, adapter->event_counters,
                MAX(adapter->num_event_counters * sizeof(u32), PAGESIZE));
     adapter->event_counters = NULL;
 }
@@ -511,7 +558,7 @@ static void gve_destroy_qpl(gve adapter, void *qpl_base,
                              u16 num_pages, u32 id)
 {
     gve_unregister_qpl(adapter, id);
-    deallocate(adapter->contiguous, qpl_base, num_pages * PAGESIZE);
+    gve_dma_free(adapter, qpl_base, num_pages * PAGESIZE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -667,12 +714,12 @@ static void gve_destroy_tx_queue(gve adapter, gve_tx_queue tx,
      * After a failed reset it stays, with whatever it holds: a bounded leak
      * (at most GVE_BUF_RING_SIZE pbufs per queue) in a dead adapter. */
 
-    deallocate(adapter->contiguous, tx->q_res, sizeof(*tx->q_res));
+    gve_dma_free(adapter, tx->q_res, sizeof(*tx->q_res));
     tx->q_res = NULL;
     deallocate(adapter->general, tx->tx_timestamps,
                adapter->tx_desc_cnt * sizeof(*tx->tx_timestamps));
     tx->tx_timestamps = NULL;
-    deallocate(adapter->contiguous, tx->desc,
+    gve_dma_free(adapter, tx->desc,
                adapter->tx_desc_cnt * sizeof(*tx->desc));
     tx->desc = NULL;
     if (adapter->raw_addressing) {
@@ -854,12 +901,12 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
             held = true;
     }
 
-    deallocate(adapter->contiguous, rx->q_res, sizeof(*rx->q_res));
+    gve_dma_free(adapter, rx->q_res, sizeof(*rx->q_res));
     rx->q_res = NULL;
-    deallocate(adapter->contiguous, rx->data,
+    gve_dma_free(adapter, rx->data,
                adapter->rx_data_slot_cnt * sizeof(*rx->data));
     rx->data = NULL;
-    deallocate(adapter->contiguous, rx->desc,
+    gve_dma_free(adapter, rx->desc,
                adapter->rx_desc_cnt * sizeof(*rx->desc));
     rx->desc = NULL;
     if (held) {
@@ -880,7 +927,7 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
         deallocate(adapter->general, rx->pbufs,
                    rx->qpl_count * sizeof(*rx->pbufs));
         if (adapter->raw_addressing) {
-            deallocate(adapter->contiguous, rx->qpl_base,
+            gve_dma_free(adapter, rx->qpl_base,
                        adapter->rx_data_slot_cnt * PAGESIZE);
         } else {
             gve_destroy_qpl(adapter, rx->qpl_base,
@@ -1099,7 +1146,7 @@ static void gve_destroy_tx_queue_dqo(gve adapter,
     for (u32 i = 0; i <= tx->mask; i++)
         if (tx->pending[i])
             pbuf_free(tx->pending[i]);
-    deallocate(adapter->contiguous, tx->q_res, sizeof(*tx->q_res));
+    gve_dma_free(adapter, tx->q_res, sizeof(*tx->q_res));
     tx->q_res = NULL;
     deallocate(adapter->general,    tx->tx_timestamps,
                desc_cnt * sizeof(*tx->tx_timestamps));
@@ -1113,10 +1160,10 @@ static void gve_destroy_tx_queue_dqo(gve adapter,
     deallocate(adapter->general,    tx->pending,
                desc_cnt * sizeof(*tx->pending));
     tx->pending = NULL;
-    deallocate(adapter->contiguous, tx->compl,
+    gve_dma_free(adapter, tx->compl,
                desc_cnt * sizeof(*tx->compl));
     tx->compl = NULL;
-    deallocate(adapter->contiguous, tx->desc,
+    gve_dma_free(adapter, tx->desc,
                desc_cnt * sizeof(*tx->desc));
     tx->desc = NULL;
     deallocate(adapter->general, tx->free_tags,
@@ -1291,12 +1338,12 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
         if (rx->pbufs[i])
             pbuf_free(rx->pbufs[i]);
 
-    deallocate(adapter->contiguous, rx->q_res, sizeof(*rx->q_res));
+    gve_dma_free(adapter, rx->q_res, sizeof(*rx->q_res));
     rx->q_res = NULL;
-    deallocate(adapter->contiguous, rx->compl_ring,
+    gve_dma_free(adapter, rx->compl_ring,
                num_bufs * sizeof(*rx->compl_ring));
     rx->compl_ring = NULL;
-    deallocate(adapter->contiguous, rx->buf_ring,
+    gve_dma_free(adapter, rx->buf_ring,
                num_bufs * sizeof(*rx->buf_ring));
     rx->buf_ring = NULL;
     deallocate(adapter->general,    rx->free_ids,

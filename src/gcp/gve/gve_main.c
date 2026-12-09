@@ -199,10 +199,17 @@ static void gve_turnup_irqs(gve adapter)
  *     helper as gve_init), identify the driver again, then configure the
  *     device resources, the ptype map, the queues and RSS.
  * Kept, not re-created: the queue counts, the ring sizes and the MSI-X
- * vectors with their handlers.  ENA re-creates its interrupts only because
- * the MSI-X vector count may change across a reset; here the device
- * descriptor and the vector count are fixed for the adapter's life, so the
- * result of describe-device is still valid and is not asked for again.
+ * vectors with their handlers.  ENA (and Linux) re-create the interrupts
+ * across a reset because the MSI-X vector count may change; FreeBSD's gve
+ * (gve_handle_reset and gve_restore) keeps its MSI-X vectors and does not
+ * run describe-device again, and that is the precedent followed here: the
+ * device descriptor and the vector count are fixed for the adapter's life,
+ * so the result of describe-device is still valid.
+ * Timing: the release and each timed-out admin command wait in kernel_delay
+ * with global_lock held in a bottom half (the release for up to 10 s, and a
+ * second release on a failed re-registration for another 10 s).  Accepted:
+ * it only happens when the device is already unresponsive and the adapter
+ * ends up dead.
  * If any step after the release fails, the adapter stays dead (the new
  * admin queue is released again, and leaked if the device does not
  * acknowledge) until the image is restarted.
@@ -214,28 +221,40 @@ closure_func_basic(thunk, void, gve_reset)
     rprintf("GVE: starting adapter reset\n");
 
     spin_lock(&adapter->global_lock);
-    atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_ONGOING_RESET);
+    /* ONGOING_RESET is already set on entry only if an earlier reset failed
+     * and left the adapter dead (RESETTING serialises real resets, so two
+     * never overlap).  Such an adapter either has no admin queue (released)
+     * or holds a leaked one that the device never let go of: in both cases
+     * no command may be issued and no queue created.  Treat it as a failed
+     * reset and leave the flags as they are. */
+    boolean dead = atomic_test_and_set_bit(&adapter->flags,
+                                           GVE_FLAG_ONGOING_RESET);
     atomic_clear_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
 
     /* Clear NETIF_FLAG_UP so that concurrent gve_rx_service / gve_tx_start_xmit
      * BHs on other CPUs exit before touching ring memory.  The flag is restored
      * in the success path below; on failure the adapter is left down. */
     gve_netif_set_up(net_if, false);
-    if (!adapter->adminq) {
-        /* Defensive: the admin queue page was released by an earlier failed
-         * reset (the adapter is dead): there is nothing to run commands on,
-         * treat it as a failed reset. */
-        msg_err("GVE: reset: no admin queue");
+    if (dead || !adapter->adminq) {
+        msg_err("GVE: reset: the adapter is dead, no admin queue to use");
         goto done;
     }
     adapter->adminq_running = true;
 
+    /* If an admin command times out during the teardown, the device may
+     * still use the rings, page lists and counters: gve_dma_free keeps them
+     * until the admin queue is released below (and leaks them if the device
+     * never lets go). */
+    adapter->dma_defer = true;
     gve_teardown_queues(adapter);
     gve_free_device_resources(adapter);
 
     /* The old admin queue is no longer needed: give it back.  On failure the
      * page is leaked and no admin command may follow. */
-    if (!gve_adminq_release(adapter)) {
+    boolean released = gve_adminq_release(adapter);
+    adapter->dma_defer = false;
+    gve_dma_deferred_done(adapter, released);
+    if (!released) {
         msg_err("GVE: reset: the device did not release the admin queue");
         goto done;
     }
@@ -299,11 +318,34 @@ closure_func_basic(thunk, void, gve_reset)
     /* A link event that arrived after the status read above met this lock
      * and left the work to the unlock. */
     gve_global_unlock(adapter);
+    /* A reset request the device raised while this reset ran was ignored by
+     * the mgmt interrupt (DEVICE_RUNNING was clear, then RESETTING was still
+     * set) and the status bit is all that is left of it: read it again now
+     * that RESETTING is clear (a later request triggers normally), and reset
+     * again if it is set, as Linux does after its reset.  Bounded: a device
+     * that keeps the bit set gets GVE_RESET_RECHECK_MAX chained resets, then
+     * the adapter stays up and the condition is reported; the count starts
+     * again after a reset that ends with the bit clear. */
+    if (pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS) &
+        GVE_DEVICE_STATUS_RESET) {
+        if (adapter->reset_recheck < GVE_RESET_RECHECK_MAX) {
+            adapter->reset_recheck++;
+            msg_err("GVE: device requested a reset during the reset");
+            gve_trigger_reset(adapter);
+        } else {
+            msg_err("GVE: device still requests a reset after %d resets, "
+                    "giving up", GVE_RESET_RECHECK_MAX);
+        }
+    } else {
+        adapter->reset_recheck = 0;
+    }
     return;
 
   err_release:
     /* Failure after the new admin queue was registered: take it back the
-     * safe way (leaked if the device does not acknowledge). */
+     * safe way (leaked if the device does not acknowledge).  This is the
+     * second release that may wait up to 10 s under global_lock (see the
+     * header comment). */
     gve_adminq_release(adapter);
   done:
     /* Failure: leave RESETTING and ONGOING_RESET set so the watchdog, the

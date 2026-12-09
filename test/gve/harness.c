@@ -208,6 +208,7 @@ static void ev_log(int type, u64 val)
  * back, so a page freed twice does not crash the harness and a new page can
  * never reuse the address of an old one. */
 static boolean g_rec_nofree;
+static boolean g_rec_fail_page;   /* the next page-sized allocation fails */
 
 #define REC_MAX_FREES 1024
 /* tag: snapshot of g_rec_tag when the range was freed, so a scenario can
@@ -218,6 +219,10 @@ static int g_rec_nfrees;
 static int g_rec_tag;
 static u64 rechp_alloc(struct heap *h, bytes b)
 {
+    if (g_rec_fail_page && b == PAGESIZE) {
+        g_rec_fail_page = false;
+        return INVALID_PHYSICAL;
+    }
     HEAP_LOCK();
     u64 a = gh->alloc(gh, b);
     HEAP_UNLOCK();
@@ -232,8 +237,7 @@ static void rechp_dealloc(struct heap *h, u64 a, bytes b)
         g_rec_frees[g_rec_nfrees].tag  = __atomic_load_n(&g_rec_tag, __ATOMIC_SEQ_CST);
         g_rec_nfrees++;
     }
-    if (b == PAGESIZE)
-        ev_log(EV_FREE, a);
+    ev_log(EV_FREE, a);
     if (!g_rec_nofree)
         gh->dealloc(gh, a, b);
     HEAP_UNLOCK();
@@ -553,6 +557,13 @@ static struct pci_bar *g_reg_bar;     /* the adapter's register BAR */
 static struct gve_adminq_command *g_adminq;  /* the device's view of the ring */
 static u32  g_adminq_mask;
 static u32  g_evt_cnt;                 /* adminq event counter */
+static u32  g_dev_cons;                /* the device's own consumer index: the
+                                        * next command slot it will read */
+static u32  g_adminq_noanswer_op;      /* opcode the device never answers (0 =
+                                        * none): it stalls on that command */
+static boolean g_fail_page_after_ack;  /* arm: after the next PFN-0
+                                        * acknowledgement the record heap
+                                        * fails one page-sized allocation */
 static u32  g_max_tx = 8, g_max_rx = 8;
 static u16  g_desc_opts[8];           /* device options to advertise */
 static int  g_desc_nopts;
@@ -842,6 +853,10 @@ u32 pci_bar_read_4(struct pci_bar *b, u64 offset)
                 g_pfn_zero_pending = false;
                 g_adminq_pfn_last = 0;
                 ev_log(EV_PFN_ACK, 0);
+                if (g_fail_page_after_ack) {
+                    g_fail_page_after_ack = false;
+                    g_rec_fail_page = true;
+                }
             }
             return g_adminq_pfn_last;
         case GVE_REG_MAX_TX_QUEUES:  return htobe32(g_max_tx);
@@ -865,8 +880,23 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
              * advances the event counter, so gve_adminq_wait polls the
              * unchanged counter to its retry limit and times out. */
             if (!g_adminq_no_answer) {
-                adminq_process(&g_adminq[(d - 1) & g_adminq_mask]);
-                g_evt_cnt = d;
+                /* Like hardware: the device reads the slots from its own
+                 * consumer index up to the doorbell value and bumps the
+                 * event counter once per command.  A slot that holds no
+                 * command (opcode 0) or the command the scenario chose not
+                 * to answer stalls it: the driver's command is then never
+                 * completed and times out. */
+                while ((s32)(d - g_dev_cons) > 0) {
+                    struct gve_adminq_command *c =
+                        &g_adminq[g_dev_cons & g_adminq_mask];
+                    u32 op = be32toh(c->opcode);
+                    if (op == 0 || (g_adminq_noanswer_op &&
+                                    op == g_adminq_noanswer_op))
+                        break;
+                    adminq_process(c);
+                    g_dev_cons++;
+                    g_evt_cnt = g_dev_cons;
+                }
             }
         } else if (offset == GVE_REG_ADMINQ_PFN) {
             g_adminq_pfn_writes++;
@@ -882,7 +912,7 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
                      * adapter (the driver stores it before the write). */
                     gve adapter = (gve)((u8 *)g_reg_bar - offsetof(gve, reg_bar));
                     g_adminq = adapter->adminq;
-                    g_evt_cnt = 0;
+                    g_evt_cnt = 0; g_dev_cons = 0;
                     if (g_pfn_hold_on_reg)
                         g_pfn_hold = g_pfn_hold_on_reg;
                 }
@@ -1789,7 +1819,7 @@ static gve negotiate(const u16 *opts, int nopts)
     g_reg_bar = &adapter->reg_bar;
     g_adminq = adapter->adminq;
     g_adminq_mask = adapter->adminq_mask;
-    g_evt_cnt = 0;
+    g_evt_cnt = 0; g_dev_cons = 0;
     g_desc_nopts = nopts;
     for (int i = 0; i < nopts; i++) g_desc_opts[i] = opts[i];
 
@@ -2167,7 +2197,7 @@ static void scenario_multiqueue_rss(void)
     g_reg_bar = &adapter->reg_bar;
     g_adminq = adapter->adminq;
     g_adminq_mask = adapter->adminq_mask;
-    g_evt_cnt = 0;
+    g_evt_cnt = 0; g_dev_cons = 0;
     g_rss_lut_size = 0;
 
     boolean ok = gve_configure_rss(adapter);
@@ -3124,7 +3154,7 @@ static void scenario_adminq_timeout(void)
     g_max_tx = g_max_rx = 8; g_msix = 64; g_msix_avail = 64;
     g_msix_setup_fail_after = -1; total_processors = 1;
     g_adminq = NULL; g_probe = 0; g_life_netif = 0;
-    g_evt_cnt = 0;                     /* fresh device: counter starts at 0 so
+    g_evt_cnt = 0; g_dev_cons = 0;                     /* fresh device: counter starts at 0 so
                                         * the unanswered command stays behind */
     g_adminq_no_answer = 1;            /* device stops replying */
     init_gve((kernel_heaps)0);
@@ -6154,8 +6184,20 @@ static void scenario_reset_adminq_release_stuck(void)
     CHECK(a->adminq == old, "the old page is still the adapter's (leaked)");
     CHECK(gve_dead(a) && !a->adminq_running, "the adapter is dead (flags 0x%x)",
           (u32)a->flags);
-    CHECK(ev_count_range(EV_FREE, 0, -1) == 0 ||
-          ev_frees_of(old) == 0, "nothing the device may write was freed");
+    CHECK(iz >= 0 && ev_count_range(EV_FREE, iz, -1) == 0,
+          "nothing was freed after the PFN-0 write that was not acknowledged "
+          "(%d)", ev_count_range(EV_FREE, iz, -1));
+
+    /* A second reset on the dead adapter (it still holds the leaked page):
+     * nothing may be issued, registered or freed. */
+    g_nev = 0;
+    g_ev_on = true;
+    apply((thunk)&a->reset_handler);
+    g_ev_on = false;
+    CHECK(g_nev == 0, "a reset on a dead adapter touched the device or the "
+          "heap (%d events)", g_nev);
+    CHECK(gve_dead(a) && a->adminq == old,
+          "the dead adapter is unchanged by a second reset");
     total_processors = saved_tp;
 }
 
@@ -6182,7 +6224,7 @@ static void scenario_reset_adminq_failures(void)
             g_adminq_fail_op = ops[k];
             g_pfn_hold_on_reg = stuck ? -1 : 0;
             reset_logged(a);
-            struct gve_adminq_command *nw = a->adminq;
+            struct gve_adminq_command *nw = g_adminq;   /* the new page */
             int iz = ev_first(EV_PFN_W, false, 0);
             int inw = ev_first(EV_PFN_W, true, iz);
             int nz = ev_count_range(EV_PFN_W, iz < 0 ? 0 : iz, -1);
@@ -6196,17 +6238,16 @@ static void scenario_reset_adminq_failures(void)
                   "op %u stuck %d: the old page was freed once (%d)", ops[k],
                   stuck, ev_frees_of(old));
             if (!stuck) {
-                CHECK(nw == NULL && g_adminq_pfn_last == 0 &&
+                CHECK(a->adminq == NULL && g_adminq_pfn_last == 0 &&
                       nz == 3,
                       "op %u: the new queue was released (adminq %p, pfn "
-                      "0x%x, writes %d)", ops[k], nw, g_adminq_pfn_last, nz);
-                int n = 0;
-                for (int i = 0; i < g_nev; i++)
-                    if (g_ev[i].type == EV_FREE && g_ev[i].val != u64_from_pointer(old))
-                        n++;
-                CHECK(n >= 1, "op %u: the new page was freed", ops[k]);
+                      "0x%x, writes %d)", ops[k], a->adminq, g_adminq_pfn_last,
+                      nz);
+                CHECK(nw != old && ev_frees_of(nw) == 1,
+                      "op %u: the new admin queue page was freed exactly "
+                      "once (%d)", ops[k], ev_frees_of(nw));
             } else {
-                CHECK(nw != NULL && ev_frees_of(nw) == 0,
+                CHECK(nw != NULL && nw != old && ev_frees_of(nw) == 0,
                       "op %u: the unacknowledged new page is leaked, not "
                       "freed", ops[k]);
                 CHECK(!a->adminq_running, "op %u: no more admin commands",
@@ -6223,22 +6264,153 @@ static void scenario_reset_adminq_failures(void)
         }
     }
 
-    /* the new admin queue page cannot be allocated */
+    /* The new admin queue page cannot be allocated: only that allocation
+     * fails (armed by the old queue's acknowledged release). */
     gve b = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
-    struct gve_adminq_command *old = b->adminq;
-    b->contiguous = fail_heap();
-    g_alloc_fail_after = 0;
-    g_ev_on = true; g_nev = 0;
-    gve_trigger_reset(b);
-    g_ev_on = false;
+    struct gve_adminq_command *oldb = b->adminq;
+    b->contiguous = record_heap();
+    g_rec_nofree = true;
+    g_fail_page_after_ack = true;
+    g_pfn_hold = 1;                  /* so the acknowledgement is observed */
+    reset_logged(b);
+    g_fail_page_after_ack = false;
+    g_rec_fail_page = false;
     reset_knobs_clear();
     CHECK(gve_dead(b), "alloc failure: the adapter is dead");
     CHECK(b->adminq == NULL && !b->adminq_running && g_adminq_pfn_last == 0,
           "alloc failure: the old page was released, nothing registered");
+    CHECK(ev_frees_of(oldb) == 1,
+          "alloc failure: the old page was freed exactly once (%d)",
+          ev_frees_of(oldb));
     CHECK(ev_first(EV_PFN_W, true, 0) < 0, "alloc failure: no PFN registered");
     CHECK(ev_count_range(EV_DB, ev_first(EV_PFN_W, false, 0), -1) == 0,
           "alloc failure: no admin command after the release");
-    (void)old;
+    total_processors = saved_tp;
+}
+
+/* Scenario 92: an admin command times out during the reset teardown: the
+ * device may still use the rings, page lists and counters, so none of that
+ * memory may be freed before the PFN-0 write (and its acknowledgement); it
+ * is freed afterwards.  A stuck release leaks it. */
+static void scenario_reset_destroy_timeout(void)
+{
+    rprintf("scenario_reset_destroy_timeout\n");
+    int saved_tp = total_processors;
+    for (int stuck = 0; stuck < 2; stuck++) {
+        gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+        a->contiguous = record_heap();
+        g_rec_nofree = true;
+        g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_RX_QUEUE;
+        g_pfn_hold = stuck ? -1 : 0;
+        reset_logged(a);
+        reset_knobs_clear();
+        g_adminq_noanswer_op = 0;
+        int iz = ev_first(EV_PFN_W, false, 0);
+        CHECK(iz >= 0, "stuck %d: the reset released the admin queue", stuck);
+        CHECK(iz >= 0 && ev_count_range(EV_FREE, 0, iz) == 0,
+              "stuck %d: device memory freed before the release (%d frees)",
+              stuck, ev_count_range(EV_FREE, 0, iz));
+        if (stuck) {
+            CHECK(ev_count_range(EV_FREE, iz, -1) == 0,
+                  "stuck: the memory the device may still use was freed "
+                  "(%d)", ev_count_range(EV_FREE, iz, -1));
+            CHECK(gve_dead(a), "stuck: the adapter is dead");
+        } else {
+            CHECK(ev_count_range(EV_FREE, iz, -1) >= 3,
+                  "the deferred memory was freed after the release (%d)",
+                  ev_count_range(EV_FREE, iz, -1));
+            CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING) &&
+                  a->tx_dqo[0].compl != NULL,
+                  "the adapter works after the reset");
+        }
+    }
+    total_processors = saved_tp;
+}
+
+/* Scenario 93: a reset request the device raises while the reset runs is not
+ * lost: the status is read again once RESETTING is clear and another reset
+ * runs.  A device that keeps the bit set gets a bounded number of resets. */
+static void reset_hook_clear(void)
+{
+    g_dev_status &= ~GVE_DEVICE_STATUS_RESET;
+}
+static void reset_hook_raise(void)
+{
+    /* the link status read of the reset has been taken: a request arrives */
+    g_dev_status |= GVE_DEVICE_STATUS_RESET;
+    g_status_read_hook = reset_hook_clear;   /* the device drops the bit
+                                               * after the next status read
+                                               * (the recheck) returned it */
+}
+static void scenario_reset_status_recheck(void)
+{
+    rprintf("scenario_reset_status_recheck\n");
+    int saved_tp = total_processors;
+    g_dev_status = 0;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    a->contiguous = record_heap();
+    g_rec_nofree = true;
+    g_status_read_hook = reset_hook_raise;
+    reset_logged(a);
+    g_status_read_hook = NULL;
+    int resets = 0;
+    for (int i = 0; i < g_nev; i++)
+        if (g_ev[i].type == EV_PFN_W && g_ev[i].val == 0)
+            resets++;
+    reset_knobs_clear();
+    g_dev_status = 0;
+    CHECK(resets == 2, "a request raised during the reset caused one more "
+          "reset (%d resets)", resets);
+    CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING), "the adapter runs");
+    CHECK(a->reset_recheck == 0, "the chain count was cleared");
+
+    /* a device that keeps the bit set */
+    gve b = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    b->contiguous = record_heap();
+    g_rec_nofree = true;
+    g_dev_status = GVE_DEVICE_STATUS_RESET;
+    reset_logged(b);
+    resets = 0;
+    for (int i = 0; i < g_nev; i++)
+        if (g_ev[i].type == EV_PFN_W && g_ev[i].val == 0)
+            resets++;
+    reset_knobs_clear();
+    g_dev_status = 0;
+    /* the reset itself and three chained ones, then the driver gives up */
+    CHECK(resets == 4, "a stuck RESET bit gave %d resets, expected 4", resets);
+    CHECK(b->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+          "the adapter is left running");
+    total_processors = saved_tp;
+}
+
+/* Scenario 94: gve_init when the admin queue page cannot be allocated: the
+ * probe fails, nothing is registered and the unmapped BAR is not touched. */
+static void scenario_probe_adminq_alloc_fail(void)
+{
+    rprintf("scenario_probe_adminq_alloc_fail\n");
+    int saved_tp = total_processors;
+    g_desc_nopts = 1; g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
+    g_max_tx = g_max_rx = 8; g_msix = 64; g_msix_avail = 64;
+    g_msix_setup_fail_after = -1; total_processors = 1;
+    g_adminq = NULL; g_probe = 0; g_life_netif = 0;
+    g_adminq_pfn_last = 0;
+    g_adminq_pfn_writes = 0;
+    g_dead_bar = NULL;
+    g_dead_bar_access = 0;
+    g_contig_override = record_heap();
+    g_rec_fail_page = true;
+    init_gve((kernel_heaps)0);
+    boolean pr = apply(g_probe, (pci_dev)pointer_from_u64(0x42));
+    g_contig_override = NULL;
+    g_rec_fail_page = false;
+    CHECK(!pr, "probe fails when the admin queue page cannot be allocated");
+    CHECK(g_life_netif == 0, "no netif added");
+    CHECK(g_adminq_pfn_writes == 0, "no PFN was written (%d)",
+          g_adminq_pfn_writes);
+    CHECK(g_dead_bar != NULL, "the register BAR was unmapped");
+    CHECK(g_dead_bar_access == 0,
+          "register access after the BAR was unmapped (%d)",
+          g_dead_bar_access);
     total_processors = saved_tp;
 }
 
@@ -6357,6 +6529,9 @@ int main(int argc, char **argv)
         S(scenario_reset_adminq_fresh),
         S(scenario_reset_adminq_release_stuck),
         S(scenario_reset_adminq_failures),
+        S(scenario_reset_destroy_timeout),
+        S(scenario_reset_status_recheck),
+        S(scenario_probe_adminq_alloc_fail),
         S(scenario_watchdog_stopped_dqo),
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),
