@@ -63,12 +63,13 @@ N11 device descriptor page not zeroed|gve_adminq.c|s/allocate_zero(adapter->cont
 N13 in-flight packet cap removed|gve_dqo.c|s/if (inflight >= (complq - complq \/ GVE_TX_MIN_RE_INTERVAL) \/ 2)/if (false)/|scenario_dqo_pending_cap
 N14 DQO watchdog assumes generation 1 whatever lap the head is in|gve_main.c|s/u8 gen = 1 ^ ((h \/ size) \& 1);/u8 gen = 1;/|scenario_dqo_wd_wrap_tx
 N15 RX watchdog guard assumes generation 1 whatever lap the head is in|gve_main.c|s/u8 egen = 1 ^ ((rh \/ ((u32)rx->mask + 1)) \& 1);/u8 egen = 1;/|scenario_dqo_wd_wrap_rx
-N16 DQO watchdog scan does not flip the generation at the ring wrap|gve_main.c|s/if (!((h + 1) \& tx->mask))/if (0)/|scenario_dqo_wd_wrap_tx
+N16 DQO watchdog scan does not flip the generation at the ring wrap|gve_main.c|s/if (!((h + 1) \& mask))/if (0)/|scenario_dqo_wd_wrap_tx
 N17 DQO watchdog lets each visible entry explain one more aged tag|gve_main.c|s/seen\[t >> 6\] .= 1ull << (t \& 63);/{ u32 q; for (q = 0; q < size; q++) if (tx->tx_timestamps[q] \&\& !gve_tag_seen(seen, q)) { seen[q >> 6] ^= 1ull << (q \& 63); break; } }/|scenario_dqo_wd_duplicate_completions
 N18 setup continues when the watchdog bitmap cannot be allocated|gve_main.c|s/if (adapter->wd_seen == INVALID_ADDRESS) {/if (0) {/|scenario_setup_failpaths
 N19 DQO watchdog takes the generation from expected_gen, not from the head snapshot|gve_main.c|s/u8 gen = 1 ^ ((h \/ size) \& 1);/u8 gen = tx->expected_gen;/|scenario_dqo_wd_wrap_tx
 N20 RX watchdog guard takes the generation from expected_gen, not from the head snapshot|gve_main.c|s/u8 egen = 1 ^ ((rh \/ ((u32)rx->mask + 1)) \& 1);/u8 egen = rx->expected_gen;/|scenario_dqo_wd_wrap_rx
 N21 TX queue destroy sets the software ring to NULL|gve_adminq.c|s@/\* tx->br stays allocated@tx->br = NULL; /* tx->br stays allocated@|scenario_linkoutput_vs_teardown,scenario_linkoutput_vs_teardown_gqi
+N22 failed reset releases global_lock without the link-dirty handoff|gve_main.c|/the task does nothing while/,/}/s/gve_global_unlock(adapter);/spin_unlock(\&adapter->global_lock);/|scenario_setup_alloc_fail
 "
 
 T=${MUTANT_TIMEOUT:-120}

@@ -2360,6 +2360,9 @@ static void scenario_setup_alloc_fail(void)
     c->contiguous = fail_heap();
     c->general = fail_heap();
     g_alloc_fail_after = 8;            /* cfg+ptype pass, setup_queues fails */
+    /* a link event that met the lock while the reset ran: the failure
+     * epilogue releases through gve_global_unlock, which consumes the flag */
+    atomic_test_and_set_bit(&c->flags, GVE_FLAG_LINK_DIRTY);
     gve_trigger_reset(c);              /* async_apply_bh runs synchronously */
     g_alloc_fail_after = -1;
     c->contiguous = gh; c->general = gh;
@@ -2367,6 +2370,8 @@ static void scenario_setup_alloc_fail(void)
           "failed reset clears DEVICE_RUNNING");
     CHECK(c->flags & (1ULL << GVE_FLAG_ONGOING_RESET),
           "failed reset leaves ONGOING_RESET set (adapter dead)");
+    CHECK(!(c->flags & (1ULL << GVE_FLAG_LINK_DIRTY)),
+          "the failed reset's unlock consumed the link-dirty flag");
 
     total_processors = saved_tp;
 }
