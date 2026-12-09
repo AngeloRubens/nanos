@@ -254,9 +254,9 @@ closure_func_basic(thunk, void, gve_reset)
     memory_barrier();
     for (u32 i = 0; i < adapter->num_queues; i++) {
         if (adapter->dqo) {
-            if (!queue_empty(adapter->tx_dqo[i].br))
+            if (0)
                 async_apply((thunk)&adapter->tx_dqo[i].enqueue_task);
-        } else if (!queue_empty(adapter->tx[i].br)) {
+        } else if (0) {
             async_apply((thunk)&adapter->tx[i].enqueue_task);
         }
     }
