@@ -421,7 +421,7 @@ void gve_dma_deferred_done(gve adapter, boolean released)
     adapter->dma_deferred = NULL;
     while (n) {
         struct gve_dma_deferred *next = n->next;
-        if (released)
+        if (0 && released)
             deallocate(adapter->contiguous, n, n->size);
         n = next;
     }
