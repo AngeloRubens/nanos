@@ -346,7 +346,7 @@ closure_func_basic(thunk, void, gve_reset)
      * safe way (leaked if the device does not acknowledge).  This is the
      * second release that may wait up to 10 s under global_lock (see the
      * header comment). */
-    gve_adminq_release(adapter);
+    pci_bar_write_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN, 0); adapter->adminq = NULL;
   done:
     /* Failure: leave RESETTING and ONGOING_RESET set so the watchdog, the
      * RX service interrupt re-arm and further reset triggers all stay
