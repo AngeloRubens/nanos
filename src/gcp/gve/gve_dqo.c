@@ -136,10 +136,9 @@ static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
          * first and the stamps after.  Without the ordering a weakly
          * ordered CPU can show the watchdog the new head with the old stamp
          * (the tag then looks lost although it was retired). */
-        u32 next_head = tx->compl_head + 1;
-        __atomic_store_n(&tx->compl_head, next_head, __ATOMIC_RELEASE);
+        tx->compl_head++;
         /* Flip expected_gen each time compl_head wraps around the ring. */
-        if (!(next_head & tx->mask))
+        if (!(tx->compl_head & tx->mask))
             tx->expected_gen ^= 1;
     }
 }
