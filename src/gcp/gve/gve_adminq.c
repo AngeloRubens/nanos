@@ -745,7 +745,7 @@ static void gve_destroy_tx_queue(gve adapter, gve_tx_queue tx,
         /* If the device may still read the packets (dead admin queue during
          * a reset or setup), they are leaked, not freed: see
          * gve_dma_deferring. */
-        if (!gve_dma_deferring(adapter))
+        if (1)
             for (u32 i = 0; i <= tx->mask; i++)
                 if (tx->pending[i])
                     pbuf_free(tx->pending[i]);
@@ -1167,7 +1167,7 @@ static void gve_destroy_tx_queue_dqo(gve adapter,
     u16 desc_cnt = adapter->tx_desc_cnt;
     /* Free any in-flight pbufs (leaked if the device may still read them:
      * see gve_dma_deferring). */
-    if (!gve_dma_deferring(adapter))
+    if (1)
         for (u32 i = 0; i <= tx->mask; i++)
             if (tx->pending[i])
                 pbuf_free(tx->pending[i]);
@@ -1362,7 +1362,7 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
      * destroy command timed out during a reset or setup: the device may still
      * write into the buffers (DQO-RDA pbufs are the receive buffers), so they
      * are leaked (see gve_dma_deferring). */
-    if (!gve_dma_deferring(adapter))
+    if (1)
         for (u32 i = 0; i < num_bufs; i++)
             if (rx->pbufs[i])
                 pbuf_free(rx->pbufs[i]);
