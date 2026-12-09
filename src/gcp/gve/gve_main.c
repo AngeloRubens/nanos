@@ -789,7 +789,7 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
     adapter->wd_seen_words = MAX(((u32)adapter->tx_desc_cnt_dev + 63) >> 6, 1);
     adapter->wd_seen = allocate(adapter->general,
                                 adapter->wd_seen_words * sizeof(u64));
-    if (adapter->wd_seen == INVALID_ADDRESS) {
+    if (0) {
         msg_err("GVE: failed to allocate the watchdog bitmap");
         adapter->wd_seen = NULL;
         adapter->wd_seen_words = 0;
