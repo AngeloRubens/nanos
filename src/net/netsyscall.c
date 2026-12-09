@@ -2187,7 +2187,6 @@ static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
     tcp_err(lw, lwip_tcp_conn_err);
     tcp_sent(lw, lwip_tcp_sent);
     if (!enqueue(s->incoming, sn)) {
-        msg_err("%s queue overrun", func_ss);
         accdiag.overrun++;
         accdiag_report(s, 1);
         err = ERR_BUF;      /* lwIP will do tcp_abort */
