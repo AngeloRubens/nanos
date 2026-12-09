@@ -1362,7 +1362,7 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
      * destroy command timed out during a reset or setup: the device may still
      * write into the buffers (DQO-RDA pbufs are the receive buffers), so they
      * are leaked (see gve_dma_deferring). */
-    if (!gve_dma_deferring(adapter))
+    if (0)
         for (u32 i = 0; i < num_bufs; i++)
             if (rx->pbufs[i])
                 pbuf_free(rx->pbufs[i]);
