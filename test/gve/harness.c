@@ -548,6 +548,8 @@ static int  g_adminq_pfn_writes;      /* number of ADMINQ_PFN writes seen */
  * 0: immediate (the default). */
 static int  g_pfn_hold;
 static boolean g_pfn_zero_pending;
+static struct pci_bar *g_dead_bar;    /* a BAR passed to pci_bar_deinit */
+static int  g_dead_bar_access;        /* register accesses after that unmap */
 static int  g_pfn_reads;
 
 /* Describe-model extensions.  All default to "off" (the historical fixed
@@ -744,7 +746,11 @@ static void msix_state_reset(void)
     g_msix_enabled = false;
 }
 void pci_disable_msix(pci_dev dev) { g_msix_enabled = false; }
-void pci_bar_deinit(struct pci_bar *b) { }
+void pci_bar_deinit(struct pci_bar *b)
+{
+    if (b == g_reg_bar)
+        g_dead_bar = b;
+}
 void pci_enable_io_and_memory(pci_dev dev) { }
 u16  pci_get_vendor(pci_dev dev) { return PCI_VENDOR_ID_GOOGLE; }
 u16  pci_get_device(pci_dev dev) { return PCI_DEV_ID_GVNIC; }
@@ -754,6 +760,7 @@ void pci_bar_init(pci_dev dev, struct pci_bar *b, int bar, bytes o, bytes l)
     b->vaddr = pointer_from_u64(0x10000 + bar);
     if (bar == GVE_REGISTER_BAR) {
         g_reg_bar = b;             /* route adminq register access here */
+        g_dead_bar = NULL;
         /* capture the ring: the PFN write is lossy on a 64-bit host (the
          * physical address does not fit u32 >> PAGELOG), so recover the
          * adapter from its embedded reg_bar instead.  adapter->adminq is
@@ -782,6 +789,8 @@ static void (*g_status_read_hook)(void);
 
 u32 pci_bar_read_4(struct pci_bar *b, u64 offset)
 {
+    if (b == g_dead_bar)
+        g_dead_bar_access++;
     if (b == g_reg_bar) {
         if (offset == GVE_REG_DEVICE_STATUS && g_status_read_hook) {
             void (*h)(void) = g_status_read_hook;
@@ -816,6 +825,8 @@ u32 pci_bar_read_4(struct pci_bar *b, u64 offset)
 
 void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
 {
+    if (b == g_dead_bar)
+        g_dead_bar_access++;
     if (b == g_reg_bar) {
         if (offset == GVE_REG_ADMINQ_DOORBELL) {
             u32 d = be32toh(val);
@@ -828,10 +839,13 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
             }
         } else if (offset == GVE_REG_ADMINQ_PFN) {
             g_adminq_pfn_writes++;
-            if (val == 0 && g_pfn_hold != 0)
+            if (val == 0 && g_pfn_hold != 0) {
                 g_pfn_zero_pending = true;
-            else
+            } else {
+                if (val != 0)
+                    g_pfn_zero_pending = false;
                 g_adminq_pfn_last = val;
+            }
         }
         return;
     }
@@ -2952,6 +2966,8 @@ static void scenario_cmd_failures(void)
     g_adminq_fail_op = GVE_ADMINQ_DESCRIBE_DEVICE;
     g_adminq_pfn_last = 0;
     g_adminq_pfn_writes = 0;
+    g_dead_bar = NULL;
+    g_dead_bar_access = 0;
     g_rec_nfrees = 0;
     g_contig_override = record_heap();      /* observe the DMA heap's frees */
     init_gve((kernel_heaps)0);
@@ -2968,6 +2984,44 @@ static void scenario_cmd_failures(void)
     CHECK(!(was_freed(g_adminq) && g_adminq_pfn_last != 0),
           "admin queue page freed while the device still holds its address "
           "(ADMINQ_PFN last written 0x%x)", g_adminq_pfn_last);
+    /* The call site in gve_init err1: the page is released (PFN 0) and
+     * freed, and the register BAR is not touched after it is unmapped. */
+    CHECK(g_adminq_pfn_last == 0,
+          "the admin queue was not released on the describe failure path "
+          "(ADMINQ_PFN last written 0x%x)", g_adminq_pfn_last);
+    CHECK(was_freed(g_adminq),
+          "the admin queue page leaked on the describe failure path");
+    CHECK(g_dead_bar_access == 0,
+          "register access after the BAR was unmapped (%d)",
+          g_dead_bar_access);
+
+    /* Stuck device: ADMINQ_PFN never reads 0, so the page must be kept. */
+    g_desc_nopts = 1; g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
+    g_max_tx = g_max_rx = 8; g_msix = 64; g_msix_avail = 64;
+    g_msix_setup_fail_after = -1; total_processors = 1;
+    g_adminq = NULL; g_probe = 0; g_life_netif = 0;
+    g_adminq_fail_op = GVE_ADMINQ_DESCRIBE_DEVICE;
+    g_adminq_pfn_last = 0;
+    g_pfn_zero_pending = false;
+    g_pfn_hold = -1;
+    g_dead_bar = NULL;
+    g_dead_bar_access = 0;
+    g_rec_nfrees = 0;
+    g_contig_override = record_heap();
+    init_gve((kernel_heaps)0);
+    pr = apply(g_probe, (pci_dev)pointer_from_u64(0x42));
+    g_contig_override = NULL;
+    g_adminq_fail_op = 0;
+    g_pfn_hold = 0;
+    g_pfn_zero_pending = false;
+    CHECK(!pr, "probe fails when DESCRIBE_DEVICE is rejected (stuck device)");
+    CHECK(g_adminq != NULL && !was_freed(g_adminq),
+          "the admin queue page was freed although the device never "
+          "released it");
+    CHECK(g_dead_bar_access == 0,
+          "register access after the BAR was unmapped, stuck device (%d)",
+          g_dead_bar_access);
+    g_adminq_pfn_last = 0;
 
     /* setup: ptype-map fails (DQO requires it before queues). */
     gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
@@ -5920,6 +5974,9 @@ static void scenario_adminq_release_delayed(void)
           g_pfn_reads, g_delays);
     CHECK(!(a->flags & (1ULL << GVE_FLAG_RESETTING)),
           "a released adapter is not marked dead");
+    CHECK(a->adminq == NULL && !a->adminq_running,
+          "the released adapter holds no admin queue (adminq %p, running %d)",
+          a->adminq, (int)a->adminq_running);
 }
 
 static boolean same_scenario(const char *a, const char *b)

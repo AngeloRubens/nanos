@@ -76,6 +76,7 @@ N22 failed reset releases global_lock without the link-dirty handoff|gve_main.c|
 N23 failed gve_setup keeps the software TX rings|gve_main.c|s/^        gve_free_tx_rings(adapter);$/        (void)0;/|scenario_setup_failpaths
 N24 reset end does not kick queues holding packets|gve_main.c|s/if (!queue_empty(adapter->tx_dqo\[i\].br))/if (0)/;;s/} else if (!queue_empty(adapter->tx\[i\].br)) {/} else if (0) {/|scenario_r7_send_in_reset_window
 N25 admin queue page freed without waiting for ADMINQ_PFN to read 0|gve_adminq.c|s/if (be32toh(pfn) == 0) {/if (1) {/|scenario_adminq_release_stuck
+N26 probe failure path does not release the admin queue|gve_main.c|s/^    gve_adminq_release(adapter);$/    (void)0;/|scenario_cmd_failures
 "
 
 T=${MUTANT_TIMEOUT:-120}

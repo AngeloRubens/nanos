@@ -205,6 +205,12 @@ closure_func_basic(thunk, void, gve_reset)
      * BHs on other CPUs exit before touching ring memory.  The flag is restored
      * in the success path below; on failure the adapter is left down. */
     gve_netif_set_up(net_if, false);
+    if (!adapter->adminq) {
+        /* The admin queue page was released (the adapter is dead): there is
+         * nothing to run commands on, treat it as a failed reset. */
+        msg_err("GVE: reset: no admin queue");
+        goto done;
+    }
     adapter->adminq_running = true;
 
     gve_teardown_queues(adapter);

@@ -45,9 +45,18 @@ static boolean gve_adminq_wait(gve adapter, u32 cmd_index)
  * Writes 0 to ADMINQ_PFN and waits until the register reads back 0, which
  * is the device's acknowledgement that it no longer uses the page; only then
  * is the page freed (the Linux gve_adminq_release does the same).  Returns
- * true when the page was released and freed.
+ * true when the page was released and freed.  It must not be called on a
+ * running adapter: gve_reset keeps the page and never calls it.
  *
- * If the register never reads 0 the page is deliberately NOT freed: the
+ * Accepted, and the same as Linux: the describe descriptor page and the
+ * driver_info page are freed right after their command returns, also when
+ * the command failed or timed out.  Only the admin queue page, which the
+ * device is told to use for the whole life of the adapter, waits for the
+ * device's acknowledgement.
+ *
+ * Linux waits the same way, but after its timeout it only warns and frees
+ * the page anyway.  nanos differs on purpose: if the register never reads 0
+ * the page is deliberately NOT freed: the
  * device may still DMA into it, and memory the device can write must not be
  * handed to anyone else.  The leak is one page in an adapter that is marked
  * dead (the same state a failed reset leaves: RESETTING and ONGOING_RESET
@@ -133,6 +142,8 @@ boolean gve_verify_driver_compatibility(gve adapter)
     cmd->verify_driver_compat.driver_info_addr =
         htobe64(physical_from_virtual(info));
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
+    /* Freed right after the command, a timeout included, as Linux does (see
+     * gve_adminq_release). */
     deallocate(adapter->contiguous, info, PAGESIZE);
     return success;
 }
@@ -288,6 +299,8 @@ boolean gve_describe_device(gve adapter)
                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
                 adapter->mtu, adapter->tx_desc_cnt, adapter->rx_desc_cnt, fmt);
     }
+    /* Freed right after the command, a timeout included, as Linux does (see
+     * gve_adminq_release). */
     deallocate(adapter->contiguous, desc, PAGESIZE);
     return success;
 }
@@ -786,8 +799,10 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
     /* Deliberate: service_lock is held from here to the end of the destroy,
      * and the QPL unregister admin commands below poll with
      * kernel_delay.  Linux does this under the sleepable rtnl mutex; here it
-     * is a spinlock held across the polling.  Accepted because this only
-     * happens in reset and teardown, never on the datapath. */
+     * is a spinlock held across the polling.  A concurrent RX service pass
+     * on another CPU spins on this lock for the whole duration (up to about
+     * 0.3 s per command).  Accepted because this only happens in reset and
+     * teardown. */
     /* Exclude an RX service pass before freeing any ring or buffer memory. */
     spin_lock(&rx->service_lock);
 
@@ -1228,8 +1243,10 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
     /* Deliberate: service_lock is held from here to the end of the destroy,
      * and the QPL unregister admin commands below poll with
      * kernel_delay.  Linux does this under the sleepable rtnl mutex; here it
-     * is a spinlock held across the polling.  Accepted because this only
-     * happens in reset and teardown, never on the datapath. */
+     * is a spinlock held across the polling.  A concurrent RX service pass
+     * on another CPU spins on this lock for the whole duration (up to about
+     * 0.3 s per command).  Accepted because this only happens in reset and
+     * teardown. */
     /* Exclude an RX service pass before freeing any ring or buffer memory. */
     spin_lock(&rx->service_lock);
 
