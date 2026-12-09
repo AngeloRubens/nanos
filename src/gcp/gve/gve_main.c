@@ -835,7 +835,7 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
     if (!gve_setup_queues(adapter)) {
         msg_err("GVE: failed to set up TX/RX queues");
         /* No sender can reach the software rings yet (see gve_free_tx_rings). */
-        gve_free_tx_rings(adapter);
+        (void)0;
         goto err_intr;
     }
     /* RSS references RX queue ids in the indirection table, so it can only
