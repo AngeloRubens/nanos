@@ -900,6 +900,8 @@ typedef struct gve {
     struct timer watchdog_timer;
     closure_struct(timer_handler, watchdog_task);
     u32 next_monitored_tx_qid;   /* rotation cursor for watchdog TX/RX checks */
+    u64 *wd_seen;                /* watchdog scratch bitmap, one bit per TX tag */
+    u32 wd_seen_words;
     struct gve_stats_dev dev_stats;
     u16 mtu;
 } *gve;

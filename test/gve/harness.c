@@ -141,8 +141,13 @@ heap heap_linear_backed(kernel_heaps kh) { return g_contig_override ? g_contig_o
  * number of allocations, so the driver's alloc-failure cascades and the
  * ring-size backoff can be exercised. */
 static int g_alloc_fail_after = -1;       /* -1 = never fail */
+static int g_alloc_fail_once;             /* fail exactly the next allocation */
 static u64 failheap_alloc(struct heap *h, bytes b)
 {
+    if (g_alloc_fail_once) {
+        g_alloc_fail_once = 0;
+        return INVALID_PHYSICAL;
+    }
     if (g_alloc_fail_after == 0)
         return INVALID_PHYSICAL;
     if (g_alloc_fail_after > 0)
@@ -269,7 +274,18 @@ static __thread struct harness_cpu tls_cpu = { .id = 0 };
 cpuinfo current_cpu(void) { return &tls_cpu; }
 static void set_cpu(u32 id) { tls_cpu.id = id; }
 #else
-cpuinfo current_cpu(void) { return &the_cpu; }
+/* Lets a scenario run code at the point where linkoutput has passed its
+ * NETIF_FLAG_UP check and picks its queue (one shot). */
+static void (*g_cpu_hook)(void);
+cpuinfo current_cpu(void)
+{
+    if (g_cpu_hook) {
+        void (*h)(void) = g_cpu_hook;
+        g_cpu_hook = NULL;
+        h();
+    }
+    return &the_cpu;
+}
 static void set_cpu(u32 id) { the_cpu.id = id; }
 #endif
 
@@ -2430,10 +2446,23 @@ static void scenario_setup_failpaths(void)
           g_msix_unbalanced_teardown);
     CHECK(!g_msix_enabled, "MSI-X still enabled after an RX setup failure");
 
+    /* the watchdog's bitmap is the first allocation of setup: its failure
+     * must fail the setup (and leave nothing behind), not continue with an
+     * unusable bitmap. */
+    gve w = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    w->general = fail_heap();
+    g_alloc_fail_once = 1;
+    CHECK(!apply((netif_dev_setup)&w->ndev.setup, (tuple)0),
+          "setup fails when the watchdog bitmap cannot be allocated");
+    g_alloc_fail_once = 0;
+    w->general = gh;
+    CHECK(w->wd_seen == NULL && w->wd_seen_words == 0,
+          "no watchdog bitmap left behind by the failed setup");
+
     /* queue setup fails after interrupts are up -> err_intr deinit path. */
     gve e = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     e->contiguous = fail_heap(); e->general = fail_heap();
-    g_alloc_fail_after = 12;           /* cfg+ptype pass, queues fail */
+    g_alloc_fail_after = 13;           /* bitmap+cfg+ptype pass, queues fail */
     CHECK(!apply((netif_dev_setup)&e->ndev.setup, (tuple)0),
           "setup fails at queue creation (deinit interrupts path)");
     g_alloc_fail_after = -1; e->contiguous = gh; e->general = gh;
@@ -4253,7 +4282,132 @@ static void scenario_link_event_in_reset_window(void)
     g_dev_status = 0;
 }
 
+/* Scenario C10: a link event that arrives while gve_setup does its own
+ * link update (DEVICE_RUNNING is already set, so link tasks and resets can
+ * run in parallel) must not be overwritten by setup's stale status read.
+ * The hook plays the other CPU: the device goes up right after setup read
+ * "down", and the link task runs. */
+static void setup_window_hook(void)
+{
+    gve a = (gve)g_life_netif->state;
+    g_dev_status = GVE_DEVICE_STATUS_LINK_STATUS;
+    apply((thunk)&a->link_task);
+}
+
+static void scenario_setup_link_event(void)
+{
+    rprintf("scenario_setup_link_event\n");
+    gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    struct netif *nif = &a->ndev.n;
+    g_dev_status = 0;
+    nif->flags &= ~NETIF_FLAG_LINK_UP;
+    sched_reset();
+    g_defer_bh = 1;
+    g_status_read_hook = setup_window_hook;
+    boolean ok = apply((netif_dev_setup)&a->ndev.setup, (tuple)0);
+    g_status_read_hook = NULL;
+    g_defer_bh = 0;
+    CHECK(ok, "setup completed");
+    drain_deferred();
+    CHECK(nif->flags & NETIF_FLAG_LINK_UP,
+          "link-up event during setup's link update was lost: link left down "
+          "while the device reports up");
+    sched_reset();
+    g_dev_status = 0;
+}
+
 #endif /* GVE_HARNESS_SMP */
+
+#ifndef GVE_HARNESS_SMP
+/* Scenario 66a: a send on another CPU passed gve_netif_up() just before the
+ * reset (here: this CPU) cleared NETIF_FLAG_UP and destroyed the TX queues
+ * (nanos lwIP has no big lock).  The hook runs the reset's teardown in that
+ * window, then the send continues on the queue it picked.  The software ring
+ * outlives the queue, so the send must not touch freed memory: the packet is
+ * accepted into the ring, waits there while the reset runs, and is sent by
+ * the first drain after the reset; nothing leaks. */
+static gve g_r5_adapter;
+static void r5_teardown_hook(void)
+{
+    gve a = g_r5_adapter;
+    atomic_test_and_set_bit(&a->flags, GVE_FLAG_ONGOING_RESET);
+    gve_netif_set_up(&a->ndev.n, false);
+    gve_teardown_queues(a);
+}
+
+/* the rest of the reset, after its teardown */
+static void r5_finish_reset(gve a)
+{
+    gve_free_device_resources(a);
+    CHECK(gve_cfg_device_resources(a), "reset: device resources again");
+    if (a->dqo)
+        CHECK(gve_get_ptype_map_dqo(a), "reset: ptype map again");
+    CHECK(gve_setup_queues(a), "reset: queues again");
+    atomic_test_and_set_bit(&a->flags, GVE_FLAG_DEVICE_RUNNING);
+    gve_netif_set_up(&a->ndev.n, true);
+    atomic_clear_bit(&a->flags, GVE_FLAG_ONGOING_RESET);
+}
+
+static void scenario_linkoutput_vs_teardown(void)
+{
+    rprintf("scenario_linkoutput_vs_teardown\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    g_r5_adapter = a;
+    int live0 = pbufs_live;
+    struct pbuf *p = make_pkt(64);
+    queue br = tx->br;
+    CHECK(br != NULL, "queue has its software ring before the send");
+    g_cpu_hook = r5_teardown_hook;
+    err_t e = gve_linkoutput_dqo(&a->ndev.n, p);
+    g_cpu_hook = NULL;
+    CHECK(e == ERR_OK, "the racing send was accepted (%d)", e);
+    CHECK(tx->br == br && !queue_empty(tx->br),
+          "the packet waits in the surviving software ring");
+    r5_finish_reset(a);
+    CHECK(tx->br == br, "the ring survived the reset (same ring, no second "
+          "allocation)");
+    apply((thunk)&tx->enqueue_task);
+    CHECK(tx->tx_stats.cnt == 1 && queue_empty(tx->br),
+          "the first drain after the reset sent the packet (%d sent)",
+          (int)tx->tx_stats.cnt);
+    gve_teardown_queues(a);
+    pbuf_free(p);
+    CHECK(pbufs_live == live0, "no pbuf leaked (%d live, expected %d)",
+          pbufs_live, live0);
+}
+
+static void scenario_linkoutput_vs_teardown_gqi(void)
+{
+    rprintf("scenario_linkoutput_vs_teardown_gqi\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_GQI_RDA, 1);
+    gve_setup_linkoutput(a, &a->ndev.n);
+    gve_tx_queue tx = &a->tx[0];
+    g_r5_adapter = a;
+    int live0 = pbufs_live;
+    struct pbuf *p = make_pkt(64);
+    queue br = tx->br;
+    CHECK(br != NULL, "queue has its software ring before the send");
+    g_cpu_hook = r5_teardown_hook;
+    err_t e = a->ndev.n.linkoutput(&a->ndev.n, p);
+    g_cpu_hook = NULL;
+    CHECK(e == ERR_OK, "the racing send was accepted (%d)", e);
+    CHECK(tx->br == br && !queue_empty(tx->br),
+          "the packet waits in the surviving software ring");
+    r5_finish_reset(a);
+    gve_setup_linkoutput(a, &a->ndev.n);
+    CHECK(tx->br == br, "the ring survived the reset (same ring, no second "
+          "allocation)");
+    apply((thunk)&tx->enqueue_task);
+    CHECK(tx->tx_stats.cnt == 1 && queue_empty(tx->br),
+          "the first drain after the reset sent the packet (%d sent)",
+          (int)tx->tx_stats.cnt);
+    gve_teardown_queues(a);
+    pbuf_free(p);
+    CHECK(pbufs_live == live0, "no pbuf leaked (%d live, expected %d)",
+          pbufs_live, live0);
+}
+#endif
 
 /* Scenario 65: ring-size sweep — every supported descriptor-ring size
  * (64 = GVE_MIN_RING_SIZE, 256, 1024, 4096) works for TX and RX in all four
@@ -5316,7 +5470,7 @@ static void wd_tx_ring_at(gve_tx_dqo_queue tx, u32 start, u16 stale_tag)
  * all for tag `dup` when dup >= 0.  `reset` says whether the watchdog must
  * judge the queue stuck. */
 static void wd_tx_wrap_variant(sstring what, u32 start, u32 ncompl, int dup,
-                               boolean reset)
+                               boolean reset, boolean torn)
 {
     g_desc_tx_entries = 512;
     gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
@@ -5338,6 +5492,11 @@ static void wd_tx_wrap_variant(sstring what, u32 start, u32 ncompl, int dup,
     for (u32 i = 0; i < ncompl; i++)
         dqo_dev_complete_pkt(&the_dev, dup >= 0 ? (u16)dup : tags[i],
                              GVE_DQO_COMPL_TYPE_PKT);
+    /* torn pair: a cleanup on another CPU wrapped compl_head after the
+     * watchdog read expected_gen (or the reverse), so the two disagree.  The
+     * watchdog must follow the one compl_head snapshot. */
+    if (torn)
+        tx->expected_gen ^= 1;
     u64 wd0 = a->dev_stats.wd_expired;
     wd_tick_deferred(a);
     CHECK((a->dev_stats.wd_expired != wd0) == reset,
@@ -5357,17 +5516,24 @@ static void scenario_dqo_wd_wrap_tx(void)
     enum { N = GVE_TX_STUCK_THRESHOLD + 12 };
     /* every aged packet's completion is visible: nothing is missing, however
      * the head and the wrap fall */
-    wd_tx_wrap_variant(ss("lap 0, straddling the wrap"), 512 - 5, N, -1, false);
-    wd_tx_wrap_variant(ss("lap 1, no wrap"), 512 + 30, N, -1, false);
+    wd_tx_wrap_variant(ss("lap 0, straddling the wrap"), 512 - 5, N, -1, false, false);
+    wd_tx_wrap_variant(ss("lap 1, no wrap"), 512 + 30, N, -1, false, false);
     wd_tx_wrap_variant(ss("lap 1, straddling the wrap"), 2 * 512 - 5, N, -1,
-                       false);
-    wd_tx_wrap_variant(ss("lap 2, no wrap"), 2 * 512 + 30, N, -1, false);
+                       false, false);
+    wd_tx_wrap_variant(ss("lap 2, no wrap"), 2 * 512 + 30, N, -1, false, false);
     wd_tx_wrap_variant(ss("lap 2, straddling the wrap"), 3 * 512 - 5, N, -1,
-                       false);
+                       false, false);
     /* too few visible completions: the rest are missing, in every lap */
-    wd_tx_wrap_variant(ss("lap 0, unexplained"), 512 - 5, 5, -1, true);
-    wd_tx_wrap_variant(ss("lap 1, unexplained"), 512 + 30, 5, -1, true);
-    wd_tx_wrap_variant(ss("lap 2, unexplained"), 2 * 512 + 30, 5, -1, true);
+    wd_tx_wrap_variant(ss("lap 0, unexplained"), 512 - 5, 5, -1, true, false);
+    wd_tx_wrap_variant(ss("lap 1, unexplained"), 512 + 30, 5, -1, true, false);
+    wd_tx_wrap_variant(ss("lap 2, unexplained"), 2 * 512 + 30, 5, -1, true, false);
+    /* a stale expected_gen next to a head in lap 1 or 2 */
+    wd_tx_wrap_variant(ss("lap 1, stale expected_gen"), 512 + 30, N, -1, false,
+                       true);
+    wd_tx_wrap_variant(ss("lap 2, stale expected_gen"), 2 * 512 + 30, N, -1,
+                       false, true);
+    wd_tx_wrap_variant(ss("lap 1, stale expected_gen, unexplained"), 512 + 30,
+                       5, -1, true, true);
     total_processors = saved_tp;
 }
 
@@ -5380,9 +5546,9 @@ static void scenario_dqo_wd_duplicate_completions(void)
     rprintf("scenario_dqo_wd_duplicate_completions\n");
     int saved_tp = total_processors;
     enum { N = GVE_TX_STUCK_THRESHOLD + 12 };
-    wd_tx_wrap_variant(ss("duplicates, lap 0"), 40, N, 3, true);
+    wd_tx_wrap_variant(ss("duplicates, lap 0"), 40, N, 3, true, false);
     wd_tx_wrap_variant(ss("duplicates, straddling the wrap"), 512 - 5, N, 3,
-                       true);
+                       true, false);
     total_processors = saved_tp;
 }
 
@@ -5390,7 +5556,8 @@ static void scenario_dqo_wd_duplicate_completions(void)
  * visible at the head (generation of the head's lap) the queue is not empty
  * and the missed-interrupt counter runs to a reset; with every slot holding
  * the previous pass's entry it is empty and nothing happens, in any lap. */
-static void wd_rx_variant(sstring what, u32 lap, u32 off, boolean visible)
+static void wd_rx_variant(sstring what, u32 lap, u32 off, boolean visible,
+                          boolean torn)
 {
     gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     gve_rx_dqo_queue rx = &a->rx_dqo[0];
@@ -5405,7 +5572,7 @@ static void wd_rx_variant(sstring what, u32 lap, u32 off, boolean visible)
         rx->compl_ring[start & rx->mask].pkt_len_gen =
             egen ? GVE_DQO_RX_GEN : 0;
     rx->compl_head = start;
-    rx->expected_gen = egen;
+    rx->expected_gen = torn ? (u8)!egen : egen;   /* torn: stale next to head */
     rx->first_interrupt = false;
     rx->no_interrupt_event_cnt = GVE_MAX_NO_INTERRUPT_ITERATIONS;
     wd_tick_deferred(a);
@@ -5421,10 +5588,12 @@ static void scenario_dqo_wd_wrap_rx(void)
     rprintf("scenario_dqo_wd_wrap_rx\n");
     int saved_tp = total_processors;
     for (u32 lap = 0; lap < 4; lap++) {
-        wd_rx_variant(ss("head inside the lap"), lap, 7, true);
-        wd_rx_variant(ss("head inside the lap"), lap, 7, false);
-        wd_rx_variant(ss("head on the last slot"), lap, 255, true);
-        wd_rx_variant(ss("head on the last slot"), lap, 255, false);
+        wd_rx_variant(ss("head inside the lap"), lap, 7, true, false);
+        wd_rx_variant(ss("head inside the lap"), lap, 7, false, false);
+        wd_rx_variant(ss("head on the last slot"), lap, 255, true, false);
+        wd_rx_variant(ss("head on the last slot"), lap, 255, false, false);
+        wd_rx_variant(ss("stale expected_gen"), lap, 7, true, true);
+        wd_rx_variant(ss("stale expected_gen"), lap, 7, false, true);
     }
     total_processors = saved_tp;
 }
@@ -5702,6 +5871,10 @@ int main(int argc, char **argv)
         S(scenario_dqo_wd_wrap_tx),
         S(scenario_dqo_wd_duplicate_completions),
         S(scenario_dqo_wd_wrap_rx),
+#ifndef GVE_HARNESS_SMP
+        S(scenario_linkoutput_vs_teardown),
+        S(scenario_linkoutput_vs_teardown_gqi),
+#endif
         S(scenario_gqi_stopped_partial),
         S(scenario_watchdog_dqo_trigger_then_passes),
         S(scenario_rx_budget_gqi),
@@ -5717,6 +5890,7 @@ int main(int argc, char **argv)
         S(scenario_link_task_vs_reset),
         S(scenario_link_flap_not_lost),
         S(scenario_link_event_in_reset_window),
+        S(scenario_setup_link_event),
 #endif
     };
 #undef S

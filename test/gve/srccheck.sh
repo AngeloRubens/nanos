@@ -1,5 +1,6 @@
 #!/bin/sh
-# Source-level check for what no run can show: the watchdog reads words that
+# LINT, not a test: a text-pattern check that detects edits to the spelling
+# below and proves no behaviour.  Source-level check for what no run can show: the watchdog reads words that
 # other CPUs write (ring heads, event counters) with gve_load32, one single
 # load that the compiler may neither merge, split nor re-read, and the GQI
 # snapshot (tail, device counter, head) keeps its read_barrier between the
@@ -42,5 +43,9 @@ END { exit s == 5 ? 0 : 1 }' "$SRC" || {
     echo "srccheck: GQI snapshot lost its tail / counter / head order" >&2
     rc=1
 }
+if ! grep -qF -- '__atomic_store_n(&tx->compl_head, next_head, __ATOMIC_RELEASE);' ../../src/gcp/gve/gve_dqo.c; then
+    echo "srccheck: gve_dqo.c: compl_head is not advanced with a release store" >&2
+    rc=1
+fi
 [ "$rc" -eq 0 ] && echo "srccheck: ok"
 exit $rc

@@ -42,6 +42,13 @@
 void gve_global_unlock(gve adapter)
 {
     spin_unlock(&adapter->global_lock);
+    /* Store-buffering with the contender in gve_link_task: this side stores
+     * the lock word and then reads the flag, the other stores the flag and
+     * then reads the lock word.  Without a full barrier on both sides each
+     * can read the other's old value (seen on arm64: the lock release is a
+     * store with only a store barrier before it, the flag access is a
+     * relaxed atomic), and the event is lost. */
+    memory_barrier();
     if (atomic_test_and_clear_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY))
         async_apply_bh((thunk)&adapter->link_task);
 }
@@ -67,6 +74,7 @@ closure_func_basic(thunk, void, gve_link_task)
     gve_debug("link task");
     if (!spin_try(&adapter->global_lock)) {
         atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY);
+        memory_barrier();   /* flag store before the lock re-read (see above) */
         if (!spin_try(&adapter->global_lock))
             return;
     }
@@ -243,8 +251,10 @@ closure_func_basic(thunk, void, gve_reset)
     /* Failure: leave RESETTING and ONGOING_RESET set so the watchdog, the
      * RX service interrupt re-arm and further reset triggers all stay
      * inhibited — device resources are freed at this point and the adapter
-     * is dead until the image is restarted. */
-    spin_unlock(&adapter->global_lock);
+     * is dead until the image is restarted.  The unlock re-queues the link
+     * task if an event met the lock; the task does nothing while
+     * ONGOING_RESET is set. */
+    gve_global_unlock(adapter);
 }
 
 /* The watchdog reads ring and queue words that another CPU writes, without
@@ -274,15 +284,17 @@ static inline boolean gve_tag_seen(const u64 *seen, u32 t)
  * Lock-free (the watchdog holds no ring lock).  expected_gen flips exactly
  * when compl_head wraps, so it is derived from the one snapshot of
  * compl_head rather than read next to it: two separate reads can pair a
- * wrapped head with the generation of the previous pass.
+ * wrapped head with the generation of the previous pass.  The ring mask is
+ * likewise read once by the caller (a reset can change the ring size).
  */
-static void gve_tx_dqo_visible_retires(gve_tx_dqo_queue tx, u64 *seen)
+static void gve_tx_dqo_visible_retires(gve_tx_dqo_queue tx, u32 mask,
+                                       u64 *seen)
 {
-    u32 size = (u32)tx->mask + 1;
+    u32 size = mask + 1;
     u32 h = gve_load32(&tx->compl_head);
     u8 gen = 1 ^ ((h / size) & 1);   /* initial pass is generation 1 */
     for (u32 i = 0; i < size; i++, h++) {
-        struct gve_tx_compl_desc_dqo *c = &tx->compl[h & tx->mask];
+        struct gve_tx_compl_desc_dqo *c = &tx->compl[h & mask];
         u16 itg = c->id_type_gen;
         if ((u8)!!(itg & GVE_DQO_COMPL_GEN_BIT) != gen)
             break;
@@ -292,10 +304,10 @@ static void gve_tx_dqo_visible_retires(gve_tx_dqo_queue tx, u64 *seen)
         if ((type == GVE_DQO_COMPL_TYPE_PKT &&
              !(ctag & GVE_DQO_ALT_MISS_COMPL_BIT)) ||
             type == GVE_DQO_COMPL_TYPE_REINJECT) {
-            u16 t = ctag & tx->mask;
+            u16 t = ctag & mask;
             seen[t >> 6] |= 1ull << (t & 63);
         }
-        if (!((h + 1) & tx->mask))
+        if (!((h + 1) & mask))
             gen ^= 1;
     }
 }
@@ -358,18 +370,20 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                  * after this pass is no longer stamped when the stamps are
                  * read.  (Counting the stamps first and the ring second
                  * calls a tag lost that a concurrent cleanup retires between
-                 * the two steps.)  Allocation failure: judge nothing this
-                 * tick. */
-                u32 nwords = ((u32)tx->mask + 64) >> 6;
-                u64 *seen = allocate_zero(adapter->general,
-                                          nwords * sizeof(u64));
-                if (seen != INVALID_ADDRESS) {
-                    gve_tx_dqo_visible_retires(tx, seen);
+                 * the two steps.)  The bitmap is one per adapter, allocated
+                 * in gve_setup (no allocation in the timer handler); the
+                 * queues are visited one at a time. */
+                u32 mask = tx->mask;     /* read once */
+                u32 nwords = (mask + 64) >> 6;
+                u64 *seen = adapter->wd_seen;   /* allocated in gve_setup */
+                if (seen && nwords <= adapter->wd_seen_words) {
+                    zero(seen, nwords * sizeof(u64));
+                    gve_tx_dqo_visible_retires(tx, mask, seen);
                     read_barrier();
                     u32 missed_tx = 0;
                     /* tx_timestamps is per-tag (one stamp per packet, set at
                      * submit and cleared on retire): scan the whole tag space. */
-                    for (u32 s = 0; s <= tx->mask; s++) {
+                    for (u32 s = 0; s <= mask; s++) {
                         timestamp ts = tx->tx_timestamps[s];
                         if (!ts)
                             continue;  /* tag not in flight */
@@ -396,7 +410,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                      * machinery, not resetting would leak the tag and its
                      * descriptor-ring slots permanently — the reset IS our
                      * reclaim path. */
-                    for (u32 mi = 0; mi <= tx->mask; mi++) {
+                    for (u32 mi = 0; mi <= mask; mi++) {
                         if (!tx->miss_times[mi])
                             continue;
                         if (now_ts - tx->miss_times[mi] <= deadline)
@@ -422,7 +436,6 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                         any_stuck = true;
                         break;
                     }
-                    deallocate(adapter->general, seen, nwords * sizeof(u64));
                 }
             }
             gve_rx_dqo_queue rx = &adapter->rx_dqo[ri];
@@ -769,9 +782,23 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
     adapter->num_queues = gve_calc_num_queues(adapter, config);
     rprintf("GVE: using %d TX/RX queue pair(s)\n", adapter->num_queues);
 
+    /* The watchdog's one-bit-per-tag scratch bitmap, sized for the largest
+     * ring the device offers (a ring-size backoff only makes rings smaller)
+     * and kept for the adapter's lifetime: the timer handler must not
+     * allocate. */
+    adapter->wd_seen_words = MAX(((u32)adapter->tx_desc_cnt_dev + 63) >> 6, 1);
+    adapter->wd_seen = allocate_zero(adapter->general,
+                                     adapter->wd_seen_words * sizeof(u64));
+    if (adapter->wd_seen == INVALID_ADDRESS) {
+        msg_err("GVE: failed to allocate the watchdog bitmap");
+        adapter->wd_seen = NULL;
+        adapter->wd_seen_words = 0;
+        return false;
+    }
+
     if (!gve_cfg_device_resources(adapter)) {
         msg_err("GVE: failed to configure device resources");
-        return false;
+        goto err_seen;
     }
     /* DQO requires the driver to fetch the packet-type map before queues. */
     if (adapter->dqo && !gve_get_ptype_map_dqo(adapter)) {
@@ -806,11 +833,17 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
     /* Queues and interrupts are up: bring the link up and arm RX IRQs.
      * Any reset the device requested during bring-up is caught here too
      * (the mgmt IRQ ignores it until DEVICE_RUNNING). */
+    /* DEVICE_RUNNING is already set, so a reset or a link event can run in
+     * parallel: the netif_set_link_* read-modify-write must not overlap the
+     * reset's atomic clear of NETIF_FLAG_UP, and an event that arrives while
+     * this holds the lock is re-run by gve_global_unlock. */
+    spin_lock(&adapter->global_lock);
     u32 status = pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS);
     if (status & GVE_DEVICE_STATUS_LINK_STATUS)
         netif_set_link_up(net_if);
     else
         netif_set_link_down(net_if);
+    gve_global_unlock(adapter);
     gve_turnup_irqs(adapter);
     if (status & GVE_DEVICE_STATUS_RESET) {
         msg_err("GVE: device requested reset during setup");
@@ -822,6 +855,11 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
     gve_deinit_interrupts(adapter);
   err_res:
     gve_free_device_resources(adapter);
+  err_seen:
+    deallocate(adapter->general, adapter->wd_seen,
+               adapter->wd_seen_words * sizeof(u64));
+    adapter->wd_seen = NULL;
+    adapter->wd_seen_words = 0;
     return false;
 }
 

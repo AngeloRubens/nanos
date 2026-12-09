@@ -91,6 +91,16 @@ jobs:
       - name: Build and run
         run: make -C test/gve ${{ matrix.mode }}
 
+  # A text-pattern lint of the driver's spelling; it detects edits and is not
+  # test evidence.
+  lint:
+    name: driver spelling lint (not a test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint
+        run: make -C test/gve lint
+
   mutation-check:
     if: github.ref_name != 'gve-tests-red'
     timeout-minutes: 30

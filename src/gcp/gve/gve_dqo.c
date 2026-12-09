@@ -131,9 +131,15 @@ static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
             }
         }
 
-        tx->compl_head++;
+        /* Release: the retire above cleared the tag's stamp and miss time
+         * with plain stores, and the lock-free watchdog reads compl_head
+         * first and the stamps after.  Without the ordering a weakly
+         * ordered CPU can show the watchdog the new head with the old stamp
+         * (the tag then looks lost although it was retired). */
+        u32 next_head = tx->compl_head + 1;
+        __atomic_store_n(&tx->compl_head, next_head, __ATOMIC_RELEASE);
         /* Flip expected_gen each time compl_head wraps around the ring. */
-        if (!(tx->compl_head & tx->mask))
+        if (!(next_head & tx->mask))
             tx->expected_gen ^= 1;
     }
 }

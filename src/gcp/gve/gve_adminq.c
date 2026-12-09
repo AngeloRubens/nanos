@@ -488,9 +488,13 @@ static boolean gve_create_tx_queue(gve adapter, gve_tx_queue tx,
         goto err_after_q_res;
     zero(tx->tx_timestamps, adapter->tx_desc_cnt * sizeof(*tx->tx_timestamps));
 
-    tx->br = allocate_queue(adapter->general, GVE_BUF_RING_SIZE);
-    if (tx->br == INVALID_ADDRESS)
-        goto err_after_timestamps;
+    /* The software ring outlives the queue: see gve_destroy_tx_queue. */
+    if (!tx->br) {
+        queue br = allocate_queue(adapter->general, GVE_BUF_RING_SIZE);
+        if (br == INVALID_ADDRESS)
+            goto err_after_timestamps;
+        tx->br = br;
+    }
 
     struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
     cmd->opcode = htobe32(GVE_ADMINQ_CREATE_TX_QUEUE);
@@ -529,7 +533,6 @@ static boolean gve_create_tx_queue(gve adapter, gve_tx_queue tx,
     return true;
 
   err_after_br:
-    deallocate_queue(tx->br);
   err_after_timestamps:
     deallocate(adapter->general, tx->tx_timestamps,
                adapter->tx_desc_cnt * sizeof(*tx->tx_timestamps));
@@ -569,8 +572,12 @@ static void gve_destroy_tx_queue(gve adapter, gve_tx_queue tx,
     struct pbuf *p;
     while ((p = dequeue(tx->br)) != INVALID_ADDRESS)
         pbuf_free(p);
-    deallocate_queue(tx->br);
-    tx->br = NULL;
+    /* tx->br stays allocated (and non-NULL) for the adapter's lifetime:
+     * lwIP has no big lock, so a sender on another CPU that passed
+     * gve_netif_up() just before the reset can still enqueue on it.  Its
+     * packet waits in the ring (the drain returns while ONGOING_RESET is
+     * set) and the next drain after the reset sends it.  The ring is created
+     * once, by the first queue create. */
 
     deallocate(adapter->contiguous, tx->q_res, sizeof(*tx->q_res));
     tx->q_res = NULL;
@@ -838,9 +845,13 @@ static boolean gve_create_tx_queue_dqo(gve adapter,
         goto err_after_q_res;
     zero(tx->tx_timestamps, desc_cnt * sizeof(*tx->tx_timestamps));
 
-    tx->br = allocate_queue(adapter->general, GVE_BUF_RING_SIZE);
-    if (tx->br == INVALID_ADDRESS)
-        goto err_timestamps;
+    /* The software ring outlives the queue: see gve_destroy_tx_queue_dqo. */
+    if (!tx->br) {
+        queue br = allocate_queue(adapter->general, GVE_BUF_RING_SIZE);
+        if (br == INVALID_ADDRESS)
+            goto err_timestamps;
+        tx->br = br;
+    }
 
     tx->free_tags = allocate(adapter->general,
                              desc_cnt * sizeof(*tx->free_tags));
@@ -937,7 +948,6 @@ static boolean gve_create_tx_queue_dqo(gve adapter,
     deallocate(adapter->general, tx->free_tags,
                desc_cnt * sizeof(*tx->free_tags));
   err_br:
-    deallocate_queue(tx->br);
   err_timestamps:
     deallocate(adapter->general, tx->tx_timestamps,
                desc_cnt * sizeof(*tx->tx_timestamps));
@@ -976,8 +986,12 @@ static void gve_destroy_tx_queue_dqo(gve adapter,
     struct pbuf *p;
     while ((p = dequeue(tx->br)) != INVALID_ADDRESS)
         pbuf_free(p);
-    deallocate_queue(tx->br);
-    tx->br = NULL;
+    /* tx->br stays allocated (and non-NULL) for the adapter's lifetime:
+     * lwIP has no big lock, so a sender on another CPU that passed
+     * gve_netif_up() just before the reset can still enqueue on it.  Its
+     * packet waits in the ring (the drain returns while ONGOING_RESET is
+     * set) and the next drain after the reset sends it.  The ring is created
+     * once, by the first queue create. */
 
     u16 desc_cnt = adapter->tx_desc_cnt;
     /* Free any in-flight pbufs. */

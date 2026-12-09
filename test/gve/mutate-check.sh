@@ -24,8 +24,12 @@ if ! git -C "$ROOT" diff --quiet -- "$GVE"; then
     echo "ERROR: $GVE has uncommitted changes; commit or stash first." >&2
     exit 2
 fi
+# Private scratch directory: the marker files are never shared with, or
+# inherited from, another run.
+WORK=$(mktemp -d) || exit 2
 revert() { git -C "$ROOT" checkout -- "$GVE" >/dev/null 2>&1; }
-trap revert EXIT INT TERM
+cleanup() { revert; rm -rf "$WORK"; }
+trap cleanup EXIT INT TERM
 
 # label | file | sed expression | scenario(s), any one of which must fail
 # A mutation may have several sed expressions, separated by ";;".  Each one
@@ -48,7 +52,7 @@ RX teardown ignores buffers held by the stack|gve_adminq.c|s/held = true;/held =
 D3 RX service does not re-queue itself on an exhausted budget|gve_dqo.c|s/if (exhausted)/if (false)/|scenario_rx_budget
 N1 GQI watchdog judges descriptors the device already completed|gve_main.c|s/for (u32 s = tail + done; s != head; s++)/for (u32 s = tail; s != head; s++)/|scenario_tx_idle_no_false_reset_gqi,scenario_gqi_stopped_partial
 N2 DQO watchdog defers judging while any completion is visible|gve_main.c|s/seen\[t >> 6\] .= 1ull << (t \& 63);/{ for (u32 q = 0; q < (size >> 6); q++) seen[q] = ~0ull; }/|scenario_dqo_lost_completion_under_traffic,scenario_dqo_miss_under_traffic
-N3 DQO watchdog skips an aged miss whatever completion is visible|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (1 + gve_tag_seen(seen, mi))/|scenario_dqo_miss_under_traffic
+N3 DQO watchdog never judges an aged miss, whatever the ring holds|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (1 + gve_tag_seen(seen, mi))/|scenario_dqo_miss_under_traffic
 N4 DQO watchdog judges a miss whose REINJECT is already in the ring|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (0 \&\& gve_tag_seen(seen, mi))/|scenario_tx_idle_miss_reinject_dqo
 N5 GQI watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& head != tail) {/if (!tx->stuck \&\& tx->running \&\& head != tail) {/|scenario_gqi_stopped_partial
 N6 DQO watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& tx->head != tx->desc_tail) {/if (!tx->stuck \&\& tx->running \&\& tx->head != tx->desc_tail) {/|scenario_watchdog_stopped_dqo
@@ -61,10 +65,13 @@ N14 DQO watchdog assumes generation 1 whatever lap the head is in|gve_main.c|s/u
 N15 RX watchdog guard assumes generation 1 whatever lap the head is in|gve_main.c|s/u8 egen = 1 ^ ((rh \/ ((u32)rx->mask + 1)) \& 1);/u8 egen = 1;/|scenario_dqo_wd_wrap_rx
 N16 DQO watchdog scan does not flip the generation at the ring wrap|gve_main.c|s/if (!((h + 1) \& tx->mask))/if (0)/|scenario_dqo_wd_wrap_tx
 N17 DQO watchdog lets each visible entry explain one more aged tag|gve_main.c|s/seen\[t >> 6\] .= 1ull << (t \& 63);/{ u32 q; for (q = 0; q < size; q++) if (tx->tx_timestamps[q] \&\& !gve_tag_seen(seen, q)) { seen[q >> 6] ^= 1ull << (q \& 63); break; } }/|scenario_dqo_wd_duplicate_completions
+N18 setup continues when the watchdog bitmap cannot be allocated|gve_main.c|s/if (adapter->wd_seen == INVALID_ADDRESS) {/if (0) {/|scenario_setup_failpaths
+N19 DQO watchdog takes the generation from expected_gen, not from the head snapshot|gve_main.c|s/u8 gen = 1 ^ ((h \/ size) \& 1);/u8 gen = tx->expected_gen;/|scenario_dqo_wd_wrap_tx
+N20 RX watchdog guard takes the generation from expected_gen, not from the head snapshot|gve_main.c|s/u8 egen = 1 ^ ((rh \/ ((u32)rx->mask + 1)) \& 1);/u8 egen = rx->expected_gen;/|scenario_dqo_wd_wrap_rx
+N21 TX queue destroy sets the software ring to NULL|gve_adminq.c|s@/\* tx->br stays allocated@tx->br = NULL; /* tx->br stays allocated@|scenario_linkoutput_vs_teardown,scenario_linkoutput_vs_teardown_gqi
 "
 
 T=${MUTANT_TIMEOUT:-120}
-rm -f /tmp/gve_mutate_fail /tmp/gve_mutate_errors
 
 # run_scenario <name>: run one scenario through the dispatcher.  Sets
 #   rc, out.  rc 2 with "unknown scenario" means the harness has no such name.
@@ -110,25 +117,25 @@ echo "$MUTATIONS" | while IFS='|' read -r label file sed_expr scenario; do
         *';;'*) one=${rest%%;;*}; rest=${rest#*;;} ;;
         *)      one=$rest; rest="" ;;
         esac
-        if ! sed "$one" "$target" > /tmp/gve_mutate_try; then
+        if ! sed "$one" "$target" > $WORK/try; then
             bad="sed failed on: $one"
             break
         fi
-        if cmp -s /tmp/gve_mutate_try "$target"; then
+        if cmp -s $WORK/try "$target"; then
             bad="expression matches nothing in $file: $one"
             break
         fi
-        cp /tmp/gve_mutate_try "$target"
+        cp $WORK/try "$target"
     done
     if [ -n "$bad" ]; then
         echo "  ERROR    $label ($bad)" >&2
-        echo ERROR >> /tmp/gve_mutate_errors
+        echo ERROR >> $WORK/errors
         revert
         continue
     fi
     if ! make clean >/dev/null 2>&1; then
         echo "  ERROR    $label (make clean failed)" >&2
-        echo ERROR >> /tmp/gve_mutate_errors
+        echo ERROR >> $WORK/errors
         revert
         continue
     fi
@@ -137,7 +144,7 @@ echo "$MUTATIONS" | while IFS='|' read -r label file sed_expr scenario; do
         revert
         printf "  ERROR    %-42s (build failed)\n" "$label"
         echo "$bout" | tail -5 >&2
-        echo ERROR >> /tmp/gve_mutate_errors
+        echo ERROR >> $WORK/errors
         continue
     fi
     revert
@@ -163,23 +170,23 @@ echo "$MUTATIONS" | while IFS='|' read -r label file sed_expr scenario; do
     done
     if [ -n "$unknown" ]; then
         printf "  ERROR    %-42s (unknown scenario:%s)\n" "$label" "$unknown"
-        echo ERROR >> /tmp/gve_mutate_errors
+        echo ERROR >> $WORK/errors
     elif [ -n "$caught" ]; then
         printf "  CAUGHT   %-42s by %s\n" "$label" "$caught"
     else
         printf "  SURVIVED %-42s  <-- VACUOUS TEST (none of: %s failed)\n" "$label" "$scenario"
-        echo "VACUOUS" > /tmp/gve_mutate_fail
+        echo "VACUOUS" > $WORK/fail
     fi
 done
 
 # the while ran in a subshell (pipe); detect survivors via the marker file
-if [ -f /tmp/gve_mutate_fail ]; then
-    rm -f /tmp/gve_mutate_fail
+if [ -f $WORK/fail ]; then
+    rm -f $WORK/fail
     echo "===== FAIL: at least one mutation survived (a test is vacuous) ====="
     exit 1
 fi
-if [ -f /tmp/gve_mutate_errors ]; then
-    rm -f /tmp/gve_mutate_errors
+if [ -f $WORK/errors ]; then
+    rm -f $WORK/errors
     echo "===== FAIL: mutation validation or harness execution errored ====="
     exit 1
 fi

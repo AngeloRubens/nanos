@@ -68,9 +68,8 @@ closure_templates.h: $(CONTGEN)
 $(CONTGEN):
 	$(MAKE) -C $(ROOT)/tools contgen
 
-.PHONY: run sanitize tsan litmus mutate clean
+.PHONY: run sanitize tsan litmus lint mutate clean
 run: gve_harness
-	./srccheck.sh
 	./gve_harness
 
 sanitize: gve_harness_san
@@ -78,6 +77,12 @@ sanitize: gve_harness_san
 
 tsan: gve_harness_tsan
 	setarch $$(uname -m) -R env TSAN_OPTIONS=suppressions=tsan.supp ./gve_harness_tsan
+
+# Source lint: a text-pattern check of the driver's spelling (single loads in
+# the watchdog).  It detects changes to that text; it is NOT a test and proves
+# no behaviour.
+lint: srccheck.sh
+	./srccheck.sh
 
 # Memory-ordering litmus matrix (standalone, no runtime deps): proves the
 # driver's barriers are necessary on the arch that needs them, with x86 as the
@@ -93,4 +98,5 @@ mutate: mutate-check.sh
 
 clean:
 	rm -f gve_harness gve_harness_san gve_harness_tsan \
-		litmus_full litmus_nomb litmus_normb closure_templates.h
+		litmus_full litmus_nomb litmus_normb litmus_nowmb \
+		linkdirty_fence linkdirty_nofence closure_templates.h

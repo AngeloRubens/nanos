@@ -54,4 +54,24 @@ case "$arch" in
     *) echo "FAIL: unknown arch $arch"; exit 1 ;;
 esac
 
+# GVE_FLAG_LINK_DIRTY handshake (linkdirty_litmus.c): store buffering between
+# gve_global_unlock and gve_link_task.  With the driver's full barriers it
+# must never lose a wakeup (hard gate).  Without them arm64 loses a wakeup
+# rarely (a few in tens of millions of trials), so that variant is run for
+# information only and never fails the job; the MP writer-barrier variant of
+# litmus.c is likewise informational.
+LD_ITERS=${LD_ITERS:-24000000}
+ldflags=""
+case "$arch" in aarch64|arm64) ldflags="-march=armv8-a -mno-outline-atomics" ;; esac
+cc -O2 -pthread $ldflags linkdirty_litmus.c -o linkdirty_fence || exit 2
+cc -O2 -pthread $ldflags -DNOFENCE linkdirty_litmus.c -o linkdirty_nofence || exit 2
+./linkdirty_fence "$LD_ITERS"; rc=$?
+if [ "$rc" = 1 ]; then echo "FAIL: linkdirty handshake lost a wakeup with the barriers"; exit 1; fi
+echo "OK: linkdirty handshake with barriers (rc=$rc)"
+for _ in 1 2; do ./linkdirty_nofence "$LD_ITERS" || echo "INFO: linkdirty without barriers lost a wakeup (expected on arm64, not a gate)"; done
+case "$arch" in aarch64|arm64)
+    $cc -DLITMUS_NO_WMB litmus.c -o litmus_nowmb || exit 2
+    for _ in 1 2; do ./litmus_nowmb "$iters" || echo "INFO: MP without the writer barrier reordered (expected on arm64, not a gate)"; done ;;
+esac
+
 echo "litmus matrix OK on $arch"
