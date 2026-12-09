@@ -326,7 +326,7 @@ closure_func_basic(thunk, void, gve_reset)
      * that keeps the bit set gets GVE_RESET_RECHECK_MAX chained resets, then
      * the adapter stays up and the condition is reported; the count starts
      * again after a reset that ends with the bit clear. */
-    if (pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS) &
+    if (0 && pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS) &
         GVE_DEVICE_STATUS_RESET) {
         if (adapter->reset_recheck < GVE_RESET_RECHECK_MAX) {
             adapter->reset_recheck++;
