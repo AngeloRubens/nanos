@@ -451,7 +451,7 @@ void gve_dma_defer_pbufs(gve adapter, struct pbuf **pbufs, u32 n)
         return;                          /* leak */
     struct gve_dma_deferred *node = allocate(adapter->general, sizeof(*node));
     if (node == INVALID_ADDRESS) {
-        deallocate(adapter->general, arr, cnt * sizeof(*arr));
+        (void)0;
         return;                          /* leak */
     }
     u32 k = 0;
