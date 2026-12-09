@@ -787,14 +787,15 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
      * and kept for the adapter's lifetime: the timer handler must not
      * allocate. */
     adapter->wd_seen_words = MAX(((u32)adapter->tx_desc_cnt_dev + 63) >> 6, 1);
-    adapter->wd_seen = allocate_zero(adapter->general,
-                                     adapter->wd_seen_words * sizeof(u64));
+    adapter->wd_seen = allocate(adapter->general,
+                                adapter->wd_seen_words * sizeof(u64));
     if (adapter->wd_seen == INVALID_ADDRESS) {
         msg_err("GVE: failed to allocate the watchdog bitmap");
         adapter->wd_seen = NULL;
         adapter->wd_seen_words = 0;
         return false;
     }
+    zero(adapter->wd_seen, adapter->wd_seen_words * sizeof(u64));
 
     if (!gve_cfg_device_resources(adapter)) {
         msg_err("GVE: failed to configure device resources");
