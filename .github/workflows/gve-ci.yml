@@ -1,11 +1,11 @@
-# Review check branch: mutate-check.sh interrupted by SIGINT to its process group.
+# Review check branch: mutate-check.sh interrupted by SIGTERM to its process group.
 name: gve CI
 on:
   push:
     branches: ['check/gve-**']
 jobs:
   mutsig:
-    name: mutate-check under SIGINT
+    name: mutate-check under SIGTERM
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -17,7 +17,7 @@ jobs:
           sleep 30
           pgid=$(ps -o pgid= -C mutate-check.sh | head -1 | tr -d ' ')
           echo "pgid=$pgid"
-          kill -INT -- -"$pgid"
+          kill -TERM -- -"$pgid"
           wait
           sleep 5
           cat /tmp/mut.out
