@@ -35,6 +35,32 @@ static boolean gve_adminq_wait(gve adapter, u32 cmd_index)
     return false;
 }
 
+/*
+ * gve_adminq_setup — allocate a fresh admin queue page, reset the command
+ * head and register the page with the device (write the PFN).  Shared by
+ * gve_init and gve_reset.  The register BAR must be mapped.  Returns false
+ * (adapter->adminq NULL, nothing registered) if the page cannot be
+ * allocated.
+ */
+boolean gve_adminq_setup(gve adapter)
+{
+    adapter->adminq = allocate(adapter->contiguous, PAGESIZE);
+    if (adapter->adminq == INVALID_ADDRESS) {
+        adapter->adminq = NULL;
+        adapter->adminq_running = false;
+        return false;
+    }
+    zero(adapter->adminq, PAGESIZE);
+    adapter->adminq_head = 0;
+    adapter->adminq_mask =
+        PAGESIZE / sizeof(struct gve_adminq_command) - 1;
+    pci_bar_write_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN,
+                    htobe32(physical_from_virtual(adapter->adminq)
+                            >> PAGELOG));
+    adapter->adminq_running = true;
+    return true;
+}
+
 /* Release wait: 500 polls of 20 ms, as in the Linux driver. */
 #define GVE_ADMINQ_RELEASE_POLLS    500
 #define GVE_ADMINQ_RELEASE_POLL_MS  20
@@ -45,8 +71,10 @@ static boolean gve_adminq_wait(gve adapter, u32 cmd_index)
  * Writes 0 to ADMINQ_PFN and waits until the register reads back 0, which
  * is the device's acknowledgement that it no longer uses the page; only then
  * is the page freed (the Linux gve_adminq_release does the same).  Returns
- * true when the page was released and freed.  It must not be called on a
- * running adapter: gve_reset keeps the page and never calls it.
+ * true when the page was released and freed.  Called by gve_reset
+ * (before it registers a fresh page), by the probe failure path and by the
+ * failure paths of a reset.  No admin command may be issued once it has
+ * been called.
  *
  * Accepted, and the same as Linux: the describe descriptor page and the
  * driver_info page are freed right after their command returns, also when
@@ -61,8 +89,7 @@ static boolean gve_adminq_wait(gve adapter, u32 cmd_index)
  * handed to anyone else.  The leak is one page in an adapter that is marked
  * dead (the same state a failed reset leaves: RESETTING and ONGOING_RESET
  * set, DEVICE_RUNNING clear, no admin commands accepted).  The register BAR
- * must still be mapped.  Not called from gve_reset: a reset keeps using the
- * same registered page and never frees or re-allocates it.
+ * must still be mapped.
  */
 boolean gve_adminq_release(gve adapter)
 {

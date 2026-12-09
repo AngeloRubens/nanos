@@ -187,6 +187,28 @@ static heap count_heap(void)
  * still owns.  gh is the unix_process mcache, not malloc, so a
  * use-after-free is invisible to ASan here — this is the observer that makes
  * it visible. */
+/* Admin queue event log: when g_ev_on, the fake device and the recording
+ * heap append, in order, every ADMINQ_PFN write, the first read of 0 that
+ * acknowledges a release, every doorbell and every page-sized free, so a
+ * scenario can assert the ORDER of a reset's steps. */
+enum { EV_PFN_W, EV_PFN_ACK, EV_DB, EV_FREE };
+#define EV_MAX 512
+static struct { int type; u64 val; } g_ev[EV_MAX];
+static int g_nev;
+static boolean g_ev_on;
+static void ev_log(int type, u64 val)
+{
+    if (g_ev_on && g_nev < EV_MAX) {
+        g_ev[g_nev].type = type;
+        g_ev[g_nev].val = val;
+        g_nev++;
+    }
+}
+/* g_rec_nofree: the recording heap logs a free but does not hand the memory
+ * back, so a page freed twice does not crash the harness and a new page can
+ * never reuse the address of an old one. */
+static boolean g_rec_nofree;
+
 #define REC_MAX_FREES 1024
 /* tag: snapshot of g_rec_tag when the range was freed, so a scenario can
  * record WHEN a free happened relative to something another thread was doing
@@ -210,7 +232,10 @@ static void rechp_dealloc(struct heap *h, u64 a, bytes b)
         g_rec_frees[g_rec_nfrees].tag  = __atomic_load_n(&g_rec_tag, __ATOMIC_SEQ_CST);
         g_rec_nfrees++;
     }
-    gh->dealloc(gh, a, b);
+    if (b == PAGESIZE)
+        ev_log(EV_FREE, a);
+    if (!g_rec_nofree)
+        gh->dealloc(gh, a, b);
     HEAP_UNLOCK();
 }
 static struct heap g_rechp;
@@ -548,6 +573,9 @@ static int  g_adminq_pfn_writes;      /* number of ADMINQ_PFN writes seen */
  * 0: immediate (the default). */
 static int  g_pfn_hold;
 static boolean g_pfn_zero_pending;
+static int  g_pfn_hold_on_reg;        /* !=0: set g_pfn_hold to this when a
+                                       * nonzero PFN is written (the next
+                                       * release of that page) */
 static struct pci_bar *g_dead_bar;    /* a BAR passed to pci_bar_deinit */
 static int  g_dead_bar_access;        /* register accesses after that unmap */
 static int  g_pfn_reads;
@@ -764,7 +792,8 @@ void pci_bar_init(pci_dev dev, struct pci_bar *b, int bar, bytes o, bytes l)
         /* capture the ring: the PFN write is lossy on a 64-bit host (the
          * physical address does not fit u32 >> PAGELOG), so recover the
          * adapter from its embedded reg_bar instead.  adapter->adminq is
-         * already allocated by this point in gve_init. */
+         * not allocated yet here (gve_adminq_setup runs after the BAR is
+         * initialised); the PFN write handler picks the page up. */
         gve adapter = (gve)((u8 *)b - offsetof(gve, reg_bar));
         g_adminq = adapter->adminq;
         g_adminq_mask = PAGESIZE / sizeof(struct gve_adminq_command) - 1;
@@ -812,6 +841,7 @@ u32 pci_bar_read_4(struct pci_bar *b, u64 offset)
                 }
                 g_pfn_zero_pending = false;
                 g_adminq_pfn_last = 0;
+                ev_log(EV_PFN_ACK, 0);
             }
             return g_adminq_pfn_last;
         case GVE_REG_MAX_TX_QUEUES:  return htobe32(g_max_tx);
@@ -830,6 +860,7 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
     if (b == g_reg_bar) {
         if (offset == GVE_REG_ADMINQ_DOORBELL) {
             u32 d = be32toh(val);
+            ev_log(EV_DB, d);
             /* A device that never replies neither processes the command nor
              * advances the event counter, so gve_adminq_wait polls the
              * unchanged counter to its retry limit and times out. */
@@ -839,11 +870,22 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
             }
         } else if (offset == GVE_REG_ADMINQ_PFN) {
             g_adminq_pfn_writes++;
+            ev_log(EV_PFN_W, val);
             if (val == 0 && g_pfn_hold != 0) {
                 g_pfn_zero_pending = true;
             } else {
-                if (val != 0)
+                if (val != 0) {
                     g_pfn_zero_pending = false;
+                    /* A new queue: the device restarts its event counter
+                     * and reads commands from the new page.  The PFN is
+                     * lossy on a 64-bit host, so find the page through the
+                     * adapter (the driver stores it before the write). */
+                    gve adapter = (gve)((u8 *)g_reg_bar - offsetof(gve, reg_bar));
+                    g_adminq = adapter->adminq;
+                    g_evt_cnt = 0;
+                    if (g_pfn_hold_on_reg)
+                        g_pfn_hold = g_pfn_hold_on_reg;
+                }
                 g_adminq_pfn_last = val;
             }
         }
@@ -5979,6 +6021,227 @@ static void scenario_adminq_release_delayed(void)
           a->adminq, (int)a->adminq_running);
 }
 
+/* ---- Reset and the admin queue (R7): the reset follows ENA and Linux and
+ * does not reuse admin queue state: tear down with the old queue, release
+ * it (PFN 0, wait for read-back 0, free), register a fresh page, then
+ * configure again. */
+static int ev_first(int type, boolean nonzero, int from)
+{
+    for (int i = from < 0 ? 0 : from; i < g_nev; i++)
+        if (g_ev[i].type == type &&
+            (type != EV_PFN_W || (g_ev[i].val != 0) == nonzero))
+            return i;
+    return -1;
+}
+static int ev_count_range(int type, int from, int to)
+{
+    int n = 0;
+    for (int i = from < 0 ? 0 : from; i < g_nev && (to < 0 || i < to); i++)
+        if (g_ev[i].type == type)
+            n++;
+    return n;
+}
+static int ev_frees_of(void *page)
+{
+    int n = 0;
+    for (int i = 0; i < g_nev; i++)
+        if (g_ev[i].type == EV_FREE && g_ev[i].val == u64_from_pointer(page))
+            n++;
+    return n;
+}
+static void reset_knobs_clear(void)
+{
+    g_ev_on = false;
+    g_rec_nofree = false;
+    g_pfn_hold = 0;
+    g_pfn_hold_on_reg = 0;
+    g_pfn_zero_pending = false;
+    g_adminq_fail_op = 0;
+    g_alloc_fail_after = -1;
+}
+static void reset_logged(gve a)
+{
+    g_nev = 0;
+    g_rec_nfrees = 0;
+    g_ev_on = true;
+    gve_trigger_reset(a);
+    g_ev_on = false;
+}
+static boolean gve_dead(gve a)
+{
+    return (a->flags & (1ULL << GVE_FLAG_RESETTING)) &&
+           (a->flags & (1ULL << GVE_FLAG_ONGOING_RESET)) &&
+           !(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING));
+}
+
+/* Scenario 89: a successful reset releases the old admin queue and
+ * registers a new one, in order. */
+static void scenario_reset_adminq_fresh(void)
+{
+    rprintf("scenario_reset_adminq_fresh\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    struct gve_adminq_command *old = a->adminq;
+    u32 nq = a->num_queues;
+    a->contiguous = record_heap();
+    g_rec_nofree = true;
+    g_pfn_hold = 2;                  /* the device acknowledges late */
+    reset_logged(a);
+    reset_knobs_clear();
+
+    int iz = ev_first(EV_PFN_W, false, 0);
+    CHECK(iz >= 0, "the reset wrote PFN 0");
+    int iack = ev_first(EV_PFN_ACK, false, iz);
+    CHECK(iack > iz, "the PFN read back 0 after the write of 0");
+    int nfree = ev_frees_of(old);
+    CHECK(nfree == 1, "the old admin queue page was freed exactly once (%d)",
+          nfree);
+    int ifree = -1;
+    for (int i = 0; i < g_nev; i++)
+        if (g_ev[i].type == EV_FREE && g_ev[i].val == u64_from_pointer(old))
+            ifree = i;
+    CHECK(ifree > iack, "the old page was freed only after the read-back 0");
+    int inw = ev_first(EV_PFN_W, true, iz);
+    CHECK(inw > iack && inw > ifree,
+          "a nonzero PFN was registered after the release");
+    CHECK(ev_count_range(EV_DB, 0, iz) > 0,
+          "the teardown used the old admin queue");
+    CHECK(iz >= 0 && inw >= 0 && ev_count_range(EV_DB, iz, inw) == 0,
+          "no admin command between the release and the new registration");
+    int idb = ev_first(EV_DB, false, inw);
+    CHECK(idb > inw && g_ev[idb].val == 1,
+          "the new admin queue starts at command 1 (head reset)");
+    CHECK(ev_count_range(EV_DB, inw, -1) >= 4,
+          "the new queues were configured through the new admin queue");
+    CHECK(a->adminq != NULL && a->adminq != old && a->adminq_running,
+          "the adapter holds a new admin queue");
+    CHECK(g_adminq == a->adminq && g_adminq_pfn_last != 0,
+          "the device was given the new page");
+    CHECK(ev_frees_of(a->adminq) == 0, "the new page is not freed");
+    CHECK(a->num_queues == nq && a->tx_dqo[0].compl != NULL,
+          "queues exist again with the same count");
+    CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+          "DEVICE_RUNNING set after the reset");
+    CHECK(!(a->flags & ((1ULL << GVE_FLAG_RESETTING) |
+                        (1ULL << GVE_FLAG_ONGOING_RESET))),
+          "the reset flags are clear");
+    total_processors = saved_tp;
+}
+
+/* Scenario 90: the device never lets go of the old admin queue during a
+ * reset: the page is kept, the adapter is dead, and no admin command is
+ * issued after the stuck release. */
+static void scenario_reset_adminq_release_stuck(void)
+{
+    rprintf("scenario_reset_adminq_release_stuck\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    struct gve_adminq_command *old = a->adminq;
+    a->contiguous = record_heap();
+    g_rec_nofree = true;
+    g_pfn_hold = -1;
+    reset_logged(a);
+    reset_knobs_clear();
+
+    int iz = ev_first(EV_PFN_W, false, 0);
+    CHECK(iz >= 0, "the reset wrote PFN 0");
+    CHECK(ev_frees_of(old) == 0, "the old page was not freed");
+    CHECK(ev_first(EV_PFN_ACK, false, 0) < 0, "the device never acknowledged");
+    CHECK(iz >= 0 && ev_count_range(EV_DB, iz, -1) == 0,
+          "no admin command after the stuck release (%d)",
+          ev_count_range(EV_DB, iz, -1));
+    CHECK(ev_first(EV_PFN_W, true, iz) < 0, "no new page was registered");
+    CHECK(a->adminq == old, "the old page is still the adapter's (leaked)");
+    CHECK(gve_dead(a) && !a->adminq_running, "the adapter is dead (flags 0x%x)",
+          (u32)a->flags);
+    CHECK(ev_count_range(EV_FREE, 0, -1) == 0 ||
+          ev_frees_of(old) == 0, "nothing the device may write was freed");
+    total_processors = saved_tp;
+}
+
+/* Scenario 91: failures after the release: the adapter is dead, the new
+ * admin queue is released again and freed exactly once (or leaked when the
+ * device does not acknowledge), the old one is freed exactly once, and no
+ * page is freed twice. */
+static void scenario_reset_adminq_failures(void)
+{
+    rprintf("scenario_reset_adminq_failures\n");
+    int saved_tp = total_processors;
+    static const u32 ops[] = {
+        GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES,
+        GVE_ADMINQ_GET_PTYPE_MAP,
+        GVE_ADMINQ_CREATE_TX_QUEUE,
+    };
+    for (unsigned k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
+        /* acknowledged release of the new page, then a deliberate leak */
+        for (int stuck = 0; stuck < 2; stuck++) {
+            gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+            struct gve_adminq_command *old = a->adminq;
+            a->contiguous = record_heap();
+            g_rec_nofree = true;
+            g_adminq_fail_op = ops[k];
+            g_pfn_hold_on_reg = stuck ? -1 : 0;
+            reset_logged(a);
+            struct gve_adminq_command *nw = a->adminq;
+            int iz = ev_first(EV_PFN_W, false, 0);
+            int inw = ev_first(EV_PFN_W, true, iz);
+            int nz = ev_count_range(EV_PFN_W, iz < 0 ? 0 : iz, -1);
+            reset_knobs_clear();
+            CHECK(gve_dead(a), "op %u stuck %d: the adapter is dead", ops[k],
+                  stuck);
+            CHECK(inw > iz && iz >= 0,
+                  "op %u stuck %d: the new queue was registered", ops[k],
+                  stuck);
+            CHECK(ev_frees_of(old) == 1,
+                  "op %u stuck %d: the old page was freed once (%d)", ops[k],
+                  stuck, ev_frees_of(old));
+            if (!stuck) {
+                CHECK(nw == NULL && g_adminq_pfn_last == 0 &&
+                      nz == 3,
+                      "op %u: the new queue was released (adminq %p, pfn "
+                      "0x%x, writes %d)", ops[k], nw, g_adminq_pfn_last, nz);
+                int n = 0;
+                for (int i = 0; i < g_nev; i++)
+                    if (g_ev[i].type == EV_FREE && g_ev[i].val != u64_from_pointer(old))
+                        n++;
+                CHECK(n >= 1, "op %u: the new page was freed", ops[k]);
+            } else {
+                CHECK(nw != NULL && ev_frees_of(nw) == 0,
+                      "op %u: the unacknowledged new page is leaked, not "
+                      "freed", ops[k]);
+                CHECK(!a->adminq_running, "op %u: no more admin commands",
+                      ops[k]);
+            }
+            /* no admin command after the final release */
+            int ilast = -1;
+            for (int i = 0; i < g_nev; i++)
+                if (g_ev[i].type == EV_PFN_W && g_ev[i].val == 0)
+                    ilast = i;
+            CHECK(ev_count_range(EV_DB, ilast, -1) == 0,
+                  "op %u stuck %d: no admin command after the last release",
+                  ops[k], stuck);
+        }
+    }
+
+    /* the new admin queue page cannot be allocated */
+    gve b = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    struct gve_adminq_command *old = b->adminq;
+    b->contiguous = fail_heap();
+    g_alloc_fail_after = 0;
+    g_ev_on = true; g_nev = 0;
+    gve_trigger_reset(b);
+    g_ev_on = false;
+    reset_knobs_clear();
+    CHECK(gve_dead(b), "alloc failure: the adapter is dead");
+    CHECK(b->adminq == NULL && !b->adminq_running && g_adminq_pfn_last == 0,
+          "alloc failure: the old page was released, nothing registered");
+    CHECK(ev_first(EV_PFN_W, true, 0) < 0, "alloc failure: no PFN registered");
+    CHECK(ev_count_range(EV_DB, ev_first(EV_PFN_W, false, 0), -1) == 0,
+          "alloc failure: no admin command after the release");
+    (void)old;
+    total_processors = saved_tp;
+}
+
 static boolean same_scenario(const char *a, const char *b)
 {
     while (*a && *a == *b) {
@@ -6091,6 +6354,9 @@ int main(int argc, char **argv)
         S(scenario_describe_zeroed),
         S(scenario_adminq_release_stuck),
         S(scenario_adminq_release_delayed),
+        S(scenario_reset_adminq_fresh),
+        S(scenario_reset_adminq_release_stuck),
+        S(scenario_reset_adminq_failures),
         S(scenario_watchdog_stopped_dqo),
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),

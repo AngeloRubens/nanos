@@ -187,9 +187,25 @@ static void gve_turnup_irqs(gve adapter)
 /*
  * gve_reset — deferred reset handler, runs in bottom-half context.
  *
- * Tears down all queues and device resources, then re-configures them.
- * If any step fails, the adapter remains in error state and the operator
- * must restart the image.
+ * Follows the pattern of the ENA driver (ena_destroy_device and
+ * ena_restore_device) and of Linux: device admin queue state is not reused
+ * across a reset.  In order:
+ *  1. tear down all queues and device resources, which needs the admin
+ *     queue (ENA runs ena_down first for the same reason);
+ *  2. release the admin queue (PFN 0, wait for the read-back 0, free the
+ *     page); if the device does not let go, the page is leaked on purpose
+ *     and no admin command is issued afterwards;
+ *  3. allocate and register a fresh admin queue (gve_adminq_setup, the same
+ *     helper as gve_init), identify the driver again, then configure the
+ *     device resources, the ptype map, the queues and RSS.
+ * Kept, not re-created: the queue counts, the ring sizes and the MSI-X
+ * vectors with their handlers.  ENA re-creates its interrupts only because
+ * the MSI-X vector count may change across a reset; here the device
+ * descriptor and the vector count are fixed for the adapter's life, so the
+ * result of describe-device is still valid and is not asked for again.
+ * If any step after the release fails, the adapter stays dead (the new
+ * admin queue is released again, and leaked if the device does not
+ * acknowledge) until the image is restarted.
  */
 closure_func_basic(thunk, void, gve_reset)
 {
@@ -206,8 +222,9 @@ closure_func_basic(thunk, void, gve_reset)
      * in the success path below; on failure the adapter is left down. */
     gve_netif_set_up(net_if, false);
     if (!adapter->adminq) {
-        /* The admin queue page was released (the adapter is dead): there is
-         * nothing to run commands on, treat it as a failed reset. */
+        /* Defensive: the admin queue page was released by an earlier failed
+         * reset (the adapter is dead): there is nothing to run commands on,
+         * treat it as a failed reset. */
         msg_err("GVE: reset: no admin queue");
         goto done;
     }
@@ -216,19 +233,32 @@ closure_func_basic(thunk, void, gve_reset)
     gve_teardown_queues(adapter);
     gve_free_device_resources(adapter);
 
+    /* The old admin queue is no longer needed: give it back.  On failure the
+     * page is leaked and no admin command may follow. */
+    if (!gve_adminq_release(adapter)) {
+        msg_err("GVE: reset: the device did not release the admin queue");
+        goto done;
+    }
+    if (!gve_adminq_setup(adapter)) {
+        msg_err("GVE: reset: failed to allocate the admin queue");
+        goto done;
+    }
+    if (!gve_verify_driver_compatibility(adapter))
+        gve_debug("driver compatibility verification not accepted, continuing");
+
     if (!gve_cfg_device_resources(adapter)) {
         msg_err("GVE: reset: failed to reconfigure device resources");
-        goto done;
+        goto err_release;
     }
     if (adapter->dqo && !gve_get_ptype_map_dqo(adapter)) {
         msg_err("GVE: reset: failed to get DQO ptype map");
         gve_free_device_resources(adapter);
-        goto done;
+        goto err_release;
     }
     if (!gve_setup_queues(adapter)) {
         msg_err("GVE: reset: failed to recreate queues");
         gve_free_device_resources(adapter);
-        goto done;
+        goto err_release;
     }
     /* Re-apply RSS after the queues exist (fresh random key); best-effort
      * as at init. */
@@ -271,6 +301,10 @@ closure_func_basic(thunk, void, gve_reset)
     gve_global_unlock(adapter);
     return;
 
+  err_release:
+    /* Failure after the new admin queue was registered: take it back the
+     * safe way (leaked if the device does not acknowledge). */
+    gve_adminq_release(adapter);
   done:
     /* Failure: leave RESETTING and ONGOING_RESET set so the watchdog, the
      * RX service interrupt re-arm and further reset triggers all stay
@@ -746,10 +780,6 @@ static void gve_deinit_interrupts(gve adapter)
  */
 static boolean gve_init(gve adapter)
 {
-    adapter->adminq = allocate(adapter->contiguous, PAGESIZE);
-    if (adapter->adminq == INVALID_ADDRESS)
-        return false;
-
     pci_bar_init(adapter->pdev, &adapter->reg_bar, GVE_REGISTER_BAR,
                  0, -1);
     pci_bar_init(adapter->pdev, &adapter->db_bar, GVE_DOORBELL_BAR,
@@ -760,13 +790,11 @@ static boolean gve_init(gve adapter)
     init_closure_func(&adapter->reset_handler, thunk, gve_reset);
     adapter->flags = 0;
     spin_lock_init(&adapter->global_lock);
-    adapter->adminq_head = 0;
-    adapter->adminq_mask =
-        PAGESIZE / sizeof(struct gve_adminq_command) - 1;
-    pci_bar_write_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN,
-                    htobe32(physical_from_virtual(adapter->adminq)
-                            >> PAGELOG));
-    adapter->adminq_running = true;
+    if (!gve_adminq_setup(adapter)) {
+        pci_bar_deinit(&adapter->db_bar);
+        pci_bar_deinit(&adapter->reg_bar);
+        return false;
+    }
 
     /* Identify the driver to the device before describe (best-effort: older
      * devices that do not support this command simply return an error). */
