@@ -91,13 +91,15 @@ boolean gve_adminq_setup(gve adapter)
  * set, DEVICE_RUNNING clear, no admin commands accepted).  The register BAR
  * must still be mapped.
  */
+int gve_probe_skip_free;
 boolean gve_adminq_release(gve adapter)
 {
     pci_bar_write_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN, 0);
     for (int i = 0; i < GVE_ADMINQ_RELEASE_POLLS; i++) {
         u32 pfn = pci_bar_read_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN);
         if (be32toh(pfn) == 0) {
-            deallocate(adapter->contiguous, adapter->adminq, PAGESIZE);
+            if (!gve_probe_skip_free)
+                deallocate(adapter->contiguous, adapter->adminq, PAGESIZE);
             adapter->adminq = NULL;
             adapter->adminq_running = false;
             return true;

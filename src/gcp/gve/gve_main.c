@@ -302,9 +302,12 @@ closure_func_basic(thunk, void, gve_reset)
     return;
 
   err_release:
-    /* Failure after the new admin queue was registered: take it back the
-     * safe way (leaked if the device does not acknowledge). */
-    gve_adminq_release(adapter);
+    {
+        extern int gve_probe_skip_free;
+        gve_probe_skip_free = 1;    /* probe: acknowledged new page is leaked */
+        gve_adminq_release(adapter);
+        gve_probe_skip_free = 0;
+    }
   done:
     /* Failure: leave RESETTING and ONGOING_RESET set so the watchdog, the
      * RX service interrupt re-arm and further reset triggers all stay
