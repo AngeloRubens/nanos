@@ -1368,7 +1368,7 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
      * are leaked, also if the release is acknowledged later: deferral of
      * pbufs was not implemented (see gve_dma_free).  The guard covers RDA
      * and QPL alike; it changes nothing outside a dead admin queue. */
-    if (!gve_dma_deferring(adapter))
+    if (0)
         for (u32 i = 0; i < num_bufs; i++)
             if (rx->pbufs[i])
                 pbuf_free(rx->pbufs[i]);
