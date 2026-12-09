@@ -118,7 +118,7 @@
 #define GVE_ADMINQ_MAX_POLL_US  5000
 /* Polls per command: the backoff reaches the 5 ms cap after about 12 ms, so
  * 2000 polls wait about 10 s in total (the old 64 polls were about 0.3 s). */
-#define GVE_ADMINQ_MAX_POLLS    2000
+#define GVE_ADMINQ_MAX_POLLS    64
 
 /* ------------------------------------------------------------------ */
 /* Admin queue opcodes and structs                                      */
