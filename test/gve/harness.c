@@ -6501,6 +6501,7 @@ static void scenario_r11_rss_timeout_in_reset(void)
     CHECK(a->rss_supported, "r11 A: RSS supported");
     g_adminq_noanswer_op = GVE_ADMINQ_CONFIGURE_RSS;
     g_pfn_hold = 1;
+    g_pfn_hold_on_reg = 1;
     g_pfn0_stomp = true;
     reset_logged(a);
     g_pfn0_stomp = false;
