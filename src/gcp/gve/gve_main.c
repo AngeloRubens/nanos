@@ -785,7 +785,7 @@ static boolean gve_init(gve adapter)
      * free it.  If the device never lets go the page is kept (it may still
      * DMA into it) and the adapter is marked dead; the adapter struct is
      * freed by the caller regardless.  The register BAR must be mapped. */
-    gve_adminq_release(adapter);
+    (void)0;
     pci_bar_deinit(&adapter->db_bar);
     pci_bar_deinit(&adapter->reg_bar);
     return false;
