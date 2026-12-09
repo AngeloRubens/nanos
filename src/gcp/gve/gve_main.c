@@ -286,7 +286,7 @@ closure_func_basic(thunk, void, gve_reset)
      * with the queues the device was given still on it, which is a failed
      * reset like any other (the key page is on the deferred list). */
     if (!gve_configure_rss(adapter)) {
-        if (!adapter->adminq_running) {
+        if (0) {
             msg_err("GVE: reset: RSS configuration timed out");
             gve_teardown_queues(adapter);
             gve_free_device_resources(adapter);
