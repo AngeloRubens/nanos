@@ -837,7 +837,6 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
         /* gve_if_init set NETIF_FLAG_UP at netif_add, so clear it before the
          * rings go: linkoutput then returns before touching a ring (see
          * gve_free_tx_rings). */
-        gve_netif_set_up(&adapter->ndev.n, false);
         gve_free_tx_rings(adapter);
         goto err_intr;
     }
