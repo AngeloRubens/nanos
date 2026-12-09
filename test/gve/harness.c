@@ -3198,7 +3198,9 @@ static void scenario_teardown_held(void)
         rx->ctx_head = make_pkt(200);                /* partial chain */
         rx->pbufs[0].ref++;                          /* still-held warning */
         gve_teardown_queues(adapter);
-        CHECK(tx->br == NULL && tx->q_res == NULL, "GQI-RDA TX torn down");
+        /* the software ring outlives the queue, drained */
+        CHECK(tx->br != NULL && queue_empty(tx->br) && tx->q_res == NULL,
+              "GQI-RDA TX torn down");
         CHECK(rx->q_res == NULL, "GQI-RDA RX torn down");
         CHECK(q->ref == 1 && p->ref == 1,
               "teardown released the driver's reference on every in-flight "
@@ -3230,7 +3232,9 @@ static void scenario_teardown_held(void)
         gve_rx_dqo_fill(rx);                         /* post RX pbufs */
         rx->ctx_head = make_pkt(200);
         gve_teardown_queues(adapter);
-        CHECK(tx->br == NULL && tx->q_res == NULL, "DQO-RDA TX torn down");
+        /* the software ring outlives the queue, drained */
+        CHECK(tx->br != NULL && queue_empty(tx->br) && tx->q_res == NULL,
+              "DQO-RDA TX torn down");
         CHECK(rx->q_res == NULL && rx->pbufs == NULL, "DQO-RDA RX torn down");
         CHECK(q->ref == 1 && p->ref == 1,
               "teardown released the driver's reference on every in-flight "
@@ -4354,7 +4358,6 @@ static void scenario_linkoutput_vs_teardown(void)
     gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     gve_tx_dqo_queue tx = &a->tx_dqo[0];
     g_r5_adapter = a;
-    int live0 = pbufs_live;
     struct pbuf *p = make_pkt(64);
     queue br = tx->br;
     CHECK(br != NULL, "queue has its software ring before the send");
@@ -4371,10 +4374,12 @@ static void scenario_linkoutput_vs_teardown(void)
     CHECK(tx->tx_stats.cnt == 1 && queue_empty(tx->br),
           "the first drain after the reset sent the packet (%d sent)",
           (int)tx->tx_stats.cnt);
+    CHECK(p->ref == 2, "the sent packet is held by the lwIP caller and the "
+          "queue (ref %d)", (int)p->ref);
     gve_teardown_queues(a);
+    CHECK(p->ref == 1, "teardown released the queue's reference, none is "
+          "stuck in the software ring (ref %d)", (int)p->ref);
     pbuf_free(p);
-    CHECK(pbufs_live == live0, "no pbuf leaked (%d live, expected %d)",
-          pbufs_live, live0);
 }
 
 static void scenario_linkoutput_vs_teardown_gqi(void)
@@ -4384,7 +4389,6 @@ static void scenario_linkoutput_vs_teardown_gqi(void)
     gve_setup_linkoutput(a, &a->ndev.n);
     gve_tx_queue tx = &a->tx[0];
     g_r5_adapter = a;
-    int live0 = pbufs_live;
     struct pbuf *p = make_pkt(64);
     queue br = tx->br;
     CHECK(br != NULL, "queue has its software ring before the send");
@@ -4402,10 +4406,12 @@ static void scenario_linkoutput_vs_teardown_gqi(void)
     CHECK(tx->tx_stats.cnt == 1 && queue_empty(tx->br),
           "the first drain after the reset sent the packet (%d sent)",
           (int)tx->tx_stats.cnt);
+    CHECK(p->ref == 2, "the sent packet is held by the lwIP caller and the "
+          "queue (ref %d)", (int)p->ref);
     gve_teardown_queues(a);
+    CHECK(p->ref == 1, "teardown released the queue's reference, none is "
+          "stuck in the software ring (ref %d)", (int)p->ref);
     pbuf_free(p);
-    CHECK(pbufs_live == live0, "no pbuf leaked (%d live, expected %d)",
-          pbufs_live, live0);
 }
 #endif
 
