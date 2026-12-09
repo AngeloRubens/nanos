@@ -75,6 +75,7 @@ N21 TX queue destroy sets the software ring to NULL|gve_adminq.c|s@/\* tx->br st
 N22 failed reset releases global_lock without the link-dirty handoff|gve_main.c|/the task does nothing while/,/}/s/gve_global_unlock(adapter);/spin_unlock(\&adapter->global_lock);/|scenario_setup_alloc_fail
 N23 failed gve_setup keeps the software TX rings|gve_main.c|s/^        gve_free_tx_rings(adapter);$/        (void)0;/|scenario_setup_failpaths
 N24 reset end does not kick queues holding packets|gve_main.c|s/if (!queue_empty(adapter->tx_dqo\[i\].br))/if (0)/;;s/} else if (!queue_empty(adapter->tx\[i\].br)) {/} else if (0) {/|scenario_r7_send_in_reset_window
+N25 admin queue page freed without waiting for ADMINQ_PFN to read 0|gve_adminq.c|s/if (be32toh(pfn) == 0) {/if (1) {/|scenario_adminq_release_stuck
 "
 
 T=${MUTANT_TIMEOUT:-120}

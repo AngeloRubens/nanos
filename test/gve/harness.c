@@ -519,7 +519,8 @@ typedef struct dqo_device {
 static struct dqo_device the_dev;
 
 /* ---- register BAR (adminq) model, for the negotiation scenarios ---- */
-void kernel_delay(timestamp t) { }
+static int g_delays;                   /* kernel_delay calls */
+void kernel_delay(timestamp t) { g_delays++; }
 static int g_msix = 64;
 int pci_get_msix_count(pci_dev d) { return g_msix; }
 
@@ -541,6 +542,13 @@ static u8   g_rss_hash_alg;
 static u32  g_dev_status;             /* value returned for DEVICE_STATUS */
 static u32  g_adminq_pfn_last;        /* last ADMINQ_PFN register write (0 = released) */
 static int  g_adminq_pfn_writes;      /* number of ADMINQ_PFN writes seen */
+/* Release model: a write of 0 to ADMINQ_PFN is not acknowledged at once.
+ * g_pfn_hold > 0: the register reads the old value that many more times
+ * before reading 0; g_pfn_hold < 0: it never reads 0 (device stuck);
+ * 0: immediate (the default). */
+static int  g_pfn_hold;
+static boolean g_pfn_zero_pending;
+static int  g_pfn_reads;
 
 /* Describe-model extensions.  All default to "off" (the historical fixed
  * descriptor with zero-length options), so existing scenarios are unchanged;
@@ -784,7 +792,19 @@ u32 pci_bar_read_4(struct pci_bar *b, u64 offset)
         }
         switch (offset) {
         case GVE_REG_ADMINQ_EVT_CNT: return htobe32(g_evt_cnt);
-        case GVE_REG_ADMINQ_PFN:     return g_adminq_pfn_last;
+        case GVE_REG_ADMINQ_PFN:
+            g_pfn_reads++;
+            if (g_pfn_zero_pending) {
+                if (g_pfn_hold < 0)
+                    return g_adminq_pfn_last;
+                if (g_pfn_hold > 0) {
+                    g_pfn_hold--;
+                    return g_adminq_pfn_last;
+                }
+                g_pfn_zero_pending = false;
+                g_adminq_pfn_last = 0;
+            }
+            return g_adminq_pfn_last;
         case GVE_REG_MAX_TX_QUEUES:  return htobe32(g_max_tx);
         case GVE_REG_MAX_RX_QUEUES:  return htobe32(g_max_rx);
         case GVE_REG_DEVICE_STATUS:  return g_dev_status;
@@ -807,8 +827,11 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
                 g_evt_cnt = d;
             }
         } else if (offset == GVE_REG_ADMINQ_PFN) {
-            g_adminq_pfn_last = val;
             g_adminq_pfn_writes++;
+            if (val == 0 && g_pfn_hold != 0)
+                g_pfn_zero_pending = true;
+            else
+                g_adminq_pfn_last = val;
         }
         return;
     }
@@ -5840,6 +5863,65 @@ static void scenario_describe_zeroed(void)
     total_processors = saved_tp;
 }
 
+/* Scenario 88: gve_adminq_release.  A device whose ADMINQ_PFN never reads
+ * back 0 after the write of 0 keeps its page: the page is not freed, the
+ * wait is bounded (500 polls of 20 ms) and the adapter is marked dead.  A
+ * device that lets go after a few polls gets the page freed exactly once. */
+static void scenario_adminq_release_stuck(void)
+{
+    rprintf("scenario_adminq_release_stuck\n");
+    gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    struct gve_adminq_command *page = a->adminq;
+    CHECK(g_adminq_pfn_last != 0, "the admin queue is registered");
+    g_pfn_hold = -1;
+    g_pfn_zero_pending = false;
+    g_pfn_reads = 0;
+    g_delays = 0;
+    g_rec_nfrees = 0;
+    a->contiguous = record_heap();
+    boolean r = gve_adminq_release(a);
+    g_pfn_hold = 0;
+    CHECK(!r, "release reports failure when the register never reads 0");
+    CHECK(!was_freed(page),
+          "the admin queue page was freed while ADMINQ_PFN never read 0");
+    CHECK(g_pfn_reads == 500 && g_delays == 500,
+          "the wait is 500 polls of 20 ms (reads %d, delays %d)",
+          g_pfn_reads, g_delays);
+    CHECK((a->flags & (1ULL << GVE_FLAG_RESETTING)) &&
+          (a->flags & (1ULL << GVE_FLAG_ONGOING_RESET)) &&
+          !(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)),
+          "the adapter is marked dead (flags 0x%x)", (u32)a->flags);
+    CHECK(!a->adminq_running, "no further admin commands are accepted");
+    g_pfn_zero_pending = false;
+}
+
+static void scenario_adminq_release_delayed(void)
+{
+    rprintf("scenario_adminq_release_delayed\n");
+    gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    struct gve_adminq_command *page = a->adminq;
+    g_pfn_hold = 3;                  /* reads the old value 3 times */
+    g_pfn_zero_pending = false;
+    g_pfn_reads = 0;
+    g_delays = 0;
+    g_rec_nfrees = 0;
+    a->contiguous = record_heap();
+    boolean r = gve_adminq_release(a);
+    g_pfn_hold = 0;
+    CHECK(r, "release succeeds once the register reads 0");
+    CHECK(g_adminq_pfn_last == 0, "ADMINQ_PFN reads 0");
+    int n = 0;
+    for (int i = 0; i < g_rec_nfrees; i++)
+        if (g_rec_frees[i].addr == (u64)(unsigned long)page)
+            n++;
+    CHECK(n == 1, "the admin queue page was freed exactly once (%d)", n);
+    CHECK(g_pfn_reads == 4 && g_delays == 3,
+          "it waited for the acknowledgement (reads %d, delays %d)",
+          g_pfn_reads, g_delays);
+    CHECK(!(a->flags & (1ULL << GVE_FLAG_RESETTING)),
+          "a released adapter is not marked dead");
+}
+
 static boolean same_scenario(const char *a, const char *b)
 {
     while (*a && *a == *b) {
@@ -5950,6 +6032,8 @@ int main(int argc, char **argv)
         S(scenario_watchdog_dqo_trigger_then_passes),
         S(scenario_rx_budget_gqi),
         S(scenario_describe_zeroed),
+        S(scenario_adminq_release_stuck),
+        S(scenario_adminq_release_delayed),
         S(scenario_watchdog_stopped_dqo),
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),

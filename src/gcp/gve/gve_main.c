@@ -740,8 +740,6 @@ static void gve_deinit_interrupts(gve adapter)
  */
 static boolean gve_init(gve adapter)
 {
-    boolean adminq_pfn;
-
     adapter->adminq = allocate(adapter->contiguous, PAGESIZE);
     if (adapter->adminq == INVALID_ADDRESS)
         return false;
@@ -776,15 +774,14 @@ static boolean gve_init(gve adapter)
     return true;
 
   err1:
-    /* A nonzero PFN means the device may still access this page.  Probe
-     * failure is terminal, so retain it rather than free memory DMA can
-     * still reach.  Read before unmapping the register BAR. */
-    adminq_pfn =
-        be32toh(pci_bar_read_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN)) != 0;
+    /* Probe failure is terminal.  Release the admin queue page the way the
+     * Linux driver does: PFN 0, wait for the device to read back 0, then
+     * free it.  If the device never lets go the page is kept (it may still
+     * DMA into it) and the adapter is marked dead; the adapter struct is
+     * freed by the caller regardless.  The register BAR must be mapped. */
+    gve_adminq_release(adapter);
     pci_bar_deinit(&adapter->db_bar);
     pci_bar_deinit(&adapter->reg_bar);
-    if (!adminq_pfn)
-        deallocate(adapter->contiguous, adapter->adminq, PAGESIZE);
     return false;
 }
 

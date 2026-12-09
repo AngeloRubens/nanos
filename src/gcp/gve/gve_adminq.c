@@ -35,6 +35,48 @@ static boolean gve_adminq_wait(gve adapter, u32 cmd_index)
     return false;
 }
 
+/* Release wait: 500 polls of 20 ms, as in the Linux driver. */
+#define GVE_ADMINQ_RELEASE_POLLS    500
+#define GVE_ADMINQ_RELEASE_POLL_MS  20
+
+/*
+ * gve_adminq_release — take the admin queue page back from the device.
+ *
+ * Writes 0 to ADMINQ_PFN and waits until the register reads back 0, which
+ * is the device's acknowledgement that it no longer uses the page; only then
+ * is the page freed (the Linux gve_adminq_release does the same).  Returns
+ * true when the page was released and freed.
+ *
+ * If the register never reads 0 the page is deliberately NOT freed: the
+ * device may still DMA into it, and memory the device can write must not be
+ * handed to anyone else.  The leak is one page in an adapter that is marked
+ * dead (the same state a failed reset leaves: RESETTING and ONGOING_RESET
+ * set, DEVICE_RUNNING clear, no admin commands accepted).  The register BAR
+ * must still be mapped.  Not called from gve_reset: a reset keeps using the
+ * same registered page and never frees or re-allocates it.
+ */
+boolean gve_adminq_release(gve adapter)
+{
+    pci_bar_write_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN, 0);
+    for (int i = 0; i < GVE_ADMINQ_RELEASE_POLLS; i++) {
+        u32 pfn = pci_bar_read_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN);
+        if (be32toh(pfn) == 0) {
+            deallocate(adapter->contiguous, adapter->adminq, PAGESIZE);
+            adapter->adminq = NULL;
+            adapter->adminq_running = false;
+            return true;
+        }
+        kernel_delay(milliseconds(GVE_ADMINQ_RELEASE_POLL_MS));
+    }
+    msg_err("GVE: admin queue release timed out, leaking the page, "
+            "marking dead");
+    adapter->adminq_running = false;
+    atomic_clear_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
+    atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_RESETTING);
+    atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_ONGOING_RESET);
+    return false;
+}
+
 static struct gve_adminq_command *gve_adminq_new_cmd(gve adapter)
 {
     struct gve_adminq_command *cmd =
@@ -741,6 +783,11 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
     cmd->destroy_rx_queue.queue_id = htobe32(index);
     gve_adminq_execute_cmd(adapter, cmd);
 
+    /* Deliberate: service_lock is held from here to the end of the destroy,
+     * and the QPL unregister admin commands below poll with
+     * kernel_delay.  Linux does this under the sleepable rtnl mutex; here it
+     * is a spinlock held across the polling.  Accepted because this only
+     * happens in reset and teardown, never on the datapath. */
     /* Exclude an RX service pass before freeing any ring or buffer memory. */
     spin_lock(&rx->service_lock);
 
@@ -1178,6 +1225,11 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
     cmd->destroy_rx_queue.queue_id = htobe32(index);
     gve_adminq_execute_cmd(adapter, cmd);
 
+    /* Deliberate: service_lock is held from here to the end of the destroy,
+     * and the QPL unregister admin commands below poll with
+     * kernel_delay.  Linux does this under the sleepable rtnl mutex; here it
+     * is a spinlock held across the polling.  Accepted because this only
+     * happens in reset and teardown, never on the datapath. */
     /* Exclude an RX service pass before freeing any ring or buffer memory. */
     spin_lock(&rx->service_lock);
 

@@ -942,6 +942,7 @@ void    gve_global_unlock(gve adapter);
 void    gve_free_tx_rings(gve adapter);
 
 /* gve_adminq.c */
+boolean gve_adminq_release(gve adapter);
 boolean gve_verify_driver_compatibility(gve adapter);
 boolean gve_describe_device(gve adapter);
 boolean gve_cfg_device_resources(gve adapter);
