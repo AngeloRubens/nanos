@@ -410,19 +410,16 @@ boolean gve_cfg_device_resources(gve adapter)
  */
 struct gve_dma_deferred {
     struct gve_dma_deferred *next;
-    void *p;
     bytes size;
 };
 
 void gve_dma_free(gve adapter, void *p, bytes size)
 {
     if (gve_dma_deferring(adapter)) {
-        struct gve_dma_deferred *n =
-            allocate(adapter->general, sizeof(*n));
-        if (n != INVALID_ADDRESS) {
-            n->p = p;
-            n->size = size;
+        if (size >= sizeof(struct gve_dma_deferred)) {
+            struct gve_dma_deferred *n = p;
             n->next = adapter->dma_deferred;
+            n->size = size;
             adapter->dma_deferred = n;
         }
         return;
@@ -430,9 +427,6 @@ void gve_dma_free(gve adapter, void *p, bytes size)
     deallocate(adapter->contiguous, p, size);
 }
 
-/* Free the recorded blocks after the admin queue was released (released is
- * true), or leak them (the device never let go).  Only the nodes, which are
- * ours alone, are walked and freed. */
 void gve_dma_deferred_done(gve adapter, boolean released)
 {
     struct gve_dma_deferred *n = adapter->dma_deferred;
@@ -440,8 +434,7 @@ void gve_dma_deferred_done(gve adapter, boolean released)
     while (n) {
         struct gve_dma_deferred *next = n->next;
         if (released)
-            deallocate(adapter->contiguous, n->p, n->size);
-        deallocate(adapter->general, n, sizeof(*n));
+            deallocate(adapter->contiguous, n, n->size);
         n = next;
     }
 }
