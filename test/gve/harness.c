@@ -4387,6 +4387,45 @@ static void scenario_linkoutput_vs_teardown(void)
     pbuf_free(p);
 }
 
+/* r7: a send that lands while the real reset still has ONGOING_RESET set
+ * (here: at the reset's own DEVICE_STATUS read, after the queues are back
+ * and NETIF_FLAG_UP is restored).  No later send happens on the queue.  The
+ * packet must still leave once the reset is over. */
+static struct pbuf *g_r7_p;
+static void r7_send_hook(void)
+{
+    gve a = (gve)g_life_netif->state;
+    err_t e = a->ndev.n.linkoutput(&a->ndev.n, g_r7_p);
+    CHECK(e == ERR_OK, "r7: send in the reset window accepted (%d)", e);
+}
+
+static void r7_variant(u16 opt)
+{
+    gve a = bring_up(opt, 1);
+    gve_setup_linkoutput(a, &a->ndev.n);
+    queue br = a->dqo ? a->tx_dqo[0].br : a->tx[0].br;
+    g_r7_p = make_pkt(64);
+    sched_reset();
+    g_status_read_hook = r7_send_hook;
+    gve_trigger_reset(a);           /* BH runs synchronously */
+    g_status_read_hook = NULL;
+    drain_deferred();
+    CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING), "r7: reset done");
+    CHECK(queue_empty(br),
+          "r7 (opt %d): packet sent during the reset window is still in the "
+          "software ring after the reset with no later send: stuck",
+          (int)opt);
+    gve_teardown_queues(a);
+    pbuf_free(g_r7_p);
+}
+
+static void scenario_r7_send_in_reset_window(void)
+{
+    rprintf("scenario_r7_send_in_reset_window\n");
+    r7_variant(GVE_DEV_OPT_ID_DQO_RDA);
+    r7_variant(GVE_DEV_OPT_ID_GQI_RDA);
+}
+
 static void scenario_linkoutput_vs_teardown_gqi(void)
 {
     rprintf("scenario_linkoutput_vs_teardown_gqi\n");
@@ -5885,6 +5924,7 @@ int main(int argc, char **argv)
 #ifndef GVE_HARNESS_SMP
         S(scenario_linkoutput_vs_teardown),
         S(scenario_linkoutput_vs_teardown_gqi),
+        S(scenario_r7_send_in_reset_window),
 #endif
         S(scenario_gqi_stopped_partial),
         S(scenario_watchdog_dqo_trigger_then_passes),
