@@ -1346,9 +1346,10 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
      * cleared before teardown so no new completions arrive; each slot
      * is either NULL (already completed and returned) or holds the only
      * reference to the pbuf (the device's reference is gone). */
-    for (u32 i = 0; i < num_bufs; i++)
-        if (rx->pbufs[i])
-            pbuf_free(rx->pbufs[i]);
+    if (!(adapter->dma_defer && !adapter->adminq_running))
+        for (u32 i = 0; i < num_bufs; i++)
+            if (rx->pbufs[i])
+                pbuf_free(rx->pbufs[i]);
 
     gve_dma_free(adapter, rx->q_res, sizeof(*rx->q_res));
     rx->q_res = NULL;

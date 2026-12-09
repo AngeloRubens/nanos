@@ -283,8 +283,15 @@ closure_func_basic(thunk, void, gve_reset)
     }
     /* Re-apply RSS after the queues exist (fresh random key); best-effort
      * as at init. */
-    if (!gve_configure_rss(adapter))
+    if (!gve_configure_rss(adapter)) {
+        if (!adapter->adminq_running) {
+            msg_err("GVE: reset: RSS configuration timed out");
+            gve_teardown_queues(adapter);
+            gve_free_device_resources(adapter);
+            goto err_release;
+        }
         msg_err("GVE: reset: RSS configuration failed, using device default");
+    }
 
     adapter->dma_defer = false;
     gve_dma_deferred_done(adapter, true);   /* nothing is pending here */
