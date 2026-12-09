@@ -370,7 +370,7 @@ closure_func_basic(thunk, void, gve_reset)
      * this queue and goes with its release. */
     gve_dma_deferred_done(adapter, gve_adminq_release(adapter));
   done:
-    adapter->dma_defer = false;
+    (void)0;
     /* Failure: leave RESETTING and ONGOING_RESET set so the watchdog, the
      * RX service interrupt re-arm and further reset triggers all stay
      * inhibited — device resources are freed at this point and the adapter
