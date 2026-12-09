@@ -83,7 +83,7 @@ N29 new admin queue registered without resetting the command head|gve_adminq.c|s
 N30 failed reset does not release the new admin queue|gve_main.c|/^  err_release:/,/^  done:/s/gve_dma_deferred_done(adapter, gve_adminq_release(adapter));/(void)0;/|scenario_reset_adminq_failures
 N31 reset carries on after the device did not release the old queue|gve_main.c|s/boolean released = gve_adminq_release(adapter);/boolean released = (gve_adminq_release(adapter), true);/|scenario_reset_adminq_release_stuck
 N32 failed reset writes PFN 0 for the new admin queue but never frees its page|gve_main.c|/^  err_release:/,/^  done:/s/gve_dma_deferred_done(adapter, gve_adminq_release(adapter));/pci_bar_write_4(\&adapter->reg_bar, GVE_REG_ADMINQ_PFN, 0); adapter->adminq = NULL;/|scenario_reset_adminq_failures
-N33 reset teardown frees device memory although a destroy command timed out|gve_adminq.c|s/if (adapter->dma_defer \&\& !adapter->adminq_running) {/if (0) {/|scenario_reset_destroy_timeout
+N33 reset teardown frees device memory although a destroy command timed out|gve_adminq.c|s/if (gve_dma_deferring(adapter)) {/if (0) {/|scenario_reset_destroy_timeout
 N34 a reset request raised during the reset is not looked at again|gve_main.c|s/^    if (pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&$/    if (0 \&\& pci_bar_read_4(\&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&/|scenario_reset_status_recheck
 N35 chained resets are not bounded tightly (limit 3 -> 50)|gve_priv.h|s/#define GVE_RESET_RECHECK_MAX   3/#define GVE_RESET_RECHECK_MAX   50/|scenario_reset_status_recheck
 N36 reset on a dead adapter goes ahead and uses the leaked admin queue|gve_main.c|/boolean dead = /{n;s/GVE_FLAG_ONGOING_RESET);/GVE_FLAG_ONGOING_RESET) \&\& 0;/}|scenario_reset_on_dead_adapter
