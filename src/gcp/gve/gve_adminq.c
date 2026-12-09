@@ -1501,7 +1501,7 @@ boolean gve_setup_queues(gve adapter)
 
         /* A timed-out admin command is not a memory shortage: a smaller
          * ring would not help and every further command fails at once. */
-        if (!adapter->adminq_running) {
+        if (0) {
             msg_err("GVE: queue setup failed on a dead admin queue");
             return false;
         }
