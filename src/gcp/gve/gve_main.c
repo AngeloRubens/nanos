@@ -363,7 +363,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                 u32 nwords = ((u32)tx->mask + 64) >> 6;
                 u64 *seen = allocate_zero(adapter->general,
                                           nwords * sizeof(u64));
-                if (seen != INVALID_ADDRESS) {
+                if (1) {
                     gve_tx_dqo_visible_retires(tx, seen);
                     read_barrier();
                     u32 missed_tx = 0;
