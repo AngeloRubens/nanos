@@ -1,122 +1,65 @@
-# Fork-local CI for the gve driver branch: builds both kernels on Linux
-# runners (parity with the development host).  The upstream main.yml does
-# the same on macOS but only triggers on feature/** and fix/** branches.
-# This file is NOT meant for the upstream PR — drop this commit at PR-prep.
+# Review check branch (round 3 / r5): targeted checks only.
 name: gve CI
 on:
   push:
-    branches:
-      - 'feat/**'
-      - 'gve-tests-red'
-      - 'gve-fixes'
-  workflow_dispatch:
-
-concurrency:
-  group: gve-ci-${{ github.ref }}
-  cancel-in-progress: true
-
+    branches: ['check/gve-**']
 jobs:
-  kernel-pc:
-    name: kernel x86_64 (platform/pc)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y nasm
-      - name: Build
-        run: make -j$(nproc) kernel PLATFORM=pc
-
-  kernel-virt:
-    name: kernel aarch64 (platform/virt)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install cross toolchain
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
-      - name: Build
-        run: make -j$(nproc) kernel PLATFORM=virt
-
-  # Boot smoke: build a minimal image (hw: prints "hello world!" and exits)
-  # and boot it under TCG.  QEMU has no gVNIC, so this exercises the gve PCI
-  # probe's no-match path: registering init_gve must not break boot when the
-  # device is absent (the common case).  isa-debug-exit propagates the
-  # program's exit status, so the run target self-checks; the same mechanism
-  # the upstream runtime-tests use.
-  #
-  # The aarch64 boot smoke runs on a NATIVE arm64 runner (free for public
-  # repos): there the host carries the arm64 glibc sysroot the dynamically
-  # linked hw test needs, the virt kernel builds with the native gcc (no
-  # cross toolchain, ARCH == HOST_ARCH), and the boot is genuine aarch64.
-  boot-smoke-pc:
-    name: QEMU boot smoke x86_64
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y nasm qemu-system-x86
-      - name: Boot hw (TCG)
-        run: timeout 300 make -j$(nproc) run-noaccel TARGET=hw PLATFORM=pc
-
-  boot-smoke-virt:
-    name: QEMU boot smoke aarch64 (native runner)
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
-      - name: Boot hw (TCG)
-        run: timeout 300 make -j$(nproc) run-noaccel TARGET=hw PLATFORM=virt
-
-  # Host harness that compiles and executes the real DQO datapath
-  # (src/gcp/gve/gve_dqo.c) against a software device model — the only
-  # pre-hardware test that runs the datapath/lifecycle logic.  Run on both
-  # arches (the Makefile selects src/$(uname -m) for the arch primitives), in
-  # three modes: plain (functional), ASan+UBSan (memory safety) and
-  # ThreadSanitizer (concurrency / data races).
-  harness:
-    name: DQO harness ${{ matrix.mode }} (${{ matrix.arch }})
+  linkdirty-litmus:
+    name: linkdirty litmus (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
-        mode: [run, sanitize, tsan]
         include:
           - arch: x86_64
             runner: ubuntu-latest
+            flags: ""
           - arch: aarch64
             runner: ubuntu-24.04-arm
+            flags: "-march=armv8-a -mno-outline-atomics"
     steps:
       - uses: actions/checkout@v4
-      - name: Build and run
-        run: make -C test/gve ${{ matrix.mode }}
-
-  mutation-check:
-    if: github.ref_name != 'gve-tests-red'
-    timeout-minutes: 30
-    name: gVNIC mutation coverage
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Run mutation coverage
-        run: make -C test/gve mutate
-
-  # Memory-ordering litmus matrix: confirms the driver's barriers are
-  # necessary (each one's absence is detectable on the arch that needs it)
-  # and that x86 behaves as the assumed TSO control.  Runs the same matrix on
-  # x86 and on a native arm64 runner; see test/gve/litmus.c and litmus-check.sh.
-  litmus-x86:
-    name: ordering litmus x86_64 (TSO control)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Run litmus matrix
-        run: cd test/gve && ITERS=8000000 ./litmus-check.sh
-
-  litmus-arm64:
-    name: ordering litmus aarch64 (weak ordering)
+      - name: Build
+        run: |
+          cd test/gve
+          gcc -O2 -pthread ${{ matrix.flags }} linkdirty_litmus.c -o ld_driver
+          gcc -O2 -pthread ${{ matrix.flags }} -DFIX linkdirty_litmus.c -o ld_fix
+          objdump -d ld_driver | grep -A40 '<holder>:' | head -60
+      - name: With full barriers (must stay clean)
+        run: |
+          cd test/gve
+          for i in 1 2 3; do ./ld_fix 4000000 || exit 1; done
+      - name: As in the driver (fails if a lost wakeup is observed)
+        run: |
+          cd test/gve
+          rc=0
+          for i in 1 2 3 4 5 6; do ./ld_driver 4000000 || rc=1; done
+          exit $rc
+  mp-writer-litmus:
+    name: MP without writer barrier (aarch64)
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Run litmus matrix
-        run: cd test/gve && ITERS=8000000 ./litmus-check.sh
+      - name: litmus -DLITMUS_NO_WMB (fails if the writer-side reorder is observed)
+        run: |
+          cd test/gve
+          gcc -O2 -pthread -DLITMUS_NO_WMB litmus.c -o lit_nowmb
+          rc=0
+          for i in 1 2 3 4 5 6; do ./lit_nowmb 4000000 || rc=1; done
+          exit $rc
+  uaf:
+    name: linkoutput vs teardown (${{ matrix.sc }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        sc: [scenario_r5_linkoutput_vs_teardown, scenario_r5_linkoutput_vs_teardown_gqi]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make -C test/gve gve_harness_san
+      - name: Run under ASan (fails on the race)
+        run: cd test/gve && ASAN_OPTIONS=detect_leaks=0 ./gve_harness_san ${{ matrix.sc }}

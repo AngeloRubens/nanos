@@ -269,7 +269,18 @@ static __thread struct harness_cpu tls_cpu = { .id = 0 };
 cpuinfo current_cpu(void) { return &tls_cpu; }
 static void set_cpu(u32 id) { tls_cpu.id = id; }
 #else
-cpuinfo current_cpu(void) { return &the_cpu; }
+/* Review r5: lets a scenario run code at the point where linkoutput has
+ * passed its NETIF_FLAG_UP check and picks its queue. */
+static void (*g_cpu_hook)(void);
+cpuinfo current_cpu(void)
+{
+    if (g_cpu_hook) {
+        void (*h)(void) = g_cpu_hook;
+        g_cpu_hook = NULL;
+        h();
+    }
+    return &the_cpu;
+}
 static void set_cpu(u32 id) { the_cpu.id = id; }
 #endif
 
@@ -4255,6 +4266,49 @@ static void scenario_link_event_in_reset_window(void)
 
 #endif /* GVE_HARNESS_SMP */
 
+
+#ifndef GVE_HARNESS_SMP
+/* Review r5: a send on another CPU passed gve_netif_up() just before the
+ * reset (this CPU) cleared NETIF_FLAG_UP and destroyed the TX queues.  The
+ * hook runs the reset's teardown in that window; the send then continues.
+ * Correct behaviour: no access to the freed queue, the packet is refused or
+ * held, nothing crashes. */
+static gve g_r5_adapter;
+static void r5_teardown_hook(void)
+{
+    gve a = g_r5_adapter;
+    atomic_test_and_set_bit(&a->flags, GVE_FLAG_ONGOING_RESET);
+    gve_netif_set_up(&a->ndev.n, false);
+    gve_teardown_queues(a);
+}
+static void scenario_r5_linkoutput_vs_teardown(void)
+{
+    rprintf("scenario_r5_linkoutput_vs_teardown\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    g_r5_adapter = a;
+    struct pbuf *p = make_pkt(64);
+    CHECK(a->tx_dqo[0].br != NULL, "queue has its software ring before the send");
+    g_cpu_hook = r5_teardown_hook;
+    err_t e = gve_linkoutput_dqo(&a->ndev.n, p);
+    g_cpu_hook = NULL;
+    CHECK(e != ERR_OK, "a send racing the teardown was not refused (%d)", e);
+    pbuf_free(p);
+}
+static void scenario_r5_linkoutput_vs_teardown_gqi(void)
+{
+    rprintf("scenario_r5_linkoutput_vs_teardown_gqi\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_GQI_RDA, 1);
+    gve_setup_linkoutput(a, &a->ndev.n);
+    g_r5_adapter = a;
+    struct pbuf *p = make_pkt(64);
+    g_cpu_hook = r5_teardown_hook;
+    err_t e = a->ndev.n.linkoutput(&a->ndev.n, p);
+    g_cpu_hook = NULL;
+    CHECK(e != ERR_OK, "a send racing the teardown was not refused (%d)", e);
+    pbuf_free(p);
+}
+#endif
+
 /* Scenario 65: ring-size sweep — every supported descriptor-ring size
  * (64 = GVE_MIN_RING_SIZE, 256, 1024, 4096) works for TX and RX in all four
  * queue formats: a packet round-trips and the queue tears down with no leak. */
@@ -5707,6 +5761,10 @@ int main(int argc, char **argv)
         S(scenario_rx_budget_gqi),
         S(scenario_describe_zeroed),
         S(scenario_watchdog_stopped_dqo),
+#ifndef GVE_HARNESS_SMP
+        S(scenario_r5_linkoutput_vs_teardown),
+        S(scenario_r5_linkoutput_vs_teardown_gqi),
+#endif
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),
         S(scenario_conc_rx),
