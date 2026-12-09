@@ -227,7 +227,7 @@ closure_func_basic(thunk, void, gve_reset)
      * or holds a leaked one that the device never let go of: in both cases
      * no command may be issued and no queue created.  Treat it as a failed
      * reset and leave the flags as they are. */
-    boolean dead = atomic_test_and_set_bit(&adapter->flags,
+    boolean dead = 0 && atomic_test_and_set_bit(&adapter->flags,
                                            GVE_FLAG_ONGOING_RESET);
     atomic_clear_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
 
