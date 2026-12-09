@@ -12,7 +12,7 @@ if ! kill -0 "$pid" 2>/dev/null; then
     cat "$out"; echo "FAIL: mutate-check.sh ended before the signal"; exit 1
 fi
 # "-$pid" is the group (setsid made it the leader); dash has no "--" for kill.
-kill -TERM "-$pid"
+kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid"
 t0=$(date +%s)
 wait "$pid"; rc=$?
 dt=$(( $(date +%s) - t0 ))
