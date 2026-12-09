@@ -557,6 +557,7 @@ static struct pci_bar *g_reg_bar;     /* the adapter's register BAR */
 static struct gve_adminq_command *g_adminq;  /* the device's view of the ring */
 static u32  g_adminq_mask;
 static u32  g_evt_cnt;                 /* adminq event counter */
+static void (*g_pfn0_hook)(void);   /* r9 probe: runs at a PFN-0 write */
 static u32  g_dev_cons;                /* the device's own consumer index: the
                                         * next command slot it will read */
 static u32  g_adminq_noanswer_op;      /* opcode the device never answers (0 =
@@ -901,6 +902,11 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
         } else if (offset == GVE_REG_ADMINQ_PFN) {
             g_adminq_pfn_writes++;
             ev_log(EV_PFN_W, val);
+            if (val == 0 && g_pfn0_hook) {
+                void (*h)(void) = g_pfn0_hook;
+                g_pfn0_hook = NULL;
+                h();
+            }
             if (val == 0 && g_pfn_hold != 0) {
                 g_pfn_zero_pending = true;
             } else {
@@ -6441,6 +6447,82 @@ static boolean same_scenario(const char *a, const char *b)
     return *a == *b;
 }
 
+
+/* r9 probe A: the device, which never answered DESTROY_RX_QUEUE, still owns
+ * the RX completion ring and posts a completion into its slot 0 after the
+ * driver queued the ring on the deferred list (it does so before the PFN-0
+ * write is acknowledged).  The list link lives in those bytes. */
+static void *g_r9_block;
+static void r9_device_writes(void)
+{
+    for (int i = 0; i < 64; i++)
+        ((volatile u8 *)g_r9_block)[i] = 0x41;
+}
+static void r9_link_corrupt(int stuck)
+{
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    a->contiguous = record_heap();
+    g_rec_nofree = true;
+    g_r9_block = a->rx_dqo[0].compl_ring;
+    g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_RX_QUEUE;
+    g_pfn_hold = stuck ? -1 : 0;
+    g_pfn0_hook = r9_device_writes;
+    rprintf("r9 link corrupt: stuck %d, reset starts\n", stuck);
+    reset_logged(a);
+    rprintf("r9 link corrupt: stuck %d, reset returned\n", stuck);
+    g_pfn0_hook = NULL;
+    reset_knobs_clear();
+    g_adminq_noanswer_op = 0;
+    int bad = 0;
+    for (int i = 0; i < g_rec_nfrees; i++)
+        if ((g_rec_frees[i].addr >> 32) == 0x41414141)
+            bad++;
+    CHECK(bad == 0, "stuck %d: a garbage address from device-written bytes "
+          "was freed (%d)", stuck, bad);
+}
+static void scenario_r9_link_corrupt_stuck(void)
+{
+    rprintf("scenario_r9_link_corrupt_stuck\n");
+    r9_link_corrupt(1);
+}
+static void scenario_r9_link_corrupt_released(void)
+{
+    rprintf("scenario_r9_link_corrupt_released\n");
+    r9_link_corrupt(0);
+}
+
+/* r9 probe C: CREATE_RX_QUEUE times out while the reset rebuilds the queues:
+ * the TX queue the device created and the device resources are freed before
+ * the PFN-0 write of err_release. */
+static void scenario_r9_rebuild_timeout_frees(void)
+{
+    rprintf("scenario_r9_rebuild_timeout_frees\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    a->contiguous = record_heap();
+    g_rec_nofree = true;
+    g_adminq_noanswer_op = GVE_ADMINQ_CREATE_RX_QUEUE;
+    reset_logged(a);
+    reset_knobs_clear();
+    g_adminq_noanswer_op = 0;
+    int iz = ev_first(EV_PFN_W, false, 0);
+    int inw = ev_first(EV_PFN_W, true, iz);
+    int iz2 = ev_first(EV_PFN_W, false, inw);
+    CHECK(iz >= 0 && inw > iz && iz2 > inw, "release, new registration, "
+          "second release (%d %d %d)", iz, inw, iz2);
+    int k = 0, early = 0;
+    for (int i = 0; i < g_nev && i < iz2; i++) {
+        if (g_ev[i].type != EV_FREE)
+            continue;
+        if (i > inw && k < g_rec_nfrees &&
+            g_rec_frees[k].len == sizeof(struct gve_queue_resources))
+            early++;
+        k++;
+    }
+    CHECK(gve_dead(a), "the adapter is dead");
+    CHECK(early == 0, "queue resources the device was given were freed "
+          "before the PFN-0 write, after a create timed out (%d)", early);
+}
+
 int main(int argc, char **argv)
 {
     /* The one list of scenarios: a full run executes all of them in order,
@@ -6551,6 +6633,7 @@ int main(int argc, char **argv)
         S(scenario_reset_destroy_timeout),
         S(scenario_reset_status_recheck),
         S(scenario_probe_adminq_alloc_fail),
+        S(scenario_r9_link_corrupt_released),
         S(scenario_watchdog_stopped_dqo),
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),
