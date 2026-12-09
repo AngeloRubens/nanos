@@ -838,13 +838,13 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
      * parallel: the netif_set_link_* read-modify-write must not overlap the
      * reset's atomic clear of NETIF_FLAG_UP, and an event that arrives while
      * this holds the lock is re-run by gve_global_unlock. */
-    spin_lock(&adapter->global_lock);
+    (void)0;
     u32 status = pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS);
     if (status & GVE_DEVICE_STATUS_LINK_STATUS)
         netif_set_link_up(net_if);
     else
         netif_set_link_down(net_if);
-    gve_global_unlock(adapter);
+    (void)0;
     gve_turnup_irqs(adapter);
     if (status & GVE_DEVICE_STATUS_RESET) {
         msg_err("GVE: device requested reset during setup");
