@@ -6457,6 +6457,116 @@ static void scenario_reset_destroy_timeout(void)
     total_processors = saved_tp;
 }
 
+
+/* r11 probes.  Count the blocks the driver held when the device stalled that
+ * were freed after the stall with no acknowledged release in between. */
+static int r11_early_frees(int st)
+{
+    int early = 0;
+    for (int j = 0; j < g_rec_nfrees; j++) {
+        int fe = g_rec_frees[j].ev;
+        if (fe <= st)
+            continue;
+        boolean held = false;
+        for (int i = 0; i < g_rec_nallocs; i++)
+            if (g_rec_allocs[i].addr == g_rec_frees[j].addr &&
+                g_rec_allocs[i].ev <= st)
+                held = true;
+        if (!held)
+            continue;
+        boolean acked = false;
+        for (int i = st; i < fe && i < g_nev; i++)
+            if (g_ev[i].type == EV_PFN_ACK)
+                acked = true;
+        if (!acked)
+            early++;
+    }
+    return early;
+}
+
+/* r11 A: CONFIGURE_RSS times out while a reset rebuilds. */
+static void scenario_r11_rss_timeout_in_reset(void)
+{
+    rprintf("scenario_r11_rss_timeout_in_reset\n");
+    int saved_tp = total_processors;
+    const u16 opts[] = { GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_RSS_CONFIG };
+    g_rec_nofree = true;
+    g_rec_nfrees = 0;
+    g_rec_nallocs = 0;
+    g_nev = 0;
+    g_contig_override = record_heap();
+    gve a = bring_up_opts(opts, 2, 1);
+    g_contig_override = NULL;
+    a->contiguous = record_heap();
+    CHECK(a->rss_supported, "r11 A: RSS supported");
+    g_adminq_noanswer_op = GVE_ADMINQ_CONFIGURE_RSS;
+    g_pfn_hold = 1;
+    g_pfn0_stomp = true;
+    reset_logged(a);
+    g_pfn0_stomp = false;
+    reset_knobs_clear();
+    g_adminq_noanswer_op = 0;
+    int st = ev_first(EV_STALL, false, 0);
+    CHECK(st >= 0 && g_nev < EV_MAX, "r11 A: the device stalled on CONFIGURE_RSS (%d %d)", st, g_nev);
+    int early = r11_early_frees(st);
+    CHECK(early == 0, "r11 A: %d blocks freed after the RSS stall with no acknowledged release", early);
+    CHECK(!(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)) || a->adminq_running,
+          "r11 A: the reset reports the adapter up on a dead admin queue");
+    CHECK(!a->dma_defer && !a->dma_deferred, "r11 A: deferral state clean after the reset");
+    total_processors = saved_tp;
+}
+
+/* r11 B: DQO-RDA, DESTROY_RX_QUEUE times out in a reset and the device never
+ * releases the admin queue: the RX buffers posted to the device must not be
+ * freed (the device may still write into them). */
+static void scenario_r11_dqo_rda_rx_pbufs(void)
+{
+    rprintf("scenario_r11_dqo_rda_rx_pbufs\n");
+    int saved_tp = total_processors;
+    gve a = bring_up_rec(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_rx_dqo_queue rx = &a->rx_dqo[0];
+    int posted = 0;
+    for (u32 i = 0; i < rx->num_bufs; i++)
+        if (rx->pbufs[i])
+            posted++;
+    int live = pbufs_live;
+    g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_RX_QUEUE;
+    g_pfn_hold = -1;
+    reset_logged(a);
+    reset_knobs_clear();
+    g_adminq_noanswer_op = 0;
+    CHECK(posted > 0, "r11 B: RX buffers were posted (%d)", posted);
+    CHECK(gve_dead(a), "r11 B: the adapter is dead");
+    CHECK(pbufs_live >= live, "r11 B: %d RX buffers posted to a device that never "
+          "let go were freed", live - pbufs_live);
+    CHECK(!a->dma_defer && !a->dma_deferred, "r11 B: deferral state clean after the reset");
+    total_processors = saved_tp;
+}
+
+/* r11 C: CREATE_RX_QUEUE times out during gve_setup (first bring-up): the
+ * rings, counters and doorbell array the device was given are freed at once
+ * and the admin queue is never released. */
+static void scenario_r11_setup_timeout(void)
+{
+    rprintf("scenario_r11_setup_timeout\n");
+    int saved_tp = total_processors;
+    for (unsigned f = 0; f < sizeof(g_reset_formats) / sizeof(g_reset_formats[0]); f++) {
+        g_adminq_noanswer_op = GVE_ADMINQ_CREATE_RX_QUEUE;
+        g_ev_on = true;
+        gve a = bring_up_rec(g_reset_formats[f], 1);
+        g_ev_on = false;
+        reset_knobs_clear();
+        g_adminq_noanswer_op = 0;
+        int st = ev_first(EV_STALL, false, 0);
+        CHECK(st >= 0 && g_nev < EV_MAX, "r11 C fmt %u: the device stalled (%d %d)", f, st, g_nev);
+        CHECK(!(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)), "r11 C fmt %u: setup failed", f);
+        int early = r11_early_frees(st);
+        CHECK(early == 0, "r11 C fmt %u: %d blocks freed after the setup stall with no "
+              "acknowledged release", f, early);
+    }
+    total_processors = saved_tp;
+}
+
 /* Scenario 92b: an admin command times out while the reset rebuilds the
  * queues: what the device was given since the new registration is kept until
  * the second release of the admin queue, for every format and for each of the
@@ -6715,6 +6825,9 @@ int main(int argc, char **argv)
         S(scenario_reset_on_dead_adapter),
         S(scenario_reset_destroy_timeout),
         S(scenario_reset_rebuild_timeout),
+        S(scenario_r11_rss_timeout_in_reset),
+        S(scenario_r11_dqo_rda_rx_pbufs),
+        S(scenario_r11_setup_timeout),
         S(scenario_reset_status_recheck),
         S(scenario_probe_adminq_alloc_fail),
         S(scenario_watchdog_stopped_dqo),
