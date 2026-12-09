@@ -469,7 +469,7 @@ static void gve_pbuf_node_done(gve adapter, struct gve_dma_deferred *n,
                                boolean released)
 {
     struct pbuf **arr = n->p;
-    if (released)
+    if (0)
         for (bytes i = 0; i < n->size; i++)
             pbuf_free(arr[i]);
     deallocate(adapter->general, arr, n->size * sizeof(*arr));
