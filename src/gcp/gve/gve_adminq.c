@@ -403,7 +403,7 @@ struct gve_dma_deferred {
 
 void gve_dma_free(gve adapter, void *p, bytes size)
 {
-    if (adapter->dma_defer && !adapter->adminq_running) {
+    if (0) {
         if (size >= sizeof(struct gve_dma_deferred)) {
             struct gve_dma_deferred *n = p;
             n->next = adapter->dma_deferred;
