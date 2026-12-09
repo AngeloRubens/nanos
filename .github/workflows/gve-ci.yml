@@ -10,11 +10,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Interrupt after 90 s
+      - name: Interrupt after 30 s
         run: |
           cd test/gve
           setsid sh -c './mutate-check.sh > /tmp/mut.out 2>&1; echo "rc=$?" >> /tmp/mut.out' &
-          sleep 90
+          sleep 30
           pgid=$(ps -o pgid= -C mutate-check.sh | head -1 | tr -d ' ')
           echo "pgid=$pgid"
           kill -INT -- -"$pgid"
