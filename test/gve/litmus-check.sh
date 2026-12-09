@@ -65,10 +65,20 @@ ldflags=""
 case "$arch" in aarch64|arm64) ldflags="-march=armv8-a -mno-outline-atomics" ;; esac
 cc -O2 -pthread $ldflags linkdirty_litmus.c -o linkdirty_fence || exit 2
 cc -O2 -pthread $ldflags -DNOFENCE linkdirty_litmus.c -o linkdirty_nofence || exit 2
+# This gates the MODEL of the handshake, not the driver: removing
+# memory_barrier() from the driver fails no test here or in the harness.
 ./linkdirty_fence "$LD_ITERS"; rc=$?
-if [ "$rc" = 1 ]; then echo "FAIL: linkdirty handshake lost a wakeup with the barriers"; exit 1; fi
-echo "OK: linkdirty handshake with barriers (rc=$rc)"
-for _ in 1 2; do ./linkdirty_nofence "$LD_ITERS" || echo "INFO: linkdirty without barriers lost a wakeup (expected on arm64, not a gate)"; done
+case "$rc" in
+0) echo "OK: linkdirty handshake with barriers" ;;
+1) echo "FAIL: linkdirty handshake lost a wakeup with the barriers"; exit 1 ;;
+2) echo "FAIL: linkdirty run was vacuous (the window never opened)"; exit 1 ;;
+77) if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        echo "FAIL: linkdirty litmus skipped on a CI runner (needs 2 CPUs)"; exit 1
+    fi
+    echo "SKIP: linkdirty litmus needs >= 2 CPUs" ;;
+*) echo "FAIL: linkdirty litmus rc=$rc"; exit 1 ;;
+esac
+for _ in 1 2; do ./linkdirty_nofence "$LD_ITERS" || echo "INFO: linkdirty without barriers: lost wakeup or vacuous run (not a gate)"; done
 case "$arch" in aarch64|arm64)
     $cc -DLITMUS_NO_WMB litmus.c -o litmus_nowmb || exit 2
     for _ in 1 2; do ./litmus_nowmb "$iters" || echo "INFO: MP without the writer barrier reordered (expected on arm64, not a gate)"; done ;;

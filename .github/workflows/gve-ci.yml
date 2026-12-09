@@ -101,6 +101,16 @@ jobs:
       - name: Lint
         run: make -C test/gve lint
 
+  # The mutation script must stop on SIGTERM instead of resuming and
+  # printing its OK line.
+  mutate-signal:
+    name: mutation script stops on a signal
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: SIGTERM mid-run
+        run: cd test/gve && ./mutate-signal-check.sh
+
   mutation-check:
     if: github.ref_name != 'gve-tests-red'
     timeout-minutes: 30

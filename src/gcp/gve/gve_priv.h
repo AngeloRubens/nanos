@@ -939,6 +939,7 @@ static inline void gve_trigger_reset(gve adapter)
 
 /* gve_main.c */
 void    gve_global_unlock(gve adapter);
+void    gve_free_tx_rings(gve adapter);
 
 /* gve_adminq.c */
 boolean gve_verify_driver_compatibility(gve adapter);

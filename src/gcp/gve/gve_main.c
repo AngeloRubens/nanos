@@ -80,6 +80,10 @@ closure_func_basic(thunk, void, gve_link_task)
     }
     /* Everything flagged so far is covered by the status read below. */
     atomic_clear_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY);
+    /* The status register is device memory: its load is not ordered after the
+     * flag's read-modify-write by the architecture (arm64), so a consumed flag
+     * could pair with a status read taken too early. */
+    memory_barrier();
     if (!(adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET))) {
         u32 status = pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS);
         if (status & GVE_DEVICE_STATUS_LINK_STATUS)
@@ -242,6 +246,20 @@ closure_func_basic(thunk, void, gve_reset)
     }
     atomic_clear_bit(&adapter->flags, GVE_FLAG_ONGOING_RESET);
     atomic_clear_bit(&adapter->flags, GVE_FLAG_RESETTING);
+    /* A sender that enqueued while ONGOING_RESET was set found its drain
+     * returning early and nobody else will run it: kick every queue that
+     * holds packets.  The barrier pairs with the full barrier in the
+     * sender's spin_try (store buffering: the sender stores into the ring and
+     * reads the flag, we store the flag and read the ring). */
+    memory_barrier();
+    for (u32 i = 0; i < adapter->num_queues; i++) {
+        if (adapter->dqo) {
+            if (!queue_empty(adapter->tx_dqo[i].br))
+                async_apply((thunk)&adapter->tx_dqo[i].enqueue_task);
+        } else if (!queue_empty(adapter->tx[i].br)) {
+            async_apply((thunk)&adapter->tx[i].enqueue_task);
+        }
+    }
     /* A link event that arrived after the status read above met this lock
      * and left the work to the unlock. */
     gve_global_unlock(adapter);
@@ -376,7 +394,11 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                 u32 mask = tx->mask;     /* read once */
                 u32 nwords = (mask + 64) >> 6;
                 u64 *seen = adapter->wd_seen;   /* allocated in gve_setup */
-                if (seen && nwords <= adapter->wd_seen_words) {
+                /* gve_setup sized the bitmap for the largest ring and no ring
+                 * grows: anything else is a driver bug, not a reason to stop
+                 * judging this queue. */
+                assert(seen && nwords <= adapter->wd_seen_words);
+                {
                     zero(seen, nwords * sizeof(u64));
                     gve_tx_dqo_visible_retires(tx, mask, seen);
                     read_barrier();
@@ -812,6 +834,8 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
     }
     if (!gve_setup_queues(adapter)) {
         msg_err("GVE: failed to set up TX/RX queues");
+        /* No sender can reach the software rings yet (see gve_free_tx_rings). */
+        gve_free_tx_rings(adapter);
         goto err_intr;
     }
     /* RSS references RX queue ids in the indirection table, so it can only

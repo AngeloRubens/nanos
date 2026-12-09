@@ -1,6 +1,6 @@
 /* Litmus for the GVE_FLAG_LINK_DIRTY handshake between
  * gve_global_unlock (holder) and gve_link_task (contender), built from the
- * kernel's own primitives for each arch (copied from src/<arch>/machine.h
+ * kernel's own primitives for each arch (modelled on src/<arch>/machine.h
  * and src/runtime/lock.h, KERNEL && SMP_ENABLE path).
  *
  * Holder  (gve_global_unlock): smp_write_barrier; lock = 0;
@@ -12,15 +12,20 @@
  * the holder saw no flag and queues nothing).  This is store buffering:
  * each side stores one word and then reads the other's.
  *
- * The driver puts memory_barrier() after the store on each side (the default
- * build here: dmb ish / mfence).  -DNOFENCE builds the pattern as it was
+ * The driver puts memory_barrier() after the store on each side.  The default
+ * build here uses dmb ish (arm64) / mfence (x86): the kernel's memory_barrier()
+ * on aarch64 is dmb sy, which is stronger, so the model is conservative.  The
+ * barrier in the driver is justified by this model and by review; removing it
+ * from the driver fails no driver test.  -DNOFENCE builds the pattern as it was
  * without them: on arm64 the holder's lock release is a plain store behind a
  * store barrier and the flag access a relaxed atomic, so each side can read
  * the other's old value (observed: a few lost wakeups in tens of millions of
  * trials; x86 never).  This is a standalone model of the two sequences built
  * from the kernel's own primitives, not a test of the driver binary.
  *
- * Exit: 0 = no lost wakeup, 1 = lost wakeup seen, 77 = fewer than 2 CPUs.
+ * Exit: 0 = no lost wakeup, 1 = lost wakeup seen, 2 = the contender's first
+ * try never failed (the window was never opened: the run proves nothing),
+ * 77 = fewer than 2 CPUs.
  */
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -172,5 +177,9 @@ int main(int argc, char **argv)
 #endif
     printf("linkdirty litmus %s iters=%ld contender-first-try-failed=%ld "
            "LOST WAKEUPS=%ld\n", v, iters, b_first_fail, lost);
+    if (!b_first_fail) {
+        printf("VACUOUS: the contender never found the lock taken\n");
+        return 2;
+    }
     return lost ? 1 : 0;
 }

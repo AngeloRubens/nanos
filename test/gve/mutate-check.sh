@@ -29,7 +29,10 @@ fi
 WORK=$(mktemp -d) || exit 2
 revert() { git -C "$ROOT" checkout -- "$GVE" >/dev/null 2>&1; }
 cleanup() { revert; rm -rf "$WORK"; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# A signal must end the run: without this the script resumed after the trap
+# and could print the OK line below with the markers already deleted.
+trap 'exit 130' INT TERM
 
 # label | file | sed expression | scenario(s), any one of which must fail
 # A mutation may have several sed expressions, separated by ";;".  Each one
@@ -70,6 +73,8 @@ N19 DQO watchdog takes the generation from expected_gen, not from the head snaps
 N20 RX watchdog guard takes the generation from expected_gen, not from the head snapshot|gve_main.c|s/u8 egen = 1 ^ ((rh \/ ((u32)rx->mask + 1)) \& 1);/u8 egen = rx->expected_gen;/|scenario_dqo_wd_wrap_rx
 N21 TX queue destroy sets the software ring to NULL|gve_adminq.c|s@/\* tx->br stays allocated@tx->br = NULL; /* tx->br stays allocated@|scenario_linkoutput_vs_teardown,scenario_linkoutput_vs_teardown_gqi
 N22 failed reset releases global_lock without the link-dirty handoff|gve_main.c|/the task does nothing while/,/}/s/gve_global_unlock(adapter);/spin_unlock(\&adapter->global_lock);/|scenario_setup_alloc_fail
+N23 failed gve_setup keeps the software TX rings|gve_main.c|s/^        gve_free_tx_rings(adapter);$/        (void)0;/|scenario_setup_failpaths
+N24 reset end does not kick queues holding packets|gve_main.c|s/if (!queue_empty(adapter->tx_dqo\[i\].br))/if (0)/;;s/} else if (!queue_empty(adapter->tx\[i\].br)) {/} else if (0) {/|scenario_r7_send_in_reset_window
 "
 
 T=${MUTANT_TIMEOUT:-120}

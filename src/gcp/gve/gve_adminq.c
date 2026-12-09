@@ -488,7 +488,9 @@ static boolean gve_create_tx_queue(gve adapter, gve_tx_queue tx,
         goto err_after_q_res;
     zero(tx->tx_timestamps, adapter->tx_desc_cnt * sizeof(*tx->tx_timestamps));
 
-    /* The software ring outlives the queue: see gve_destroy_tx_queue. */
+    /* The software ring outlives the queue: see gve_destroy_tx_queue.  Freed
+     * only by gve_free_tx_rings (failed gve_setup); after a failed reset it
+     * is kept, a bounded leak in a dead adapter. */
     if (!tx->br) {
         queue br = allocate_queue(adapter->general, GVE_BUF_RING_SIZE);
         if (br == INVALID_ADDRESS)
@@ -576,8 +578,12 @@ static void gve_destroy_tx_queue(gve adapter, gve_tx_queue tx,
      * lwIP has no big lock, so a sender on another CPU that passed
      * gve_netif_up() just before the reset can still enqueue on it.  Its
      * packet waits in the ring (the drain returns while ONGOING_RESET is
-     * set) and the next drain after the reset sends it.  The ring is created
-     * once, by the first queue create. */
+     * set) and gve_reset kicks every queue with a non-empty ring once it has
+     * cleared ONGOING_RESET, so it is sent even if no further send follows.
+     * The ring is created once, by the first queue create; gve_setup frees
+     * it on a failed setup (gve_free_tx_rings), where no sender can reach it.
+     * After a failed reset it stays, with whatever it holds: a bounded leak
+     * (at most GVE_BUF_RING_SIZE pbufs per queue) in a dead adapter. */
 
     deallocate(adapter->contiguous, tx->q_res, sizeof(*tx->q_res));
     tx->q_res = NULL;
@@ -845,7 +851,9 @@ static boolean gve_create_tx_queue_dqo(gve adapter,
         goto err_after_q_res;
     zero(tx->tx_timestamps, desc_cnt * sizeof(*tx->tx_timestamps));
 
-    /* The software ring outlives the queue: see gve_destroy_tx_queue_dqo. */
+    /* The software ring outlives the queue: see gve_destroy_tx_queue_dqo.
+     * Freed only by gve_free_tx_rings (failed gve_setup); after a failed
+     * reset it is kept, a bounded leak in a dead adapter. */
     if (!tx->br) {
         queue br = allocate_queue(adapter->general, GVE_BUF_RING_SIZE);
         if (br == INVALID_ADDRESS)
@@ -990,8 +998,12 @@ static void gve_destroy_tx_queue_dqo(gve adapter,
      * lwIP has no big lock, so a sender on another CPU that passed
      * gve_netif_up() just before the reset can still enqueue on it.  Its
      * packet waits in the ring (the drain returns while ONGOING_RESET is
-     * set) and the next drain after the reset sends it.  The ring is created
-     * once, by the first queue create. */
+     * set) and gve_reset kicks every queue with a non-empty ring once it has
+     * cleared ONGOING_RESET, so it is sent even if no further send follows.
+     * The ring is created once, by the first queue create; gve_setup frees
+     * it on a failed setup (gve_free_tx_rings), where no sender can reach it.
+     * After a failed reset it stays, with whatever it holds: a bounded leak
+     * (at most GVE_BUF_RING_SIZE pbufs per queue) in a dead adapter. */
 
     u16 desc_cnt = adapter->tx_desc_cnt;
     /* Free any in-flight pbufs. */
@@ -1349,6 +1361,25 @@ boolean gve_setup_queues(gve adapter)
         rprintf("GVE: ring alloc failed, retrying with "
                 "TX %u / RX %u slots\n",
                 adapter->tx_desc_cnt, adapter->rx_desc_cnt);
+    }
+}
+
+/* Free the software TX rings.  Only for a failed gve_setup: the netif's UP
+ * flag is not set yet (net.c brings the interface up after the setup
+ * callback returns), so gve_linkoutput_* returns before touching a ring.
+ * NOT for a failed reset, where the netif is live and a sender can still be
+ * between its UP check and its enqueue. */
+void gve_free_tx_rings(gve adapter)
+{
+    for (u32 i = 0; i < adapter->num_queues; i++) {
+        queue *brp = adapter->dqo ? &adapter->tx_dqo[i].br : &adapter->tx[i].br;
+        if (!*brp)
+            continue;
+        struct pbuf *p;
+        while ((p = dequeue(*brp)) != INVALID_ADDRESS)
+            pbuf_free(p);
+        deallocate_queue(*brp);
+        *brp = NULL;
     }
 }
 
