@@ -8,7 +8,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: dash kill with --
+      - name: dash kill with -- (done)
+        if: false
         run: |
           sh -c 'sleep 30 & p=$!; kill -TERM -- "-$p"; echo "dash kill -- -pgid rc=$?"; kill $p' || true
           sh -c 'setsid sleep 30 & p=$!; sleep 1; ps -o pid,pgid,sid,comm -p $p; kill -TERM -- "-$p"; echo "dash kill -- -pgid (setsid) rc=$?"; kill -TERM "-$p"; echo "dash kill -TERM -pgid rc=$?"' || true
@@ -19,7 +20,7 @@ jobs:
           pid=$!
           sleep 40
           echo "before kill: $(date +%s) caught so far: $(grep -c CAUGHT out.txt)"
-          sh -c "kill -TERM -- -$pid" ; echo "dash group kill rc=$?"
+          sh -c "kill -TERM -- -$pid" || echo "dash group kill rc=$?"
           kill -TERM "$pid"
           wait "$pid"; rc=$?
           echo "after exit: $(date +%s) rc=$rc caught total: $(grep -c CAUGHT out.txt)"
