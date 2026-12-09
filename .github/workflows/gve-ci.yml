@@ -22,6 +22,6 @@ jobs:
           echo "before kill: $(date +%s) caught so far: $(grep -c CAUGHT out.txt)"
           sh -c "kill -TERM -- -$pid" || echo "dash group kill rc=$?"
           kill -TERM "$pid"
-          wait "$pid"; rc=$?
+          rc=0; wait "$pid" || rc=$?
           echo "after exit: $(date +%s) rc=$rc caught total: $(grep -c CAUGHT out.txt)"
           grep -c "OK: every mutation" out.txt || true
