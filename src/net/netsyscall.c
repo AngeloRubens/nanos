@@ -2146,7 +2146,7 @@ static void accdiag_report(netsock s, const char *who)
         return;
     accdiag.last = t;
     rprintf("ACCDIAG %s qlen %d pend %d enq %ld over %ld bh %ld ok %ld dead %ld blk %ld\n", who,
-            (int)queue_length(s->incoming), (int)s->info.tcp.lw->accepts_pending,
+            (int)queue_length(s->incoming), (int)((struct tcp_pcb_listen *)s->info.tcp.lw)->accepts_pending,
             accdiag.enq_ok, accdiag.overrun, accdiag.bh_calls, accdiag.bh_ok, accdiag.bh_dead,
             accdiag.bh_block);
 }
