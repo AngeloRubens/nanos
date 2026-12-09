@@ -29,7 +29,7 @@ static boolean gve_adminq_wait(gve adapter, u32 cmd_index)
         delay_us = delay_us < GVE_ADMINQ_MIN_POLL_US ?
                    GVE_ADMINQ_MIN_POLL_US :
                    MIN(delay_us * 2, GVE_ADMINQ_MAX_POLL_US);
-    } while (retries++ < 64);
+    } while (retries++ < GVE_ADMINQ_MAX_POLLS);
     msg_err("GVE: admin queue command timed out, marking dead");
     adapter->adminq_running = false;
     return false;
@@ -404,15 +404,18 @@ boolean gve_cfg_device_resources(gve adapter)
  * block is leaked.
  *
  * Packet buffers (pbufs) the device may still read or write (posted RX
- * buffers of DQO-RDA, TX packets in flight) are not deferred but leaked,
- * also when the release is later acknowledged: deferral of pbufs was not
- * implemented.  Accepted for now: it only happens after a timed-out destroy
- * command, and what leaks is bounded by the ring sizes.
+ * buffers of DQO-RDA, TX packets in flight) are deferred too, by
+ * gve_dma_defer_pbufs: one node per ring, which holds a copy of the ring's
+ * non-NULL pbuf pointers (a node per pbuf would be up to 32768 nodes for 16
+ * queue pairs of 1024 descriptors).  After an acknowledged release each is
+ * pbuf_free'd exactly once; if the device never lets go, or no node or
+ * array can be allocated, the pbufs are leaked.
  */
 struct gve_dma_deferred {
     struct gve_dma_deferred *next;
-    void *p;
-    bytes size;
+    void *p;            /* the block, or an array of struct pbuf pointers */
+    bytes size;         /* bytes of the block, or number of pbufs */
+    boolean pbufs;
 };
 
 void gve_dma_free(gve adapter, void *p, bytes size)
@@ -423,6 +426,7 @@ void gve_dma_free(gve adapter, void *p, bytes size)
         if (n != INVALID_ADDRESS) {
             n->p = p;
             n->size = size;
+            n->pbufs = false;
             n->next = adapter->dma_deferred;
             adapter->dma_deferred = n;
         }
@@ -434,13 +438,52 @@ void gve_dma_free(gve adapter, void *p, bytes size)
 /* Free the recorded blocks after the admin queue was released (released is
  * true), or leak them (the device never let go).  Only the nodes, which are
  * ours alone, are walked and freed. */
+void gve_dma_defer_pbufs(gve adapter, struct pbuf **pbufs, u32 n)
+{
+    u32 cnt = 0;
+    for (u32 i = 0; i < n; i++)
+        if (pbufs[i])
+            cnt++;
+    if (!cnt)
+        return;
+    struct pbuf **arr = allocate(adapter->general, cnt * sizeof(*arr));
+    if (arr == INVALID_ADDRESS)
+        return;                          /* leak */
+    struct gve_dma_deferred *node = allocate(adapter->general, sizeof(*node));
+    if (node == INVALID_ADDRESS) {
+        deallocate(adapter->general, arr, cnt * sizeof(*arr));
+        return;                          /* leak */
+    }
+    u32 k = 0;
+    for (u32 i = 0; i < n; i++)
+        if (pbufs[i])
+            arr[k++] = pbufs[i];
+    node->p = arr;
+    node->size = cnt;
+    node->pbufs = true;
+    node->next = adapter->dma_deferred;
+    adapter->dma_deferred = node;
+}
+
+static void gve_pbuf_node_done(gve adapter, struct gve_dma_deferred *n,
+                               boolean released)
+{
+    struct pbuf **arr = n->p;
+    if (released)
+        for (bytes i = 0; i < n->size; i++)
+            pbuf_free(arr[i]);
+    deallocate(adapter->general, arr, n->size * sizeof(*arr));
+}
+
 void gve_dma_deferred_done(gve adapter, boolean released)
 {
     struct gve_dma_deferred *n = adapter->dma_deferred;
     adapter->dma_deferred = NULL;
     while (n) {
         struct gve_dma_deferred *next = n->next;
-        if (released)
+        if (n->pbufs)
+            gve_pbuf_node_done(adapter, n, released);
+        else if (released)
             deallocate(adapter->contiguous, n->p, n->size);
         deallocate(adapter->general, n, sizeof(*n));
         n = next;
@@ -744,10 +787,11 @@ static void gve_destroy_tx_queue(gve adapter, gve_tx_queue tx,
     tx->desc = NULL;
     if (adapter->raw_addressing) {
         /* If the device may still read the packets (dead admin queue during
-         * a reset or setup), they are leaked, not freed, and stay leaked
-         * even if the release is acknowledged later: deferral of pbufs was
-         * not implemented (see gve_dma_free). */
-        if (!gve_dma_deferring(adapter))
+         * a reset or setup), they are deferred until the release (see
+         * gve_dma_free). */
+        if (gve_dma_deferring(adapter))
+            gve_dma_defer_pbufs(adapter, tx->pending, tx->mask + 1);
+        else
             for (u32 i = 0; i <= tx->mask; i++)
                 if (tx->pending[i])
                     pbuf_free(tx->pending[i]);
@@ -1167,11 +1211,12 @@ static void gve_destroy_tx_queue_dqo(gve adapter,
      * (at most GVE_BUF_RING_SIZE pbufs per queue) in a dead adapter. */
 
     u16 desc_cnt = adapter->tx_desc_cnt;
-    /* Free any in-flight pbufs (leaked, also after an acknowledged release,
-     * if the device may still read them: see gve_dma_free).  The guard is
-     * not limited to RDA: QPL formats keep copies and have no pending pbuf
-     * to lose. */
-    if (!gve_dma_deferring(adapter))
+    /* Free any in-flight pbufs (deferred until the release if the device
+     * may still read them: see gve_dma_free).  The guard is not limited to
+     * RDA: QPL formats keep copies and have no pending pbuf to defer. */
+    if (gve_dma_deferring(adapter))
+        gve_dma_defer_pbufs(adapter, tx->pending, tx->mask + 1);
+    else
         for (u32 i = 0; i <= tx->mask; i++)
             if (tx->pending[i])
                 pbuf_free(tx->pending[i]);
@@ -1365,10 +1410,10 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
      * reference to the pbuf (the device's reference is gone).  Not when the
      * destroy command timed out during a reset or setup: the device may still
      * write into the buffers (DQO-RDA pbufs are the receive buffers), so they
-     * are leaked, also if the release is acknowledged later: deferral of
-     * pbufs was not implemented (see gve_dma_free).  The guard covers RDA
-     * and QPL alike; it changes nothing outside a dead admin queue. */
-    if (!gve_dma_deferring(adapter))
+     * are deferred until the admin queue is released (see gve_dma_free). */
+    if (gve_dma_deferring(adapter))
+        gve_dma_defer_pbufs(adapter, rx->pbufs, num_bufs);
+    else
         for (u32 i = 0; i < num_bufs; i++)
             if (rx->pbufs[i])
                 pbuf_free(rx->pbufs[i]);

@@ -88,17 +88,20 @@ N34 a reset request raised during the reset is not looked at again|gve_main.c|s/
 N35 chained resets are not bounded tightly (limit 3 -> 50)|gve_priv.h|s/#define GVE_RESET_RECHECK_MAX   3/#define GVE_RESET_RECHECK_MAX   50/|scenario_reset_status_recheck
 N36 reset on a dead adapter goes ahead and uses the leaked admin queue|gve_main.c|/boolean dead = /{n;s/GVE_FLAG_ONGOING_RESET);/GVE_FLAG_ONGOING_RESET) \&\& 0;/}|scenario_reset_on_dead_adapter
 N37 failed admin queue allocation in gve_init leaves the register BAR mapped|gve_main.c|/if (!gve_adminq_setup(adapter)) {/,/}/{/pci_bar_deinit(&adapter->reg_bar)/d}|scenario_probe_adminq_alloc_fail
-N38 deferred device memory is leaked instead of freed after the release|gve_adminq.c|s/^        if (released)$/        if (0)/|scenario_reset_destroy_timeout
+N38 deferred device memory is leaked instead of freed after the release|gve_adminq.c|s/^        else if (released)$/        else if (0)/|scenario_reset_destroy_timeout
 N39 deferral ends after the old release, the rebuild frees at once|gve_main.c|s/^    gve_dma_deferred_done(adapter, released);$/&\n    adapter->dma_defer = false;/|scenario_reset_rebuild_timeout
 N40 queue setup retries at smaller sizes on a dead admin queue|gve_adminq.c|s/if (!adapter->adminq_running) {/if (0) {/|scenario_reset_rebuild_timeout
 N41 a reset whose RSS command timed out is reported as a success|gve_main.c|/^closure_func_basic(thunk, void, gve_reset)/,/^  done:/s/if (!adapter->adminq_running) {/if (0) {/|scenario_reset_rss_timeout
-N42 packets the device may still use are freed after a timed-out destroy|gve_adminq.c|s/if (!gve_dma_deferring(adapter))/if (1)/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
+N42 packets the device may still use are freed at once after a timed-out destroy|gve_adminq.c|s/if (gve_dma_deferring(adapter))$/if (0)/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
 N43 gve_setup does not defer frees of device memory|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/adapter->dma_defer = true;/adapter->dma_defer = false;/|scenario_setup_timeout
 N44 the failed-reset exit leaves dma_defer set|gve_main.c|/^  done:/{n;s/adapter->dma_defer = false;/(void)0;/}|scenario_reset_adminq_release_stuck
 N45 a successful reset leaves dma_defer set|gve_main.c|/Every deferral implies a dead admin queue/,/adapter->dma_defer = false;/s/adapter->dma_defer = false;/(void)0;/|scenario_reset_destroy_timeout
 N46 gve_init does not defer frees of device memory|gve_main.c|/^static boolean gve_init(gve adapter)/,/^}/s/adapter->dma_defer = true;/adapter->dma_defer = false;/|scenario_probe_timeout
 N47 a successful gve_setup leaves dma_defer set|gve_main.c|/No deferral can be pending here/,/adapter->dma_defer = false;/s/adapter->dma_defer = false;/(void)0;/|scenario_reset_destroy_timeout
-N48 DQO RX teardown always leaks the posted buffers|gve_adminq.c|/^static void gve_destroy_rx_queue_dqo/,/^}/s/if (!gve_dma_deferring(adapter))/if (0)/|scenario_reset_rx_pbufs_leak
+N48 deferred packets are freed at once and again at the release|gve_adminq.c|s/^    node->pbufs = true;$/&
+    for (u32 q = 0; q < cnt; q++) pbuf_free(arr[q]);/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
+N49 deferred packets are never freed after an acknowledged release|gve_adminq.c|s/^    if (released)$/    if (0)/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
+N50 admin command wait budget back to 64 polls (0.3 s)|gve_priv.h|s/#define GVE_ADMINQ_MAX_POLLS    2000/#define GVE_ADMINQ_MAX_POLLS    64/|scenario_adminq_wait_budget
 "
 
 T=${MUTANT_TIMEOUT:-120}

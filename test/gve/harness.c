@@ -191,8 +191,8 @@ static heap count_heap(void)
  * heap append, in order, every ADMINQ_PFN write, the first read of 0 that
  * acknowledges a release, every doorbell and every page-sized free, so a
  * scenario can assert the ORDER of a reset's steps. */
-enum { EV_PFN_W, EV_PFN_ACK, EV_DB, EV_FREE, EV_STALL };
-#define EV_MAX 512
+enum { EV_PFN_W, EV_PFN_ACK, EV_DB, EV_FREE, EV_STALL, EV_PBUF_FREE };
+#define EV_MAX 8192
 static struct { int type; u64 val; } g_ev[EV_MAX];
 static int g_nev;
 static boolean g_ev_on;
@@ -466,6 +466,7 @@ void pbuf_ref(struct pbuf *p) { HEAP_LOCK(); p->ref++; HEAP_UNLOCK(); }
 u8 pbuf_free(struct pbuf *p)
 {
     u8 freed = 0;
+    ev_log(EV_PBUF_FREE, u64_from_pointer(p));
     HEAP_LOCK();
     while (p) {
         struct pbuf *next = p->next;
@@ -562,7 +563,20 @@ static struct dqo_device the_dev;
 
 /* ---- register BAR (adminq) model, for the negotiation scenarios ---- */
 static int g_delays;                   /* kernel_delay calls */
-void kernel_delay(timestamp t) { g_delays++; }
+/* Delayed answer: the device processes the doorbell only after this many
+ * kernel_delay calls (0: at once); g_late_db is the doorbell value held. */
+static int g_answer_after;
+static boolean g_late_db_valid;
+static u32 g_late_db;
+static void dev_process_doorbell(u32 d);
+void kernel_delay(timestamp t)
+{
+    g_delays++;
+    if (g_late_db_valid && g_delays >= g_answer_after) {
+        g_late_db_valid = false;
+        dev_process_doorbell(g_late_db);
+    }
+}
 static int g_msix = 64;
 int pci_get_msix_count(pci_dev d) { return g_msix; }
 
@@ -915,6 +929,31 @@ static void stomp_live_blocks(void)
     }
 }
 
+/* Like hardware: the device reads the slots from its own consumer index up
+ * to the doorbell value and bumps the event counter once per command.  A
+ * slot that holds no command (opcode 0) or the command the scenario chose
+ * not to answer stalls it: the driver's command is then never completed and
+ * times out. */
+static void dev_process_doorbell(u32 d)
+{
+    while ((s32)(d - g_dev_cons) > 0) {
+            struct gve_adminq_command *c =
+                &g_adminq[g_dev_cons & g_adminq_mask];
+            u32 op = be32toh(c->opcode);
+            if (g_adminq_noanswer_op && op == g_adminq_noanswer_op &&
+                !g_stalled) {
+                g_stalled = true;
+                ev_log(EV_STALL, op);
+            }
+            if (op == 0 || (g_adminq_noanswer_op &&
+                            op == g_adminq_noanswer_op))
+                break;
+            adminq_process(c);
+            g_dev_cons++;
+            g_evt_cnt = g_dev_cons;
+        }
+}
+
 void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
 {
     if (b == g_dead_bar)
@@ -927,27 +966,11 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
              * advances the event counter, so gve_adminq_wait polls the
              * unchanged counter to its retry limit and times out. */
             if (!g_adminq_no_answer) {
-                /* Like hardware: the device reads the slots from its own
-                 * consumer index up to the doorbell value and bumps the
-                 * event counter once per command.  A slot that holds no
-                 * command (opcode 0) or the command the scenario chose not
-                 * to answer stalls it: the driver's command is then never
-                 * completed and times out. */
-                while ((s32)(d - g_dev_cons) > 0) {
-                    struct gve_adminq_command *c =
-                        &g_adminq[g_dev_cons & g_adminq_mask];
-                    u32 op = be32toh(c->opcode);
-                    if (g_adminq_noanswer_op && op == g_adminq_noanswer_op &&
-                        !g_stalled) {
-                        g_stalled = true;
-                        ev_log(EV_STALL, op);
-                    }
-                    if (op == 0 || (g_adminq_noanswer_op &&
-                                    op == g_adminq_noanswer_op))
-                        break;
-                    adminq_process(c);
-                    g_dev_cons++;
-                    g_evt_cnt = g_dev_cons;
+                if (g_answer_after > 0 && g_delays < g_answer_after) {
+                    g_late_db_valid = true;
+                    g_late_db = d;
+                } else {
+                    dev_process_doorbell(d);
                 }
             }
         } else if (offset == GVE_REG_ADMINQ_PFN) {
@@ -6143,6 +6166,8 @@ static void reset_knobs_clear(void)
     g_pfn_zero_pending = false;
     g_adminq_fail_op = 0;
     g_alloc_fail_after = -1;
+    g_answer_after = 0;
+    g_late_db_valid = false;
 }
 static void reset_logged(gve a)
 {
@@ -6588,30 +6613,56 @@ static void scenario_reset_rss_timeout(void)
  * destroy command timed out and the device never lets go: posted RX buffers
  * (DQO-RDA) and TX packets in flight (GQI-RDA, DQO-RDA).  A healthy reset
  * does free the driver's reference (the control). */
+/* the number of pbuf_free calls on p in the event log, and the index of the
+ * first one (-1 if none) */
+static int ev_pbuf_frees(struct pbuf *p, int *first)
+{
+    int n = 0;
+    *first = -1;
+    for (int i = 0; i < g_nev; i++)
+        if (g_ev[i].type == EV_PBUF_FREE && g_ev[i].val == u64_from_pointer(p)) {
+            if (!n)
+                *first = i;
+            n++;
+        }
+    return n;
+}
+
 static void scenario_reset_rx_pbufs_leak(void)
 {
     rprintf("scenario_reset_rx_pbufs_leak\n");
     int saved_tp = total_processors;
-    for (int timeout = 0; timeout < 2; timeout++) {
+    /* 0: healthy control, 1: destroy timed out and the device never lets
+     * go, 2: destroy timed out and the release is acknowledged */
+    for (int mode = 0; mode < 3; mode++) {
         gve a = bring_up_rec(GVE_DEV_OPT_ID_DQO_RDA, 1);
         gve_rx_dqo_queue rx = &a->rx_dqo[0];
+        struct pbuf *posted_p[512];
         int posted = 0;
-        for (u32 i = 0; i < rx->num_bufs; i++)
+        for (u32 i = 0; i < rx->num_bufs && posted < 512; i++)
             if (rx->pbufs[i])
-                posted++;
+                posted_p[posted++] = rx->pbufs[i];
         int live = pbufs_live;
-        if (timeout) {
+        if (mode) {
             g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_RX_QUEUE;
-            g_pfn_hold = -1;
+            g_pfn_hold = mode == 1 ? -1 : 1;
         }
         reset_logged(a);
+        int ack = ev_first(EV_PFN_ACK, false, 0);
         reset_knobs_clear();
         g_adminq_noanswer_op = 0;
         CHECK(posted > 0, "RX buffers were posted (%d)", posted);
-        if (timeout) {
+        if (mode == 1) {
             CHECK(gve_dead(a), "the adapter is dead");
             CHECK(pbufs_live >= live, "%d RX buffers posted to a device that "
                   "never let go were freed", live - pbufs_live);
+        } else if (mode == 2) {
+            int bad = 0, f;
+            for (int i = 0; i < posted; i++)
+                if (ev_pbuf_frees(posted_p[i], &f) != 1 || f < ack)
+                    bad++;
+            CHECK(ack >= 0 && bad == 0, "%d of %d posted RX buffers were not "
+                  "freed exactly once after the acknowledgement", bad, posted);
         } else {
             /* control: a healthy reset frees the old buffers (and posts as
              * many new ones) */
@@ -6630,28 +6681,61 @@ static void scenario_reset_tx_pbufs_leak(void)
     int saved_tp = total_processors;
     static const u16 fm[] = { GVE_DEV_OPT_ID_GQI_RDA, GVE_DEV_OPT_ID_DQO_RDA };
     for (int f = 0; f < 2; f++) {
-        for (int timeout = 0; timeout < 2; timeout++) {
+        for (int mode = 0; mode < 3; mode++) {
             gve a = bring_up_rec(fm[f], 1);
             struct pbuf *p = make_pkt(100);
             a->ndev.n.linkoutput(&a->ndev.n, p);
             CHECK(p->ref == 2, "fmt %d: the driver holds a reference to the "
                   "packet in flight (%d)", f, p->ref);
-            if (timeout) {
+            if (mode) {
                 g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_TX_QUEUE;
-                g_pfn_hold = -1;
+                g_pfn_hold = mode == 1 ? -1 : 1;
             }
             reset_logged(a);
+            int ack = ev_first(EV_PFN_ACK, false, 0);
+            int first;
+            int nfree = ev_pbuf_frees(p, &first);
             reset_knobs_clear();
             g_adminq_noanswer_op = 0;
-            if (timeout)
+            if (mode == 1)
                 CHECK(p->ref == 2 && gve_dead(a), "fmt %d: a packet the "
                       "device may still read was freed (ref %d)", f, p->ref);
+            else if (mode == 2)
+                CHECK(p->ref == 1 && nfree == 1 && ack >= 0 && first > ack,
+                      "fmt %d: the packet was not freed exactly once after "
+                      "the acknowledgement (ref %d, frees %d, first %d, ack "
+                      "%d)", f, p->ref, nfree, first, ack);
             else
                 CHECK(p->ref == 1, "fmt %d: a healthy reset releases the "
                       "driver's reference (ref %d)", f, p->ref);
         }
     }
     total_processors = saved_tp;
+}
+
+/* Scenario 100: the admin command wait budget is about 10 s: a command the
+ * device answers after more than the old 0.3 s (64 polls) but within the
+ * budget succeeds; one answered later than the budget times out after
+ * exactly GVE_ADMINQ_MAX_POLLS delays. */
+static void scenario_adminq_wait_budget(void)
+{
+    rprintf("scenario_adminq_wait_budget\n");
+    gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    g_delays = 0;
+    g_answer_after = 100;
+    boolean ok = gve_verify_driver_compatibility(a);
+    int used = g_delays;
+    reset_knobs_clear();
+    CHECK(ok && a->adminq_running, "a command answered after 100 polls "
+          "(about 0.5 s) succeeds (ok %d, delays %d)", (int)ok, used);
+    g_delays = 0;
+    g_answer_after = 3000;
+    ok = gve_verify_driver_compatibility(a);
+    used = g_delays;
+    reset_knobs_clear();
+    CHECK(!ok && !a->adminq_running, "a command answered after 3000 polls "
+          "times out");
+    CHECK(used == 2000, "the wait is 2000 polls (%d delays)", used);
 }
 
 /* Scenario 98: a command times out during the first bring-up (gve_setup):
@@ -6956,6 +7040,7 @@ int main(int argc, char **argv)
         S(scenario_reset_tx_pbufs_leak),
         S(scenario_setup_timeout),
         S(scenario_probe_timeout),
+        S(scenario_adminq_wait_budget),
         S(scenario_reset_status_recheck),
         S(scenario_probe_adminq_alloc_fail),
         S(scenario_watchdog_stopped_dqo),

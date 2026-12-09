@@ -116,6 +116,9 @@
  * On timeout, gve_adminq_wait sets adminq_running = false. */
 #define GVE_ADMINQ_MIN_POLL_US  100
 #define GVE_ADMINQ_MAX_POLL_US  5000
+/* Polls per command: the backoff reaches the 5 ms cap after about 12 ms, so
+ * 2000 polls wait about 10 s in total (the old 64 polls were about 0.3 s). */
+#define GVE_ADMINQ_MAX_POLLS    2000
 
 /* ------------------------------------------------------------------ */
 /* Admin queue opcodes and structs                                      */
@@ -961,6 +964,7 @@ static inline boolean gve_dma_deferring(gve adapter)
     return adapter->dma_defer && !adapter->adminq_running;
 }
 void    gve_dma_free(gve adapter, void *p, bytes size);
+void    gve_dma_defer_pbufs(gve adapter, struct pbuf **pbufs, u32 n);
 void    gve_dma_deferred_done(gve adapter, boolean released);
 boolean gve_adminq_setup(gve adapter);
 boolean gve_adminq_release(gve adapter);
