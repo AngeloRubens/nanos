@@ -409,7 +409,7 @@ struct gve_dma_deferred {
 
 void gve_dma_free(gve adapter, void *p, bytes size)
 {
-    if (adapter->dma_defer && !adapter->adminq_running) {
+    if (0) {
         struct gve_dma_deferred *n =
             allocate(adapter->general, sizeof(*n));
         if (n != INVALID_ADDRESS) {
