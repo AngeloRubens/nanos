@@ -77,16 +77,16 @@ N23 failed gve_setup keeps the software TX rings|gve_main.c|s/^        gve_free_
 N24 reset end does not kick queues holding packets|gve_main.c|s/if (!queue_empty(adapter->tx_dqo\[i\].br))/if (0)/;;s/} else if (!queue_empty(adapter->tx\[i\].br)) {/} else if (0) {/|scenario_r7_send_in_reset_window
 N25 admin queue page freed without waiting for ADMINQ_PFN to read 0|gve_adminq.c|s/if (be32toh(pfn) == 0) {/if (1) {/|scenario_adminq_release_stuck
 N26 probe failure path does not release the admin queue|gve_main.c|s/^    gve_adminq_release(adapter);$/    (void)0;/|scenario_cmd_failures
-N27 reset skips the release and reuses the old admin queue page|gve_main.c|s/if (!gve_adminq_release(adapter)) {/if (0) {/;;/^closure_func_basic(thunk, void, gve_reset)/,/^  done:/s/if (!gve_adminq_setup(adapter)) {/if (0) {/|scenario_reset_adminq_fresh
+N27 reset skips the release and reuses the old admin queue page|gve_main.c|s/boolean released = gve_adminq_release(adapter);/boolean released = true;/;;/^closure_func_basic(thunk, void, gve_reset)/,/^  done:/s/if (!gve_adminq_setup(adapter)) {/if (0) {/|scenario_reset_adminq_fresh
 N28 release frees the page before waiting for the read-back 0|gve_adminq.c|s/^    pci_bar_write_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN, 0);$/&\n    deallocate(adapter->contiguous, adapter->adminq, PAGESIZE);/|scenario_reset_adminq_fresh,scenario_adminq_release_stuck
 N29 new admin queue registered without resetting the command head|gve_adminq.c|s/^    adapter->adminq_head = 0;$/    (void)0;/|scenario_reset_adminq_fresh
 N30 failed reset does not release the new admin queue|gve_main.c|/^  err_release:/,/^  done:/s/gve_adminq_release(adapter);/(void)0;/|scenario_reset_adminq_failures
-N31 reset carries on after the device did not release the old queue|gve_main.c|s/if (!gve_adminq_release(adapter)) {/if (!gve_adminq_release(adapter) \&\& 0) {/|scenario_reset_adminq_release_stuck
+N31 reset carries on after the device did not release the old queue|gve_main.c|s/boolean released = gve_adminq_release(adapter);/boolean released = (gve_adminq_release(adapter), true);/|scenario_reset_adminq_release_stuck
 N32 failed reset writes PFN 0 for the new admin queue but never frees its page|gve_main.c|/^  err_release:/,/^  done:/s/gve_adminq_release(adapter);/pci_bar_write_4(\&adapter->reg_bar, GVE_REG_ADMINQ_PFN, 0); adapter->adminq = NULL;/|scenario_reset_adminq_failures
 N33 reset teardown frees device memory although a destroy command timed out|gve_adminq.c|s/if (adapter->dma_defer \&\& !adapter->adminq_running) {/if (0) {/|scenario_reset_destroy_timeout
 N34 a reset request raised during the reset is not looked at again|gve_main.c|s/^    if (pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&$/    if (0 \&\& pci_bar_read_4(\&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&/|scenario_reset_status_recheck
 N35 chained resets are not bounded tightly (limit 3 -> 50)|gve_priv.h|s/#define GVE_RESET_RECHECK_MAX   3/#define GVE_RESET_RECHECK_MAX   50/|scenario_reset_status_recheck
-N36 reset on a dead adapter goes ahead and uses the leaked admin queue|gve_main.c|s/boolean dead = atomic_test_and_set_bit(&adapter->flags,/boolean dead = 0 \&\& atomic_test_and_set_bit(\&adapter->flags,/|scenario_reset_adminq_release_stuck
+N36 reset on a dead adapter goes ahead and uses the leaked admin queue|gve_main.c|s/boolean dead = atomic_test_and_set_bit(&adapter->flags,/boolean dead = 0 \&\& atomic_test_and_set_bit(\&adapter->flags,/|scenario_reset_on_dead_adapter
 N37 failed admin queue allocation in gve_init leaves the register BAR mapped|gve_main.c|/if (!gve_adminq_setup(adapter)) {/,/}/{/pci_bar_deinit(&adapter->reg_bar)/d}|scenario_probe_adminq_alloc_fail
 "
 

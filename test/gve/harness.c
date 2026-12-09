@@ -6188,16 +6188,34 @@ static void scenario_reset_adminq_release_stuck(void)
           "nothing was freed after the PFN-0 write that was not acknowledged "
           "(%d)", ev_count_range(EV_FREE, iz, -1));
 
-    /* A second reset on the dead adapter (it still holds the leaked page):
-     * nothing may be issued, registered or freed. */
+    total_processors = saved_tp;
+}
+
+/* Scenario 95: a reset that finds the adapter dead (an earlier reset failed
+ * and left RESETTING and ONGOING_RESET set, with the admin queue leaked or
+ * released) must not issue a command, register a page, free memory or touch
+ * the queues. */
+static void scenario_reset_on_dead_adapter(void)
+{
+    rprintf("scenario_reset_on_dead_adapter\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    struct gve_adminq_command *page = a->adminq;
+    a->contiguous = record_heap();
+    g_rec_nofree = true;
+    atomic_test_and_set_bit(&a->flags, GVE_FLAG_RESETTING);
+    atomic_test_and_set_bit(&a->flags, GVE_FLAG_ONGOING_RESET);
+    atomic_clear_bit(&a->flags, GVE_FLAG_DEVICE_RUNNING);
     g_nev = 0;
     g_ev_on = true;
     apply((thunk)&a->reset_handler);
     g_ev_on = false;
-    CHECK(g_nev == 0, "a reset on a dead adapter touched the device or the "
-          "heap (%d events)", g_nev);
-    CHECK(gve_dead(a) && a->adminq == old,
-          "the dead adapter is unchanged by a second reset");
+    int nev = g_nev;
+    reset_knobs_clear();
+    CHECK(nev == 0, "a reset on a dead adapter touched the device or the "
+          "heap (%d events)", nev);
+    CHECK(gve_dead(a) && a->adminq == page && a->tx_dqo[0].compl != NULL,
+          "the dead adapter is unchanged by the reset");
     total_processors = saved_tp;
 }
 
@@ -6529,6 +6547,7 @@ int main(int argc, char **argv)
         S(scenario_reset_adminq_fresh),
         S(scenario_reset_adminq_release_stuck),
         S(scenario_reset_adminq_failures),
+        S(scenario_reset_on_dead_adapter),
         S(scenario_reset_destroy_timeout),
         S(scenario_reset_status_recheck),
         S(scenario_probe_adminq_alloc_fail),
