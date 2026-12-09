@@ -2149,6 +2149,13 @@ static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
         return err;               /* lwIP doesn't care */
     }
 
+    if (queue_full(s->incoming)) {
+        /* Do not allocate a socket that nobody will ever release: lwIP aborts the connection. */
+        msg_err("%s queue overrun", func_ss);
+        err = ERR_BUF;
+        goto unlock_out;
+    }
+
     netsock sn;
     int rv = allocate_sock(s->p, s->sock.domain, SOCK_STREAM, 0, false, &sn);
     if (rv < 0) {

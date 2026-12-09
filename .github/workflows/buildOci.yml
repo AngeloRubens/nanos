@@ -2,7 +2,7 @@ name: build OCI kernel (arm64)
 
 on:
   push:
-    branches: [ci/q-base, ci/q-2192]
+    branches: [ci/q-base, ci/q-2192, ci/q-lf]
   workflow_dispatch:
 
 jobs:
