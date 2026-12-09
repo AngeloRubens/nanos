@@ -199,6 +199,10 @@ static netsock get_netsock(struct sock *sock)
     return (netsock)sock;
 }
 
+static struct {
+    u64 enq_ok, overrun, bh_calls, bh_ok, bh_dead, bh_block, last, a4, ev;
+} accdiag;
+
 static u32 netsock_events_locked(netsock s)
 {
     boolean in = !queue_empty(s->incoming);
@@ -273,6 +277,8 @@ static err_t get_and_clear_lwip_error(netsock s)
 static void netsock_notify_events(netsock s)
 {
     u32 events = netsock_events_locked(s);
+    if (s->info.tcp.state == TCP_SOCK_LISTENING && (events & EPOLLIN))
+        accdiag.ev++;
     netsock_unlock(s);
     notify_dispatch(s->sock.f.ns, events);
 }
@@ -2135,20 +2141,16 @@ sysreturn recvmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int fl
     return thread_maybe_sleep_uninterruptible(t);
 }
 
-static struct {
-    u64 enq_ok, overrun, bh_calls, bh_ok, bh_dead, bh_block, last;
-} accdiag;
-
 static void accdiag_report(netsock s, int who)
 {
     u64 t = nsec_from_timestamp(uptime());
     if (t - accdiag.last < 1000000000ull)
         return;
     accdiag.last = t;
-    rprintf("ACCDIAG %d qlen %d pend %d enq %ld over %ld bh %ld ok %ld dead %ld blk %ld\n", who,
+    rprintf("ACCDIAG %d qlen %d pend %d enq %ld over %ld bh %ld ok %ld dead %ld blk %ld a4 %ld ev %ld\n", who,
             (int)queue_length(s->incoming), (int)((struct tcp_pcb_listen *)s->info.tcp.lw)->accepts_pending,
             accdiag.enq_ok, accdiag.overrun, accdiag.bh_calls, accdiag.bh_ok, accdiag.bh_dead,
-            accdiag.bh_block);
+            accdiag.bh_block, accdiag.a4, accdiag.ev);
 }
 
 static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
@@ -2361,6 +2363,7 @@ static sysreturn netsock_accept4(struct sock *sock, struct sockaddr *addr,
 {
     netsock s = (netsock) sock;
     sysreturn rv;
+    accdiag.a4++;
     if (sock->type != SOCK_STREAM) {
         rv = -EOPNOTSUPP;
         goto out;
