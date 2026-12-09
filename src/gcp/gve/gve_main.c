@@ -910,7 +910,7 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
      * failed setup is final (nothing retries it), so every failure path ends
      * by releasing the admin queue (err_adminq) and then frees what was
      * deferred. */
-    adapter->dma_defer = true;
+    adapter->dma_defer = false;
 
     /* The watchdog's one-bit-per-tag scratch bitmap, sized for the largest
      * ring the device offers (a ring-size backoff only makes rings smaller)
