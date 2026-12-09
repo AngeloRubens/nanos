@@ -241,18 +241,20 @@ closure_func_basic(thunk, void, gve_reset)
     }
     adapter->adminq_running = true;
 
-    /* If an admin command times out during the teardown, the device may
-     * still use the rings, page lists and counters: gve_dma_free keeps them
-     * until the admin queue is released below (and leaks them if the device
-     * never lets go). */
+    /* If an admin command times out, the device may still use the rings,
+     * page lists and counters it was given: until the admin queue is
+     * released, gve_dma_free records such memory instead of freeing it
+     * (dma_defer stays set to the last release of this reset, the rebuild
+     * included) and gve_dma_deferred_done frees it afterwards, or leaks it if
+     * the device never lets go. */
     adapter->dma_defer = true;
     gve_teardown_queues(adapter);
     gve_free_device_resources(adapter);
 
     /* The old admin queue is no longer needed: give it back.  On failure the
-     * page is leaked and no admin command may follow. */
+     * page is leaked and no admin command may follow.  What was deferred so
+     * far belongs to the old queue and is released with it. */
     boolean released = gve_adminq_release(adapter);
-    adapter->dma_defer = false;
     gve_dma_deferred_done(adapter, released);
     if (!released) {
         msg_err("GVE: reset: the device did not release the admin queue");
@@ -284,10 +286,13 @@ closure_func_basic(thunk, void, gve_reset)
     if (!gve_configure_rss(adapter))
         msg_err("GVE: reset: RSS configuration failed, using device default");
 
+    adapter->dma_defer = false;
+    gve_dma_deferred_done(adapter, true);   /* nothing is pending here */
     atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
     gve_netif_set_up(net_if, true);
     gve_turnup_irqs(adapter);
     rprintf("GVE: adapter reset complete\n");
+    boolean reset_again = false;
     {
         u32 status = pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS);
         /* Direct calls, as in probe: routing through the link task raced
@@ -315,23 +320,22 @@ closure_func_basic(thunk, void, gve_reset)
             async_apply((thunk)&adapter->tx[i].enqueue_task);
         }
     }
-    /* A link event that arrived after the status read above met this lock
-     * and left the work to the unlock. */
-    gve_global_unlock(adapter);
     /* A reset request the device raised while this reset ran was ignored by
      * the mgmt interrupt (DEVICE_RUNNING was clear, then RESETTING was still
      * set) and the status bit is all that is left of it: read it again now
-     * that RESETTING is clear (a later request triggers normally), and reset
-     * again if it is set, as Linux does after its reset.  Bounded: a device
-     * that keeps the bit set gets GVE_RESET_RECHECK_MAX chained resets, then
-     * the adapter stays up and the condition is reported; the count starts
-     * again after a reset that ends with the bit clear. */
+     * that RESETTING is clear (a later request triggers normally) and reset
+     * again if it is set.  Linux re-reads the status only when a later
+     * service task run is queued; this does it unconditionally.  Read and
+     * counted under global_lock; the reset itself is triggered after the
+     * unlock.  Bounded: a device that keeps the bit set gets
+     * GVE_RESET_RECHECK_MAX chained resets, then the adapter stays up and
+     * the condition is reported; the count starts again after a reset that
+     * ends with the bit clear. */
     if (pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS) &
         GVE_DEVICE_STATUS_RESET) {
         if (adapter->reset_recheck < GVE_RESET_RECHECK_MAX) {
             adapter->reset_recheck++;
-            msg_err("GVE: device requested a reset during the reset");
-            gve_trigger_reset(adapter);
+            reset_again = true;
         } else {
             msg_err("GVE: device still requests a reset after %d resets, "
                     "giving up", GVE_RESET_RECHECK_MAX);
@@ -339,15 +343,24 @@ closure_func_basic(thunk, void, gve_reset)
     } else {
         adapter->reset_recheck = 0;
     }
+    /* A link event that arrived after the status read above met this lock
+     * and left the work to the unlock. */
+    gve_global_unlock(adapter);
+    if (reset_again) {
+        msg_err("GVE: device requested a reset during the reset");
+        gve_trigger_reset(adapter);
+    }
     return;
 
   err_release:
     /* Failure after the new admin queue was registered: take it back the
      * safe way (leaked if the device does not acknowledge).  This is the
      * second release that may wait up to 10 s under global_lock (see the
-     * header comment). */
-    gve_adminq_release(adapter);
+     * header comment).  Everything deferred during the rebuild belongs to
+     * this queue and goes with its release. */
+    gve_dma_deferred_done(adapter, gve_adminq_release(adapter));
   done:
+    adapter->dma_defer = false;
     /* Failure: leave RESETTING and ONGOING_RESET set so the watchdog, the
      * RX service interrupt re-arm and further reset triggers all stay
      * inhibited — device resources are freed at this point and the adapter

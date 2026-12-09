@@ -173,7 +173,7 @@ boolean gve_verify_driver_compatibility(gve adapter)
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
     /* Freed right after the command, a timeout included, as Linux does (see
      * gve_adminq_release). */
-    deallocate(adapter->contiguous, info, PAGESIZE);
+    gve_dma_free(adapter, info, PAGESIZE);
     return success;
 }
 
@@ -330,7 +330,7 @@ boolean gve_describe_device(gve adapter)
     }
     /* Freed right after the command, a timeout included, as Linux does (see
      * gve_adminq_release). */
-    deallocate(adapter->contiguous, desc, PAGESIZE);
+    gve_dma_free(adapter, desc, PAGESIZE);
     return success;
 }
 
@@ -374,40 +374,48 @@ boolean gve_cfg_device_resources(gve adapter)
     if (success)
         return true;
 
-    deallocate(adapter->contiguous, adapter->irq_db_indices, irq_db_size);
+    gve_dma_free(adapter, adapter->irq_db_indices, irq_db_size);
     adapter->irq_db_indices = NULL;
   err_evt:
-    deallocate(adapter->contiguous, adapter->event_counters, evt_cnt_size);
+    gve_dma_free(adapter, adapter->event_counters, evt_cnt_size);
     adapter->event_counters = NULL;
     return false;
 }
 
 /*
  * gve_dma_free — free memory the device was given (queue resources, rings,
- * page lists, the interrupt doorbell array and the event counters) at
- * teardown.
+ * page lists, command buffers, the interrupt doorbell array and the event
+ * counters).
  *
- * Normally an immediate free.  During a reset (dma_defer), if an admin
- * command timed out, the device may still be reading or writing this memory
- * and nothing but the release of the admin queue (PFN 0, acknowledged)
- * stops it: the block is then kept on a list, linked through its own first
- * bytes, and gve_dma_deferred_done frees it after the release, or leaks it
- * if the device never lets go.  (Linux frees the rings only after the
- * device has been reset, for the same reason.)  A block too small to hold
- * the link is leaked.
+ * Normally an immediate free.  During a reset (dma_defer is set from the
+ * start of the reset to its last release of the admin queue, rebuild phase
+ * included) and while the admin queue is dead (an admin command timed out),
+ * the device may still be reading or writing this memory, and nothing but
+ * the release of the admin queue (PFN 0, acknowledged) stops it: the block
+ * is then recorded on a list and gve_dma_deferred_done frees it after that
+ * release, or leaks it if the device never lets go.  (Linux frees the rings
+ * only after the device has been reset, for the same reason.)
+ *
+ * The list is out of band: one node per block, allocated from the general
+ * heap.  The block itself is never written to (the device may be writing
+ * there) and a leaked block is never read.  If no node can be allocated the
+ * block is leaked.
  */
 struct gve_dma_deferred {
     struct gve_dma_deferred *next;
+    void *p;
     bytes size;
 };
 
 void gve_dma_free(gve adapter, void *p, bytes size)
 {
     if (adapter->dma_defer && !adapter->adminq_running) {
-        if (size >= sizeof(struct gve_dma_deferred)) {
-            struct gve_dma_deferred *n = p;
-            n->next = adapter->dma_deferred;
+        struct gve_dma_deferred *n =
+            allocate(adapter->general, sizeof(*n));
+        if (n != INVALID_ADDRESS) {
+            n->p = p;
             n->size = size;
+            n->next = adapter->dma_deferred;
             adapter->dma_deferred = n;
         }
         return;
@@ -415,6 +423,9 @@ void gve_dma_free(gve adapter, void *p, bytes size)
     deallocate(adapter->contiguous, p, size);
 }
 
+/* Free the recorded blocks after the admin queue was released (released is
+ * true), or leak them (the device never let go).  Only the nodes, which are
+ * ours alone, are walked and freed. */
 void gve_dma_deferred_done(gve adapter, boolean released)
 {
     struct gve_dma_deferred *n = adapter->dma_deferred;
@@ -422,7 +433,8 @@ void gve_dma_deferred_done(gve adapter, boolean released)
     while (n) {
         struct gve_dma_deferred *next = n->next;
         if (released)
-            deallocate(adapter->contiguous, n, n->size);
+            deallocate(adapter->contiguous, n->p, n->size);
+        deallocate(adapter->general, n, sizeof(*n));
         n = next;
     }
 }
@@ -461,7 +473,7 @@ boolean gve_get_ptype_map_dqo(gve adapter)
     cmd->get_ptype_map.ptype_map_addr =
         htobe64(physical_from_virtual(ptype_map));
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
-    deallocate(adapter->contiguous, ptype_map, PAGESIZE);
+    gve_dma_free(adapter, ptype_map, PAGESIZE);
     return success;
 }
 
@@ -503,7 +515,7 @@ boolean gve_configure_rss(gve adapter)
     cmd->configure_rss.hash_key_addr = htobe64(physical_from_virtual(key));
     cmd->configure_rss.hash_lut_addr = htobe64(physical_from_virtual(lut));
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
-    deallocate(adapter->contiguous, key, PAGESIZE);
+    gve_dma_free(adapter, key, PAGESIZE);
     return success;
 }
 
@@ -534,12 +546,12 @@ static void *gve_create_qpl(gve adapter, u16 num_pages, u32 id)
         htobe64(physical_from_virtual(page_list));
     cmd->register_page_list.page_size               = htobe64(PAGESIZE);
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
-    deallocate(adapter->contiguous, page_list,
+    gve_dma_free(adapter, page_list,
                num_pages * sizeof(*page_list));
     if (success)
         return qpl_base;
   error:
-    deallocate(adapter->contiguous, qpl_base, num_pages * PAGESIZE);
+    gve_dma_free(adapter, qpl_base, num_pages * PAGESIZE);
     return INVALID_ADDRESS;
 }
 
@@ -668,9 +680,9 @@ static boolean gve_create_tx_queue(gve adapter, gve_tx_queue tx,
     deallocate(adapter->general, tx->tx_timestamps,
                adapter->tx_desc_cnt * sizeof(*tx->tx_timestamps));
   err_after_q_res:
-    deallocate(adapter->contiguous, tx->q_res, sizeof(*tx->q_res));
+    gve_dma_free(adapter, tx->q_res, sizeof(*tx->q_res));
   err_after_desc:
-    deallocate(adapter->contiguous, tx->desc,
+    gve_dma_free(adapter, tx->desc,
                adapter->tx_desc_cnt * sizeof(*tx->desc));
   err_after_mode_alloc:
     if (rda) {
@@ -842,19 +854,19 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     return true;
 
   err_after_q_res:
-    deallocate(adapter->contiguous, rx->q_res, sizeof(*rx->q_res));
+    gve_dma_free(adapter, rx->q_res, sizeof(*rx->q_res));
   err_after_data:
-    deallocate(adapter->contiguous, rx->data,
+    gve_dma_free(adapter, rx->data,
                adapter->rx_data_slot_cnt * sizeof(*rx->data));
   err_after_desc:
-    deallocate(adapter->contiguous, rx->desc,
+    gve_dma_free(adapter, rx->desc,
                adapter->rx_desc_cnt * sizeof(*rx->desc));
   err_after_pbufs:
     deallocate(adapter->general, rx->pbufs,
                rx->qpl_count * sizeof(*rx->pbufs));
   err_after_qpl:
     if (rda)
-        deallocate(adapter->contiguous, rx->qpl_base,
+        gve_dma_free(adapter, rx->qpl_base,
                    num_pages * PAGESIZE);
     else
         gve_destroy_qpl(adapter, rx->qpl_base, num_pages, qpl_id);
@@ -1096,7 +1108,7 @@ static boolean gve_create_tx_queue_dqo(gve adapter,
     deallocate(adapter->general, tx->tx_timestamps,
                desc_cnt * sizeof(*tx->tx_timestamps));
   err_after_q_res:
-    deallocate(adapter->contiguous, tx->q_res, sizeof(*tx->q_res));
+    gve_dma_free(adapter, tx->q_res, sizeof(*tx->q_res));
   err_q_res:
     deallocate(adapter->general, tx->miss_times,
                desc_cnt * sizeof(*tx->miss_times));
@@ -1107,10 +1119,10 @@ static boolean gve_create_tx_queue_dqo(gve adapter,
     deallocate(adapter->general, tx->pending,
                desc_cnt * sizeof(*tx->pending));
   err_pending:
-    deallocate(adapter->contiguous, tx->compl,
+    gve_dma_free(adapter, tx->compl,
                desc_cnt * sizeof(*tx->compl));
   err_compl:
-    deallocate(adapter->contiguous, tx->desc,
+    gve_dma_free(adapter, tx->desc,
                desc_cnt * sizeof(*tx->desc));
     return false;
 }
@@ -1289,12 +1301,12 @@ static boolean gve_create_rx_queue_dqo(gve adapter,
     if (adapter->dqo_qpl)
         gve_destroy_qpl(adapter, rx->qpl_base, qpl_pages, nq + index);
   err_qpl:
-    deallocate(adapter->contiguous, rx->q_res, sizeof(*rx->q_res));
+    gve_dma_free(adapter, rx->q_res, sizeof(*rx->q_res));
   err_q_res:
-    deallocate(adapter->contiguous, rx->compl_ring,
+    gve_dma_free(adapter, rx->compl_ring,
                num_bufs * sizeof(*rx->compl_ring));
   err_compl_ring:
-    deallocate(adapter->contiguous, rx->buf_ring,
+    gve_dma_free(adapter, rx->buf_ring,
                num_bufs * sizeof(*rx->buf_ring));
   err_buf_ring:
     deallocate(adapter->general, rx->free_ids,
@@ -1486,6 +1498,13 @@ boolean gve_setup_queues(gve adapter)
     for (;;) {
         if (gve_try_setup_queues(adapter))
             return true;
+
+        /* A timed-out admin command is not a memory shortage: a smaller
+         * ring would not help and every further command fails at once. */
+        if (!adapter->adminq_running) {
+            msg_err("GVE: queue setup failed on a dead admin queue");
+            return false;
+        }
 
         if (adapter->tx_desc_cnt <= GVE_MIN_RING_SIZE ||
             adapter->rx_desc_cnt <= GVE_MIN_RING_SIZE) {

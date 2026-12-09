@@ -191,7 +191,7 @@ static heap count_heap(void)
  * heap append, in order, every ADMINQ_PFN write, the first read of 0 that
  * acknowledges a release, every doorbell and every page-sized free, so a
  * scenario can assert the ORDER of a reset's steps. */
-enum { EV_PFN_W, EV_PFN_ACK, EV_DB, EV_FREE };
+enum { EV_PFN_W, EV_PFN_ACK, EV_DB, EV_FREE, EV_STALL };
 #define EV_MAX 512
 static struct { int type; u64 val; } g_ev[EV_MAX];
 static int g_nev;
@@ -214,7 +214,13 @@ static boolean g_rec_fail_page;   /* the next page-sized allocation fails */
 /* tag: snapshot of g_rec_tag when the range was freed, so a scenario can
  * record WHEN a free happened relative to something another thread was doing
  * (the concurrency scenarios set it to "the service is inside the stack"). */
-static struct { u64 addr; bytes len; int tag; } g_rec_frees[REC_MAX_FREES];
+/* ev: index in the event log at the time of the free (-1: log off) */
+static struct { u64 addr; bytes len; int tag; int ev; } g_rec_frees[REC_MAX_FREES];
+/* every allocation the recording heap served, with the event log index at
+ * the time (-1: log off) */
+#define REC_MAX_ALLOCS 4096
+static struct { u64 addr; bytes len; int ev; } g_rec_allocs[REC_MAX_ALLOCS];
+static int g_rec_nallocs;
 static int g_rec_nfrees;
 static int g_rec_tag;
 static u64 rechp_alloc(struct heap *h, bytes b)
@@ -225,6 +231,12 @@ static u64 rechp_alloc(struct heap *h, bytes b)
     }
     HEAP_LOCK();
     u64 a = gh->alloc(gh, b);
+    if (a != INVALID_PHYSICAL && g_rec_nallocs < REC_MAX_ALLOCS) {
+        g_rec_allocs[g_rec_nallocs].addr = a;
+        g_rec_allocs[g_rec_nallocs].len = b;
+        g_rec_allocs[g_rec_nallocs].ev = g_ev_on ? g_nev : -1;
+        g_rec_nallocs++;
+    }
     HEAP_UNLOCK();
     return a;
 }
@@ -235,6 +247,7 @@ static void rechp_dealloc(struct heap *h, u64 a, bytes b)
         g_rec_frees[g_rec_nfrees].addr = a;
         g_rec_frees[g_rec_nfrees].len  = b;
         g_rec_frees[g_rec_nfrees].tag  = __atomic_load_n(&g_rec_tag, __ATOMIC_SEQ_CST);
+        g_rec_frees[g_rec_nfrees].ev   = g_ev_on ? g_nev : -1;
         g_rec_nfrees++;
     }
     ev_log(EV_FREE, a);
@@ -561,6 +574,10 @@ static u32  g_dev_cons;                /* the device's own consumer index: the
                                         * next command slot it will read */
 static u32  g_adminq_noanswer_op;      /* opcode the device never answers (0 =
                                         * none): it stalls on that command */
+static boolean g_stalled;              /* a stall was logged since the last
+                                        * registration */
+static boolean g_pfn0_stomp;           /* a PFN-0 write: the device scribbles
+                                        * over every block it may still own */
 static boolean g_fail_page_after_ack;  /* arm: after the next PFN-0
                                         * acknowledgement the record heap
                                         * fails one page-sized allocation */
@@ -868,6 +885,25 @@ u32 pci_bar_read_4(struct pci_bar *b, u64 offset)
     return 0;   /* doorbell BAR */
 }
 
+/* The device still owns every block the driver has not freed: it writes
+ * into the first bytes of each (the memory is valid, the recording heap
+ * never hands it back). */
+static boolean rec_block_freed(u64 addr, bytes len)
+{
+    for (int j = 0; j < g_rec_nfrees; j++)
+        if (g_rec_frees[j].addr == addr && g_rec_frees[j].len == len)
+            return true;
+    return false;
+}
+static void stomp_live_blocks(void)
+{
+    for (int i = 0; i < g_rec_nallocs; i++)
+        if (!rec_block_freed(g_rec_allocs[i].addr, g_rec_allocs[i].len))
+            for (bytes k = 0; k < MIN(g_rec_allocs[i].len, 64); k++)
+                ((volatile u8 *)pointer_from_u64(g_rec_allocs[i].addr))[k] =
+                    0x41;
+}
+
 void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
 {
     if (b == g_dead_bar)
@@ -890,6 +926,11 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
                     struct gve_adminq_command *c =
                         &g_adminq[g_dev_cons & g_adminq_mask];
                     u32 op = be32toh(c->opcode);
+                    if (g_adminq_noanswer_op && op == g_adminq_noanswer_op &&
+                        !g_stalled) {
+                        g_stalled = true;
+                        ev_log(EV_STALL, op);
+                    }
                     if (op == 0 || (g_adminq_noanswer_op &&
                                     op == g_adminq_noanswer_op))
                         break;
@@ -901,6 +942,8 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
         } else if (offset == GVE_REG_ADMINQ_PFN) {
             g_adminq_pfn_writes++;
             ev_log(EV_PFN_W, val);
+            if (val == 0 && g_pfn0_stomp)
+                stomp_live_blocks();
             if (val == 0 && g_pfn_hold != 0) {
                 g_pfn_zero_pending = true;
             } else {
@@ -913,6 +956,7 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
                     gve adapter = (gve)((u8 *)g_reg_bar - offsetof(gve, reg_bar));
                     g_adminq = adapter->adminq;
                     g_evt_cnt = 0; g_dev_cons = 0;
+                    g_stalled = false;
                     if (g_pfn_hold_on_reg)
                         g_pfn_hold = g_pfn_hold_on_reg;
                 }
@@ -6092,7 +6136,6 @@ static void reset_knobs_clear(void)
 static void reset_logged(gve a)
 {
     g_nev = 0;
-    g_rec_nfrees = 0;
     g_ev_on = true;
     gve_trigger_reset(a);
     g_ev_on = false;
@@ -6306,40 +6349,162 @@ static void scenario_reset_adminq_failures(void)
     total_processors = saved_tp;
 }
 
+/* Bring an adapter up with the recording DMA heap installed from the start,
+ * so every block the driver gets is on the allocation log. */
+static gve bring_up_rec(u16 opt, int ncpu)
+{
+    g_rec_nofree = true;
+    g_rec_nfrees = 0;
+    g_rec_nallocs = 0;
+    g_nev = 0;
+    g_contig_override = record_heap();
+    gve a = bring_up(opt, ncpu);
+    g_contig_override = NULL;
+    a->contiguous = record_heap();
+    return a;
+}
+
+/* After a reset in which a stall was logged: every block the driver held
+ * when the device stalled (allocated, not yet freed) belongs to a device that
+ * may still use it.  It must not be freed before the PFN-0 write is
+ * acknowledged; once acknowledged it is freed exactly once, with its
+ * original size, after the acknowledgement; if the device never lets go it is
+ * never freed.  Blocks freed before the stall (command buffers whose command
+ * finished) are not constrained.  No block is ever freed twice. */
+static void check_deferred_blocks(int fmt, u32 op, int stuck)
+{
+    boolean acked = !stuck;
+    int stall = ev_first(EV_STALL, false, 0);
+    int ack = -1;
+    for (int i = 0; i < g_nev; i++)
+        if (g_ev[i].type == EV_PFN_ACK)
+            ack = i;
+    CHECK(stall >= 0, "fmt %d op %u stuck %d: the device stalled", fmt, op, stuck);
+    CHECK(!acked || ack > stall, "fmt %d op %u stuck %d: the last release was acknowledged "
+          "after the stall", fmt, op, stuck);
+    int nlive = 0, bad = 0;
+    for (int i = 0; i < g_rec_nallocs; i++) {
+        /* only what the driver held when the device stalled */
+        if (g_rec_allocs[i].ev > stall)
+            continue;
+        u64 addr = g_rec_allocs[i].addr;
+        bytes len = g_rec_allocs[i].len;
+        int nf = 0, first = -1;
+        for (int j = 0; j < g_rec_nfrees; j++) {
+            if (g_rec_frees[j].addr != addr)
+                continue;
+            if (g_rec_frees[j].len != len) {
+                bad++;
+                continue;
+            }
+            nf++;
+            if (nf == 1)
+                first = g_rec_frees[j].ev;
+        }
+        if (nf > 1) {
+            bad++;
+            continue;
+        }
+        if (nf == 1 && first <= stall)
+            continue;                    /* finished before the stall */
+        nlive++;
+        if (acked ? (nf != 1 || first < ack) : nf != 0)
+            bad++;
+    }
+    int garbage = 0;
+    for (int j = 0; j < g_rec_nfrees; j++)
+        if (g_rec_frees[j].addr >> 32 == 0x41414141)
+            garbage++;
+    CHECK(garbage == 0, "fmt %d op %u stuck %d: an address read from device-written memory was "
+          "freed (%d)", fmt, op, stuck, garbage);
+    CHECK(nlive > 0, "fmt %d op %u stuck %d: blocks were held at the stall", fmt, op, stuck);
+    CHECK(bad == 0, "fmt %d op %u stuck %d: %d blocks were freed early, twice, with another "
+          "size, or not after the acknowledgement (acked %d)", fmt, op, stuck, bad,
+          (int)acked);
+}
+
+static const u16 g_reset_formats[] = {
+    0, GVE_DEV_OPT_ID_GQI_RDA, GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_DQO_QPL
+};
+
 /* Scenario 92: an admin command times out during the reset teardown: the
- * device may still use the rings, page lists and counters, so none of that
- * memory may be freed before the PFN-0 write (and its acknowledgement); it
- * is freed afterwards.  A stuck release leaks it. */
+ * device may still use the rings, page lists and counters, and scribbles
+ * over them until the PFN-0 write is acknowledged.  Nothing may be freed
+ * before the acknowledgement, everything is freed exactly once after it
+ * (a stuck release leaks it), for every queue format. */
 static void scenario_reset_destroy_timeout(void)
 {
     rprintf("scenario_reset_destroy_timeout\n");
     int saved_tp = total_processors;
-    for (int stuck = 0; stuck < 2; stuck++) {
-        gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
-        a->contiguous = record_heap();
-        g_rec_nofree = true;
-        g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_RX_QUEUE;
-        g_pfn_hold = stuck ? -1 : 0;
-        reset_logged(a);
-        reset_knobs_clear();
-        g_adminq_noanswer_op = 0;
-        int iz = ev_first(EV_PFN_W, false, 0);
-        CHECK(iz >= 0, "stuck %d: the reset released the admin queue", stuck);
-        CHECK(iz >= 0 && ev_count_range(EV_FREE, 0, iz) == 0,
-              "stuck %d: device memory freed before the release (%d frees)",
-              stuck, ev_count_range(EV_FREE, 0, iz));
-        if (stuck) {
-            CHECK(ev_count_range(EV_FREE, iz, -1) == 0,
-                  "stuck: the memory the device may still use was freed "
-                  "(%d)", ev_count_range(EV_FREE, iz, -1));
-            CHECK(gve_dead(a), "stuck: the adapter is dead");
-        } else {
-            CHECK(ev_count_range(EV_FREE, iz, -1) >= 3,
-                  "the deferred memory was freed after the release (%d)",
-                  ev_count_range(EV_FREE, iz, -1));
-            CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING) &&
-                  a->tx_dqo[0].compl != NULL,
-                  "the adapter works after the reset");
+    for (unsigned f = 0; f < sizeof(g_reset_formats) / sizeof(g_reset_formats[0]); f++) {
+        for (int stuck = 0; stuck < 2; stuck++) {
+            gve a = bring_up_rec(g_reset_formats[f], 1);
+            g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_RX_QUEUE;
+            g_pfn_hold = stuck ? -1 : 1;
+            g_pfn0_stomp = true;
+            reset_logged(a);
+            g_pfn0_stomp = false;
+            reset_knobs_clear();
+            g_adminq_noanswer_op = 0;
+            check_deferred_blocks((int)f, GVE_ADMINQ_DESTROY_RX_QUEUE, stuck);
+            if (stuck)
+                CHECK(gve_dead(a), "format %u: the adapter is dead", f);
+            else
+                CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+                      "format %u: the adapter works after the reset", f);
+        }
+    }
+    total_processors = saved_tp;
+}
+
+/* Scenario 92b: an admin command times out while the reset rebuilds the
+ * queues: what the device was given since the new registration is kept until
+ * the second release of the admin queue, for every format and for each of the
+ * commands (ptype map: DQO only). */
+static void scenario_reset_rebuild_timeout(void)
+{
+    rprintf("scenario_reset_rebuild_timeout\n");
+    int saved_tp = total_processors;
+    static const u32 ops[] = {
+        GVE_ADMINQ_CREATE_RX_QUEUE, GVE_ADMINQ_CREATE_TX_QUEUE,
+        GVE_ADMINQ_GET_PTYPE_MAP, GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES,
+    };
+    for (unsigned f = 0; f < sizeof(g_reset_formats) / sizeof(g_reset_formats[0]); f++) {
+        for (unsigned k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
+            if (ops[k] == GVE_ADMINQ_GET_PTYPE_MAP &&
+                g_reset_formats[f] != GVE_DEV_OPT_ID_DQO_RDA &&
+                g_reset_formats[f] != GVE_DEV_OPT_ID_DQO_QPL)
+                continue;
+            for (int stuck = 0; stuck < 2; stuck++) {
+                gve a = bring_up_rec(g_reset_formats[f], 1);
+                g_adminq_noanswer_op = ops[k];
+                g_pfn_hold = 1;
+                g_pfn_hold_on_reg = stuck ? -1 : 1;
+                g_pfn0_stomp = true;
+                reset_logged(a);
+                g_pfn0_stomp = false;
+                reset_knobs_clear();
+                g_adminq_noanswer_op = 0;
+                CHECK(gve_dead(a), "format %u op %u stuck %d: the adapter is "
+                      "dead", f, ops[k], stuck);
+                int iz = ev_first(EV_PFN_W, false, 0);
+                int inw = ev_first(EV_PFN_W, true, iz);
+                int iz2 = ev_first(EV_PFN_W, false, inw);
+                CHECK(iz >= 0 && inw > iz && iz2 > inw,
+                      "format %u op %u: release, registration, second "
+                      "release (%d %d %d)", f, ops[k], iz, inw, iz2);
+                int st = ev_first(EV_STALL, false, 0);
+                CHECK(st > inw && st < iz2, "format %u op %u: the stall is in "
+                      "the rebuild", f, ops[k]);
+                check_deferred_blocks((int)f, ops[k], stuck);
+                int retried = 0;
+                for (int i = 0; i < g_rec_nallocs; i++)
+                    if (g_rec_allocs[i].ev > st)
+                        retried++;
+                CHECK(retried == 0, "format %u op %u stuck %d: %d allocations "
+                      "after the stall (the queue setup retried on a dead "
+                      "admin queue)", f, ops[k], stuck, retried);
+            }
         }
     }
     total_processors = saved_tp;
@@ -6549,6 +6714,7 @@ int main(int argc, char **argv)
         S(scenario_reset_adminq_failures),
         S(scenario_reset_on_dead_adapter),
         S(scenario_reset_destroy_timeout),
+        S(scenario_reset_rebuild_timeout),
         S(scenario_reset_status_recheck),
         S(scenario_probe_adminq_alloc_fail),
         S(scenario_watchdog_stopped_dqo),

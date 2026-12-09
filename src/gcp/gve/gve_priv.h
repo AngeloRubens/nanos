@@ -949,7 +949,9 @@ void    gve_free_tx_rings(gve adapter);
 /* gve_adminq.c */
 /* A device that keeps the RESET status bit set gets at most this many
  * chained resets, then the adapter is left running and the condition is
- * reported. */
+ * reported.  After that, a device that keeps the bit set turns every later
+ * mgmt interrupt into a full reset; the link task is never queued for it,
+ * the end of each reset reads the link directly. */
 #define GVE_RESET_RECHECK_MAX   3
 void    gve_dma_free(gve adapter, void *p, bytes size);
 void    gve_dma_deferred_done(gve adapter, boolean released);

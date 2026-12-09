@@ -86,8 +86,11 @@ N32 failed reset writes PFN 0 for the new admin queue but never frees its page|g
 N33 reset teardown frees device memory although a destroy command timed out|gve_adminq.c|s/if (adapter->dma_defer \&\& !adapter->adminq_running) {/if (0) {/|scenario_reset_destroy_timeout
 N34 a reset request raised during the reset is not looked at again|gve_main.c|s/^    if (pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&$/    if (0 \&\& pci_bar_read_4(\&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&/|scenario_reset_status_recheck
 N35 chained resets are not bounded tightly (limit 3 -> 50)|gve_priv.h|s/#define GVE_RESET_RECHECK_MAX   3/#define GVE_RESET_RECHECK_MAX   50/|scenario_reset_status_recheck
-N36 reset on a dead adapter goes ahead and uses the leaked admin queue|gve_main.c|s/boolean dead = atomic_test_and_set_bit(&adapter->flags,/boolean dead = 0 \&\& atomic_test_and_set_bit(\&adapter->flags,/|scenario_reset_on_dead_adapter
+N36 reset on a dead adapter goes ahead and uses the leaked admin queue|gve_main.c|/boolean dead = /{n;s/GVE_FLAG_ONGOING_RESET);/GVE_FLAG_ONGOING_RESET) \&\& 0;/}|scenario_reset_on_dead_adapter
 N37 failed admin queue allocation in gve_init leaves the register BAR mapped|gve_main.c|/if (!gve_adminq_setup(adapter)) {/,/}/{/pci_bar_deinit(&adapter->reg_bar)/d}|scenario_probe_adminq_alloc_fail
+N38 deferred device memory is leaked instead of freed after the release|gve_adminq.c|s/^        if (released)$/        if (0)/|scenario_reset_destroy_timeout
+N39 deferral ends after the old release, the rebuild frees at once|gve_main.c|s/^    gve_dma_deferred_done(adapter, released);$/&\n    adapter->dma_defer = false;/|scenario_reset_rebuild_timeout
+N40 queue setup retries at smaller sizes on a dead admin queue|gve_adminq.c|s/if (!adapter->adminq_running) {/if (0) {/|scenario_reset_rebuild_timeout
 "
 
 T=${MUTANT_TIMEOUT:-120}
