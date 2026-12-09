@@ -862,7 +862,7 @@ static boolean gve_init(gve adapter)
     }
     /* A command that times out during probe leaves its buffers with the
      * device until the admin queue is released (err1 below). */
-    adapter->dma_defer = true;
+    adapter->dma_defer = false;
 
     /* Identify the driver to the device before describe (best-effort: older
      * devices that do not support this command simply return an error). */
