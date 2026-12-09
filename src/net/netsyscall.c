@@ -2139,13 +2139,13 @@ static struct {
     u64 enq_ok, overrun, bh_calls, bh_ok, bh_dead, bh_block, last;
 } accdiag;
 
-static void accdiag_report(netsock s, const char *who)
+static void accdiag_report(netsock s, int who)
 {
     u64 t = nsec_from_timestamp(uptime());
     if (t - accdiag.last < 1000000000ull)
         return;
     accdiag.last = t;
-    rprintf("ACCDIAG %s qlen %d pend %d enq %ld over %ld bh %ld ok %ld dead %ld blk %ld\n", who,
+    rprintf("ACCDIAG %d qlen %d pend %d enq %ld over %ld bh %ld ok %ld dead %ld blk %ld\n", who,
             (int)queue_length(s->incoming), (int)((struct tcp_pcb_listen *)s->info.tcp.lw)->accepts_pending,
             accdiag.enq_ok, accdiag.overrun, accdiag.bh_calls, accdiag.bh_ok, accdiag.bh_dead,
             accdiag.bh_block);
@@ -2184,7 +2184,7 @@ static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
     if (!enqueue(s->incoming, sn)) {
         msg_err("%s queue overrun", func_ss);
         accdiag.overrun++;
-        accdiag_report(s, "ov");
+        accdiag_report(s, 1);
         err = ERR_BUF;      /* lwIP will do tcp_abort */
         goto unlock_out;
     }
@@ -2274,7 +2274,7 @@ closure_function(5, 1, sysreturn, accept_bh,
 
     context ctx = context_from_closure(closure_self());
     accdiag.bh_calls++;
-    accdiag_report(s, "bh");
+    accdiag_report(s, 2);
 
     while ((child = dequeue(s->incoming)) != INVALID_ADDRESS) {
         if (child->info.tcp.state == TCP_SOCK_UNDEFINED) {
