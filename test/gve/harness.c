@@ -895,13 +895,24 @@ static boolean rec_block_freed(u64 addr, bytes len)
             return true;
     return false;
 }
+/* What the device scribbles into the first bytes of a block it still owns:
+ * a pointer to a decoy {next = NULL, size = PAGESIZE} followed by 0x41
+ * bytes.  A driver that keeps its list in those bytes would follow the
+ * pointer and free the decoy; one that does not never touches it. */
+static u64 g_decoy[2] = { 0, 4096 };
 static void stomp_live_blocks(void)
 {
-    for (int i = 0; i < g_rec_nallocs; i++)
-        if (!rec_block_freed(g_rec_allocs[i].addr, g_rec_allocs[i].len))
-            for (bytes k = 0; k < MIN(g_rec_allocs[i].len, 64); k++)
-                ((volatile u8 *)pointer_from_u64(g_rec_allocs[i].addr))[k] =
-                    0x41;
+    for (int i = 0; i < g_rec_nallocs; i++) {
+        if (rec_block_freed(g_rec_allocs[i].addr, g_rec_allocs[i].len))
+            continue;
+        volatile u8 *b = pointer_from_u64(g_rec_allocs[i].addr);
+        for (bytes k = 0; k < MIN(g_rec_allocs[i].len, 64); k++)
+            b[k] = 0x41;
+        if (g_rec_allocs[i].len >= 16) {
+            ((volatile u64 *)b)[0] = u64_from_pointer(g_decoy);
+            ((volatile u64 *)b)[1] = 4096;
+        }
+    }
 }
 
 void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
@@ -6230,6 +6241,9 @@ static void scenario_reset_adminq_release_stuck(void)
     CHECK(iz >= 0 && ev_count_range(EV_FREE, iz, -1) == 0,
           "nothing was freed after the PFN-0 write that was not acknowledged "
           "(%d)", ev_count_range(EV_FREE, iz, -1));
+    CHECK(!a->dma_defer && !a->dma_deferred,
+          "the failed-reset exit left deferral state behind (defer %d)",
+          (int)a->dma_defer);
 
     total_processors = saved_tp;
 }
@@ -6259,6 +6273,8 @@ static void scenario_reset_on_dead_adapter(void)
           "heap (%d events)", nev);
     CHECK(gve_dead(a) && a->adminq == page && a->tx_dqo[0].compl != NULL,
           "the dead adapter is unchanged by the reset");
+    CHECK(!a->dma_defer && !a->dma_deferred,
+          "the dead-adapter exit left deferral state behind");
     total_processors = saved_tp;
 }
 
@@ -6371,7 +6387,7 @@ static gve bring_up_rec(u16 opt, int ncpu)
  * original size, after the acknowledgement; if the device never lets go it is
  * never freed.  Blocks freed before the stall (command buffers whose command
  * finished) are not constrained.  No block is ever freed twice. */
-static void check_deferred_blocks(int fmt, u32 op, int stuck)
+static void check_deferred_blocks(gve a, int fmt, u32 op, int stuck)
 {
     boolean acked = !stuck;
     int stall = ev_first(EV_STALL, false, 0);
@@ -6413,10 +6429,14 @@ static void check_deferred_blocks(int fmt, u32 op, int stuck)
     }
     int garbage = 0;
     for (int j = 0; j < g_rec_nfrees; j++)
-        if (g_rec_frees[j].addr >> 32 == 0x41414141)
+        if (g_rec_frees[j].addr >> 32 == 0x41414141 ||
+            g_rec_frees[j].addr == u64_from_pointer(g_decoy))
             garbage++;
     CHECK(garbage == 0, "fmt %d op %u stuck %d: an address read from device-written memory was "
           "freed (%d)", fmt, op, stuck, garbage);
+    CHECK(!a->dma_defer && !a->dma_deferred,
+          "fmt %d op %u stuck %d: deferral state left behind (defer %d, "
+          "list %p)", fmt, op, stuck, (int)a->dma_defer, a->dma_deferred);
     CHECK(nlive > 0, "fmt %d op %u stuck %d: blocks were held at the stall", fmt, op, stuck);
     CHECK(bad == 0, "fmt %d op %u stuck %d: %d blocks were freed early, twice, with another "
           "size, or not after the acknowledgement (acked %d)", fmt, op, stuck, bad,
@@ -6446,7 +6466,7 @@ static void scenario_reset_destroy_timeout(void)
             g_pfn0_stomp = false;
             reset_knobs_clear();
             g_adminq_noanswer_op = 0;
-            check_deferred_blocks((int)f, GVE_ADMINQ_DESTROY_RX_QUEUE, stuck);
+            check_deferred_blocks(a, (int)f, GVE_ADMINQ_DESTROY_RX_QUEUE, stuck);
             if (stuck)
                 CHECK(gve_dead(a), "format %u: the adapter is dead", f);
             else
@@ -6496,7 +6516,7 @@ static void scenario_reset_rebuild_timeout(void)
                 int st = ev_first(EV_STALL, false, 0);
                 CHECK(st > inw && st < iz2, "format %u op %u: the stall is in "
                       "the rebuild", f, ops[k]);
-                check_deferred_blocks((int)f, ops[k], stuck);
+                check_deferred_blocks(a, (int)f, ops[k], stuck);
                 int retried = 0;
                 for (int i = 0; i < g_rec_nallocs; i++)
                     if (g_rec_allocs[i].ev > st)
@@ -6509,6 +6529,163 @@ static void scenario_reset_rebuild_timeout(void)
     }
     total_processors = saved_tp;
 }
+
+/* Bring an adapter up through probe and setup with the recording heap, the
+ * event log and the device scribbling on, with the given RSS-capable option
+ * set (bring_up_opts). */
+static gve bring_up_opts_rec(const u16 *opts, int n, int ncpu)
+{
+    g_rec_nofree = true;
+    g_rec_nfrees = 0;
+    g_rec_nallocs = 0;
+    g_nev = 0;
+    g_contig_override = record_heap();
+    gve a = bring_up_opts(opts, n, ncpu);
+    g_contig_override = NULL;
+    a->contiguous = record_heap();
+    return a;
+}
+
+/* Scenario 96: CONFIGURE_RSS times out while a reset rebuilds the queues
+ * (best-effort at init, but a timeout leaves the admin queue dead): the
+ * reset fails, the key page and the queues stay with the device until the
+ * second release of the admin queue, and the adapter is not reported up. */
+static void scenario_reset_rss_timeout(void)
+{
+    rprintf("scenario_reset_rss_timeout\n");
+    int saved_tp = total_processors;
+    static const u16 first[] = { GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_DQO_QPL };
+    for (int f = 0; f < 2; f++) {
+        for (int stuck = 0; stuck < 2; stuck++) {
+            const u16 opts[] = { first[f], GVE_DEV_OPT_ID_RSS_CONFIG };
+            gve a = bring_up_opts_rec(opts, 2, 1);
+            CHECK(a->rss_supported, "RSS supported");
+            g_adminq_noanswer_op = GVE_ADMINQ_CONFIGURE_RSS;
+            g_pfn_hold = 1;
+            g_pfn_hold_on_reg = stuck ? -1 : 1;
+            g_pfn0_stomp = true;
+            reset_logged(a);
+            g_pfn0_stomp = false;
+            reset_knobs_clear();
+            g_adminq_noanswer_op = 0;
+            CHECK(gve_dead(a), "fmt %d stuck %d: a reset whose RSS command "
+                  "timed out leaves the adapter dead", f, stuck);
+            int st = ev_first(EV_STALL, false, 0);
+            CHECK(st >= 0 && g_nev < EV_MAX, "fmt %d: the device stalled on "
+                  "CONFIGURE_RSS (%d, %d events)", f, st, g_nev);
+            check_deferred_blocks(a, f, GVE_ADMINQ_CONFIGURE_RSS, stuck);
+        }
+    }
+    total_processors = saved_tp;
+}
+
+/* Scenario 97: packets the device may still use are not freed when the
+ * destroy command timed out and the device never lets go: posted RX buffers
+ * (DQO-RDA) and TX packets in flight (GQI-RDA, DQO-RDA).  A healthy reset
+ * does free the driver's reference (the control). */
+static void scenario_reset_rx_pbufs_leak(void)
+{
+    rprintf("scenario_reset_rx_pbufs_leak\n");
+    int saved_tp = total_processors;
+    gve a = bring_up_rec(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_rx_dqo_queue rx = &a->rx_dqo[0];
+    int posted = 0;
+    for (u32 i = 0; i < rx->num_bufs; i++)
+        if (rx->pbufs[i])
+            posted++;
+    int live = pbufs_live;
+    g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_RX_QUEUE;
+    g_pfn_hold = -1;
+    reset_logged(a);
+    reset_knobs_clear();
+    g_adminq_noanswer_op = 0;
+    CHECK(posted > 0, "RX buffers were posted (%d)", posted);
+    CHECK(gve_dead(a), "the adapter is dead");
+    CHECK(pbufs_live >= live, "%d RX buffers posted to a device that never "
+          "let go were freed", live - pbufs_live);
+    CHECK(!a->dma_defer && !a->dma_deferred, "deferral state clean");
+    total_processors = saved_tp;
+}
+
+static void scenario_reset_tx_pbufs_leak(void)
+{
+    rprintf("scenario_reset_tx_pbufs_leak\n");
+    int saved_tp = total_processors;
+    static const u16 fm[] = { GVE_DEV_OPT_ID_GQI_RDA, GVE_DEV_OPT_ID_DQO_RDA };
+    for (int f = 0; f < 2; f++) {
+        for (int timeout = 0; timeout < 2; timeout++) {
+            gve a = bring_up_rec(fm[f], 1);
+            struct pbuf *p = make_pkt(100);
+            a->ndev.n.linkoutput(&a->ndev.n, p);
+            CHECK(p->ref == 2, "fmt %d: the driver holds a reference to the "
+                  "packet in flight (%d)", f, p->ref);
+            if (timeout) {
+                g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_TX_QUEUE;
+                g_pfn_hold = -1;
+            }
+            reset_logged(a);
+            reset_knobs_clear();
+            g_adminq_noanswer_op = 0;
+            if (timeout)
+                CHECK(p->ref == 2 && gve_dead(a), "fmt %d: a packet the "
+                      "device may still read was freed (ref %d)", f, p->ref);
+            else
+                CHECK(p->ref == 1, "fmt %d: a healthy reset releases the "
+                      "driver's reference (ref %d)", f, p->ref);
+        }
+    }
+    total_processors = saved_tp;
+}
+
+/* Scenario 98: a command times out during the first bring-up (gve_setup):
+ * the memory the device was given is kept until the admin queue is released,
+ * which a failed setup now does; everything is freed once after the
+ * acknowledgement, or never if the device does not let go. */
+static void scenario_setup_timeout(void)
+{
+    rprintf("scenario_setup_timeout\n");
+    int saved_tp = total_processors;
+    static const u32 ops[] = {
+        GVE_ADMINQ_CREATE_RX_QUEUE, GVE_ADMINQ_CREATE_TX_QUEUE,
+        GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES,
+    };
+    for (unsigned f = 0; f < sizeof(g_reset_formats) / sizeof(g_reset_formats[0]); f++) {
+        for (unsigned k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
+            for (int stuck = 0; stuck < 2; stuck++) {
+                g_adminq_noanswer_op = ops[k];
+                g_pfn_hold = stuck ? -1 : 1;
+                g_pfn0_stomp = true;
+                g_ev_on = true;
+                gve a = bring_up_rec(g_reset_formats[f], 1);
+                g_ev_on = false;
+                g_pfn0_stomp = false;
+                reset_knobs_clear();
+                g_adminq_noanswer_op = 0;
+                CHECK(!(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)),
+                      "fmt %u op %u: setup failed", f, ops[k]);
+                check_deferred_blocks(a, (int)f, ops[k], stuck);
+            }
+        }
+    }
+    /* CONFIGURE_RSS timing out in setup fails it too */
+    for (int stuck = 0; stuck < 2; stuck++) {
+        const u16 opts[] = { GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_RSS_CONFIG };
+        g_adminq_noanswer_op = GVE_ADMINQ_CONFIGURE_RSS;
+        g_pfn_hold = stuck ? -1 : 1;
+        g_pfn0_stomp = true;
+        g_ev_on = true;
+        gve a = bring_up_opts_rec(opts, 2, 1);
+        g_ev_on = false;
+        g_pfn0_stomp = false;
+        reset_knobs_clear();
+        g_adminq_noanswer_op = 0;
+        CHECK(!(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)),
+              "stuck %d: setup fails when CONFIGURE_RSS times out", stuck);
+        check_deferred_blocks(a, 9, GVE_ADMINQ_CONFIGURE_RSS, stuck);
+    }
+    total_processors = saved_tp;
+}
+
 
 /* Scenario 93: a reset request the device raises while the reset runs is not
  * lost: the status is read again once RESETTING is clear and another reset
@@ -6715,6 +6892,10 @@ int main(int argc, char **argv)
         S(scenario_reset_on_dead_adapter),
         S(scenario_reset_destroy_timeout),
         S(scenario_reset_rebuild_timeout),
+        S(scenario_reset_rss_timeout),
+        S(scenario_reset_rx_pbufs_leak),
+        S(scenario_reset_tx_pbufs_leak),
+        S(scenario_setup_timeout),
         S(scenario_reset_status_recheck),
         S(scenario_probe_adminq_alloc_fail),
         S(scenario_watchdog_stopped_dqo),

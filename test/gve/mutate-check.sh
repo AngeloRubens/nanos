@@ -76,7 +76,7 @@ N22 failed reset releases global_lock without the link-dirty handoff|gve_main.c|
 N23 failed gve_setup keeps the software TX rings|gve_main.c|s/^        gve_free_tx_rings(adapter);$/        (void)0;/|scenario_setup_failpaths
 N24 reset end does not kick queues holding packets|gve_main.c|s/if (!queue_empty(adapter->tx_dqo\[i\].br))/if (0)/;;s/} else if (!queue_empty(adapter->tx\[i\].br)) {/} else if (0) {/|scenario_r7_send_in_reset_window
 N25 admin queue page freed without waiting for ADMINQ_PFN to read 0|gve_adminq.c|s/if (be32toh(pfn) == 0) {/if (1) {/|scenario_adminq_release_stuck
-N26 probe failure path does not release the admin queue|gve_main.c|s/^    gve_adminq_release(adapter);$/    (void)0;/|scenario_cmd_failures
+N26 probe failure path does not release the admin queue|gve_main.c|s/^    gve_dma_deferred_done(adapter, gve_adminq_release(adapter));$/    (void)0;/|scenario_cmd_failures
 N27 reset skips the release and reuses the old admin queue page|gve_main.c|s/boolean released = gve_adminq_release(adapter);/boolean released = true;/;;/^closure_func_basic(thunk, void, gve_reset)/,/^  done:/s/if (!gve_adminq_setup(adapter)) {/if (0) {/|scenario_reset_adminq_fresh
 N28 release frees the page before waiting for the read-back 0|gve_adminq.c|s/^    pci_bar_write_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN, 0);$/&\n    deallocate(adapter->contiguous, adapter->adminq, PAGESIZE);/|scenario_reset_adminq_fresh,scenario_adminq_release_stuck
 N29 new admin queue registered without resetting the command head|gve_adminq.c|s/^    adapter->adminq_head = 0;$/    (void)0;/|scenario_reset_adminq_fresh
@@ -91,6 +91,11 @@ N37 failed admin queue allocation in gve_init leaves the register BAR mapped|gve
 N38 deferred device memory is leaked instead of freed after the release|gve_adminq.c|s/^        if (released)$/        if (0)/|scenario_reset_destroy_timeout
 N39 deferral ends after the old release, the rebuild frees at once|gve_main.c|s/^    gve_dma_deferred_done(adapter, released);$/&\n    adapter->dma_defer = false;/|scenario_reset_rebuild_timeout
 N40 queue setup retries at smaller sizes on a dead admin queue|gve_adminq.c|s/if (!adapter->adminq_running) {/if (0) {/|scenario_reset_rebuild_timeout
+N41 a reset whose RSS command timed out is reported as a success|gve_main.c|/^closure_func_basic(thunk, void, gve_reset)/,/^  done:/s/if (!adapter->adminq_running) {/if (0) {/|scenario_reset_rss_timeout
+N42 packets the device may still use are freed after a timed-out destroy|gve_adminq.c|s/if (!gve_dma_deferring(adapter))/if (1)/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
+N43 gve_setup does not defer frees of device memory|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/adapter->dma_defer = true;/adapter->dma_defer = false;/|scenario_setup_timeout
+N44 the failed-reset exit leaves dma_defer set|gve_main.c|/^  done:/{n;s/adapter->dma_defer = false;/(void)0;/}|scenario_reset_adminq_release_stuck
+N45 a successful reset leaves dma_defer set|gve_main.c|/Every deferral implies a dead admin queue/,/adapter->dma_defer = false;/s/adapter->dma_defer = false;/(void)0;/|scenario_reset_destroy_timeout
 "
 
 T=${MUTANT_TIMEOUT:-120}

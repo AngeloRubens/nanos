@@ -282,12 +282,22 @@ closure_func_basic(thunk, void, gve_reset)
         goto err_release;
     }
     /* Re-apply RSS after the queues exist (fresh random key); best-effort
-     * as at init. */
-    if (!gve_configure_rss(adapter))
+     * as at init, unless the command timed out: the admin queue is then dead
+     * with the queues the device was given still on it, which is a failed
+     * reset like any other (the key page is on the deferred list). */
+    if (!gve_configure_rss(adapter)) {
+        if (!adapter->adminq_running) {
+            msg_err("GVE: reset: RSS configuration timed out");
+            gve_teardown_queues(adapter);
+            gve_free_device_resources(adapter);
+            goto err_release;
+        }
         msg_err("GVE: reset: RSS configuration failed, using device default");
+    }
 
+    /* Every deferral implies a dead admin queue, which took a failure exit
+     * above, so nothing is pending here. */
     adapter->dma_defer = false;
-    gve_dma_deferred_done(adapter, true);   /* nothing is pending here */
     atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
     gve_netif_set_up(net_if, true);
     gve_turnup_irqs(adapter);
@@ -850,6 +860,9 @@ static boolean gve_init(gve adapter)
         pci_bar_deinit(&adapter->reg_bar);
         return false;
     }
+    /* A command that times out during probe leaves its buffers with the
+     * device until the admin queue is released (err1 below). */
+    adapter->dma_defer = true;
 
     /* Identify the driver to the device before describe (best-effort: older
      * devices that do not support this command simply return an error). */
@@ -860,6 +873,7 @@ static boolean gve_init(gve adapter)
         msg_err("GVE: failed to describe device");
         goto err1;
     }
+    adapter->dma_defer = false;
     return true;
 
   err1:
@@ -868,7 +882,8 @@ static boolean gve_init(gve adapter)
      * free it.  If the device never lets go the page is kept (it may still
      * DMA into it) and the adapter is marked dead; the adapter struct is
      * freed by the caller regardless.  The register BAR must be mapped. */
-    gve_adminq_release(adapter);
+    gve_dma_deferred_done(adapter, gve_adminq_release(adapter));
+    adapter->dma_defer = false;
     pci_bar_deinit(&adapter->db_bar);
     pci_bar_deinit(&adapter->reg_bar);
     return false;
@@ -890,6 +905,13 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
     adapter->num_queues = gve_calc_num_queues(adapter, config);
     rprintf("GVE: using %d TX/RX queue pair(s)\n", adapter->num_queues);
 
+    /* A command that times out here leaves the memory it names with the
+     * device: gve_dma_free keeps it until the admin queue is released.  A
+     * failed setup is final (nothing retries it), so every failure path ends
+     * by releasing the admin queue (err_adminq) and then frees what was
+     * deferred. */
+    adapter->dma_defer = true;
+
     /* The watchdog's one-bit-per-tag scratch bitmap, sized for the largest
      * ring the device offers (a ring-size backoff only makes rings smaller)
      * and kept for the adapter's lifetime: the timer handler must not
@@ -901,7 +923,7 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
         msg_err("GVE: failed to allocate the watchdog bitmap");
         adapter->wd_seen = NULL;
         adapter->wd_seen_words = 0;
-        return false;
+        goto err_adminq;
     }
     zero(adapter->wd_seen, adapter->wd_seen_words * sizeof(u64));
 
@@ -931,8 +953,21 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
      * be configured once the queues exist (the official driver issues
      * CONFIGURE_RSS via ethtool, always with the interface up).
      * Best-effort: on failure RX steering stays on the device default. */
-    if (!gve_configure_rss(adapter))
+    if (!gve_configure_rss(adapter)) {
+        if (!adapter->adminq_running) {
+            /* Timed out: the admin queue is dead with the queues still on
+             * it, a failed setup like any other. */
+            msg_err("GVE: RSS configuration timed out");
+            gve_netif_set_up(&adapter->ndev.n, false);
+            gve_teardown_queues(adapter);
+            gve_free_tx_rings(adapter);
+            goto err_intr;
+        }
         msg_err("GVE: RSS configuration failed, using device default");
+    }
+    /* No deferral can be pending here: it implies a dead admin queue, which
+     * took a failure exit above. */
+    adapter->dma_defer = false;
     atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
 
     /* Start TX completion watchdog (fires every GVE_WATCHDOG_INTERVAL_MS). */
@@ -974,6 +1009,9 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
                adapter->wd_seen_words * sizeof(u64));
     adapter->wd_seen = NULL;
     adapter->wd_seen_words = 0;
+  err_adminq:
+    gve_dma_deferred_done(adapter, gve_adminq_release(adapter));
+    adapter->dma_defer = false;
     return false;
 }
 

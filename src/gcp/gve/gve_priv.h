@@ -953,6 +953,12 @@ void    gve_free_tx_rings(gve adapter);
  * mgmt interrupt into a full reset; the link task is never queued for it,
  * the end of each reset reads the link directly. */
 #define GVE_RESET_RECHECK_MAX   3
+/* The device may still use memory it was given: deferral is on and the
+ * admin queue is dead (a command timed out). */
+static inline boolean gve_dma_deferring(gve adapter)
+{
+    return adapter->dma_defer && !adapter->adminq_running;
+}
 void    gve_dma_free(gve adapter, void *p, bytes size);
 void    gve_dma_deferred_done(gve adapter, boolean released);
 boolean gve_adminq_setup(gve adapter);

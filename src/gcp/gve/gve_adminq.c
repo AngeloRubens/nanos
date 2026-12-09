@@ -387,10 +387,12 @@ boolean gve_cfg_device_resources(gve adapter)
  * page lists, command buffers, the interrupt doorbell array and the event
  * counters).
  *
- * Normally an immediate free.  During a reset (dma_defer is set from the
- * start of the reset to its last release of the admin queue, rebuild phase
- * included) and while the admin queue is dead (an admin command timed out),
- * the device may still be reading or writing this memory, and nothing but
+ * Normally an immediate free.  Deferral needs both dma_defer and a dead
+ * admin queue (an admin command timed out): dma_defer is set from the start
+ * of a reset to its last release of the admin queue (rebuild phase
+ * included), and for the whole of gve_setup and gve_init, so that every
+ * failure path there releases the admin queue before it frees.  Then the
+ * device may still be reading or writing this memory, and nothing but
  * the release of the admin queue (PFN 0, acknowledged) stops it: the block
  * is then recorded on a list and gve_dma_deferred_done frees it after that
  * release, or leaks it if the device never lets go.  (Linux frees the rings
@@ -400,6 +402,11 @@ boolean gve_cfg_device_resources(gve adapter)
  * heap.  The block itself is never written to (the device may be writing
  * there) and a leaked block is never read.  If no node can be allocated the
  * block is leaked.
+ *
+ * Packet buffers (pbufs) the device may still read or write (posted RX
+ * buffers of DQO-RDA, TX packets in flight) are not deferred but leaked:
+ * the pbuf pool is not ours to free later without a per-object callback, a
+ * dead admin queue is rare and what leaks is bounded by the ring sizes.
  */
 struct gve_dma_deferred {
     struct gve_dma_deferred *next;
@@ -409,7 +416,7 @@ struct gve_dma_deferred {
 
 void gve_dma_free(gve adapter, void *p, bytes size)
 {
-    if (adapter->dma_defer && !adapter->adminq_running) {
+    if (gve_dma_deferring(adapter)) {
         struct gve_dma_deferred *n =
             allocate(adapter->general, sizeof(*n));
         if (n != INVALID_ADDRESS) {
@@ -735,9 +742,13 @@ static void gve_destroy_tx_queue(gve adapter, gve_tx_queue tx,
                adapter->tx_desc_cnt * sizeof(*tx->desc));
     tx->desc = NULL;
     if (adapter->raw_addressing) {
-        for (u32 i = 0; i <= tx->mask; i++)
-            if (tx->pending[i])
-                pbuf_free(tx->pending[i]);
+        /* If the device may still read the packets (dead admin queue during
+         * a reset or setup), they are leaked, not freed: see
+         * gve_dma_deferring. */
+        if (!gve_dma_deferring(adapter))
+            for (u32 i = 0; i <= tx->mask; i++)
+                if (tx->pending[i])
+                    pbuf_free(tx->pending[i]);
         deallocate(adapter->general, tx->pending,
                    adapter->tx_desc_cnt * sizeof(*tx->pending));
         tx->pending = NULL;
@@ -1154,10 +1165,12 @@ static void gve_destroy_tx_queue_dqo(gve adapter,
      * (at most GVE_BUF_RING_SIZE pbufs per queue) in a dead adapter. */
 
     u16 desc_cnt = adapter->tx_desc_cnt;
-    /* Free any in-flight pbufs. */
-    for (u32 i = 0; i <= tx->mask; i++)
-        if (tx->pending[i])
-            pbuf_free(tx->pending[i]);
+    /* Free any in-flight pbufs (leaked if the device may still read them:
+     * see gve_dma_deferring). */
+    if (!gve_dma_deferring(adapter))
+        for (u32 i = 0; i <= tx->mask; i++)
+            if (tx->pending[i])
+                pbuf_free(tx->pending[i]);
     gve_dma_free(adapter, tx->q_res, sizeof(*tx->q_res));
     tx->q_res = NULL;
     deallocate(adapter->general,    tx->tx_timestamps,
@@ -1345,10 +1358,14 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
     /* Free any pbufs still posted to the device.  NETIF_FLAG_UP was
      * cleared before teardown so no new completions arrive; each slot
      * is either NULL (already completed and returned) or holds the only
-     * reference to the pbuf (the device's reference is gone). */
-    for (u32 i = 0; i < num_bufs; i++)
-        if (rx->pbufs[i])
-            pbuf_free(rx->pbufs[i]);
+     * reference to the pbuf (the device's reference is gone).  Not when the
+     * destroy command timed out during a reset or setup: the device may still
+     * write into the buffers (DQO-RDA pbufs are the receive buffers), so they
+     * are leaked (see gve_dma_deferring). */
+    if (!gve_dma_deferring(adapter))
+        for (u32 i = 0; i < num_bufs; i++)
+            if (rx->pbufs[i])
+                pbuf_free(rx->pbufs[i]);
 
     gve_dma_free(adapter, rx->q_res, sizeof(*rx->q_res));
     rx->q_res = NULL;
