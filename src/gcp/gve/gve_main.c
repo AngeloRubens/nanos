@@ -242,6 +242,15 @@ closure_func_basic(thunk, void, gve_reset)
     }
     atomic_clear_bit(&adapter->flags, GVE_FLAG_ONGOING_RESET);
     atomic_clear_bit(&adapter->flags, GVE_FLAG_RESETTING);
+    memory_barrier();
+    for (u32 i = 0; i < adapter->num_queues; i++) {
+        if (adapter->dqo) {
+            if (!queue_empty(adapter->tx_dqo[i].br))
+                async_apply((thunk)&adapter->tx_dqo[i].enqueue_task);
+        } else if (!queue_empty(adapter->tx[i].br)) {
+            async_apply((thunk)&adapter->tx[i].enqueue_task);
+        }
+    }
     /* A link event that arrived after the status read above met this lock
      * and left the work to the unlock. */
     gve_global_unlock(adapter);
