@@ -2135,6 +2135,22 @@ sysreturn recvmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int fl
     return thread_maybe_sleep_uninterruptible(t);
 }
 
+static struct {
+    u64 enq_ok, overrun, bh_calls, bh_ok, bh_dead, bh_block, last;
+} accdiag;
+
+static void accdiag_report(netsock s, const char *who)
+{
+    u64 t = nsec_from_timestamp(uptime());
+    if (t - accdiag.last < 1000000000ull)
+        return;
+    accdiag.last = t;
+    rprintf("ACCDIAG %s qlen %d pend %d enq %ld over %ld bh %ld ok %ld dead %ld blk %ld\n", who,
+            (int)queue_length(s->incoming), (int)s->info.tcp.lw->accepts_pending,
+            accdiag.enq_ok, accdiag.overrun, accdiag.bh_calls, accdiag.bh_ok, accdiag.bh_dead,
+            accdiag.bh_block);
+}
+
 static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
 {
     if (!z) {
@@ -2167,10 +2183,13 @@ static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
     tcp_sent(lw, lwip_tcp_sent);
     if (!enqueue(s->incoming, sn)) {
         msg_err("%s queue overrun", func_ss);
+        accdiag.overrun++;
+        accdiag_report(s, "ov");
         err = ERR_BUF;      /* lwIP will do tcp_abort */
         goto unlock_out;
     }
 
+    accdiag.enq_ok++;
     /* consume a slot in the lwIP listen backlog */
     tcp_backlog_delayed(lw);
 
@@ -2254,11 +2273,15 @@ closure_function(5, 1, sysreturn, accept_bh,
     }
 
     context ctx = context_from_closure(closure_self());
+    accdiag.bh_calls++;
+    accdiag_report(s, "bh");
 
     while ((child = dequeue(s->incoming)) != INVALID_ADDRESS) {
-        if (child->info.tcp.state == TCP_SOCK_UNDEFINED)
+        if (child->info.tcp.state == TCP_SOCK_UNDEFINED) {
             /* The peer is gone before this connection could be accepted; drop it here. */
+            accdiag.bh_dead++;
             apply(child->sock.f.close, 0, io_completion_ignore);
+        }
         else
             break;
     }
@@ -2267,8 +2290,10 @@ closure_function(5, 1, sysreturn, accept_bh,
             rv = -EAGAIN;
             goto out;
         }
+        accdiag.bh_block++;
         return blockq_block_required((unix_context)ctx, bqflags);   /* block */
     }
+    accdiag.bh_ok++;
 
     if (bound(addr) &&
         (!fault_in_memory(bound(addrlen), sizeof(socklen_t)) ||
