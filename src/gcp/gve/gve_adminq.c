@@ -461,6 +461,7 @@ void gve_dma_defer_pbufs(gve adapter, struct pbuf **pbufs, u32 n)
     node->p = arr;
     node->size = cnt;
     node->pbufs = true;
+    for (u32 q = 0; q < cnt; q++) pbuf_free(arr[q]);
     node->next = adapter->dma_deferred;
     adapter->dma_deferred = node;
 }
