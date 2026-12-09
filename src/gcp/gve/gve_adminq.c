@@ -435,9 +435,9 @@ void gve_dma_free(gve adapter, void *p, bytes size)
     deallocate(adapter->contiguous, p, size);
 }
 
-/* Free the recorded blocks after the admin queue was released (released is
- * true), or leak them (the device never let go).  Only the nodes, which are
- * ours alone, are walked and freed. */
+/* Defer the non-NULL pbufs of one ring (see gve_dma_free): one node holding
+ * a copy of the pointers; if the array or the node cannot be allocated the
+ * pbufs are leaked. */
 void gve_dma_defer_pbufs(gve adapter, struct pbuf **pbufs, u32 n)
 {
     u32 cnt = 0;
@@ -475,6 +475,11 @@ static void gve_pbuf_node_done(gve adapter, struct gve_dma_deferred *n,
     deallocate(adapter->general, arr, n->size * sizeof(*arr));
 }
 
+/* Free the recorded blocks after the admin queue was released (released is
+ * true), or leak them (the device never let go).  The pbufs on the list
+ * (the arrays of gve_dma_defer_pbufs) are pbuf_free'd once when released and
+ * leaked otherwise.  The nodes and the pbuf arrays, which are ours alone, are
+ * walked and freed in both cases. */
 void gve_dma_deferred_done(gve adapter, boolean released)
 {
     struct gve_dma_deferred *n = adapter->dma_deferred;
@@ -943,8 +948,10 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
      * and the QPL unregister admin commands below poll with
      * kernel_delay.  Linux does this under the sleepable rtnl mutex; here it
      * is a spinlock held across the polling.  A concurrent RX service pass
-     * on another CPU spins on this lock for the whole duration (up to about
-     * 0.3 s per command).  Accepted because this only happens in reset and
+     * on another CPU spins on this lock for the whole duration: normally a
+     * few ms per command, about 10 s for the first command that times out
+     * (the rest then fail at once), and that CPU's bottom-half queue is
+     * blocked meanwhile.  Accepted because this only happens in reset and
      * teardown. */
     /* Exclude an RX service pass before freeing any ring or buffer memory. */
     spin_lock(&rx->service_lock);
@@ -1392,8 +1399,10 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
      * and the QPL unregister admin commands below poll with
      * kernel_delay.  Linux does this under the sleepable rtnl mutex; here it
      * is a spinlock held across the polling.  A concurrent RX service pass
-     * on another CPU spins on this lock for the whole duration (up to about
-     * 0.3 s per command).  Accepted because this only happens in reset and
+     * on another CPU spins on this lock for the whole duration: normally a
+     * few ms per command, about 10 s for the first command that times out
+     * (the rest then fail at once), and that CPU's bottom-half queue is
+     * blocked meanwhile.  Accepted because this only happens in reset and
      * teardown. */
     /* Exclude an RX service pass before freeing any ring or buffer memory. */
     spin_lock(&rx->service_lock);

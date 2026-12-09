@@ -101,6 +101,8 @@ N47 a successful gve_setup leaves dma_defer set|gve_main.c|/No deferral can be p
 N48 deferred packets are freed at once and again at the release|gve_adminq.c|s/^    node->pbufs = true;$/    node->pbufs = true; for (u32 q = 0; q < cnt; q++) pbuf_free(arr[q]);/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
 N49 deferred packets are never freed after an acknowledged release|gve_adminq.c|s/^    if (released)$/    if (0)/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
 N50 admin command wait budget back to 64 polls (0.3 s)|gve_priv.h|s/#define GVE_ADMINQ_MAX_POLLS    2000/#define GVE_ADMINQ_MAX_POLLS    64/|scenario_adminq_wait_budget
+N51 pbuf array not given back when the deferral node cannot be allocated|gve_adminq.c|/^    if (node == INVALID_ADDRESS) {/,/^    }/s/^        deallocate(adapter->general, arr, cnt \* sizeof(\*arr));$/        (void)0;/|scenario_defer_pbufs_alloc_fail
+N52 packets are always deferred, also by a healthy reset|gve_adminq.c|s/if (gve_dma_deferring(adapter))$/if (1)/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
 "
 
 T=${MUTANT_TIMEOUT:-120}

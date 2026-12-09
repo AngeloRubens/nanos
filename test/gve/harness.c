@@ -6649,6 +6649,7 @@ static void scenario_reset_rx_pbufs_leak(void)
         }
         reset_logged(a);
         int ack = ev_first(EV_PFN_ACK, false, 0);
+        CHECK(g_nev < EV_MAX, "the event log did not overflow (%d)", g_nev);
         reset_knobs_clear();
         g_adminq_noanswer_op = 0;
         CHECK(posted > 0, "RX buffers were posted (%d)", posted);
@@ -6664,8 +6665,13 @@ static void scenario_reset_rx_pbufs_leak(void)
             CHECK(ack >= 0 && bad == 0, "%d of %d posted RX buffers were not "
                   "freed exactly once after the acknowledgement", bad, posted);
         } else {
-            /* control: a healthy reset frees the old buffers (and posts as
-             * many new ones) */
+            /* control: a healthy reset frees the old buffers before it
+             * writes PFN 0, not at the release (and posts as many new ones) */
+            int f0, iz = ev_first(EV_PFN_W, false, 0);
+            CHECK(posted > 0 && ev_pbuf_frees(posted_p[0], &f0) == 1 &&
+                  iz >= 0 && f0 >= 0 && f0 < iz,
+                  "a healthy reset frees the posted buffers before the PFN-0 "
+                  "write (first free %d, PFN write %d)", f0, iz);
             CHECK(pbufs_live == live, "a healthy reset left %d RX buffers "
                   "behind (live %d, before %d)", pbufs_live - live,
                   pbufs_live, live);
@@ -6695,6 +6701,7 @@ static void scenario_reset_tx_pbufs_leak(void)
             int ack = ev_first(EV_PFN_ACK, false, 0);
             int first;
             int nfree = ev_pbuf_frees(p, &first);
+            CHECK(g_nev < EV_MAX, "the event log did not overflow (%d)", g_nev);
             reset_knobs_clear();
             g_adminq_noanswer_op = 0;
             if (mode == 1)
@@ -6706,11 +6713,70 @@ static void scenario_reset_tx_pbufs_leak(void)
                       "the acknowledgement (ref %d, frees %d, first %d, ack "
                       "%d)", f, p->ref, nfree, first, ack);
             else
-                CHECK(p->ref == 1, "fmt %d: a healthy reset releases the "
-                      "driver's reference (ref %d)", f, p->ref);
+                CHECK(p->ref == 1 && nfree == 1 && first >= 0 &&
+                      first < ev_first(EV_PFN_W, false, 0),
+                      "fmt %d: a healthy reset releases the driver's "
+                      "reference before the PFN-0 write (ref %d, frees %d, "
+                      "first %d)", f, p->ref, nfree, first);
         }
     }
     total_processors = saved_tp;
+}
+
+/* a general heap that counts, and fails the Nth allocation */
+static int g_cf_allocs, g_cf_frees, g_cf_fail_nth, g_cf_seen;
+static u64 cfheap_alloc(struct heap *h, bytes b)
+{
+    if (g_cf_fail_nth && ++g_cf_seen == g_cf_fail_nth)
+        return INVALID_PHYSICAL;
+    g_cf_allocs++;
+    return gh->alloc(gh, b);
+}
+static void cfheap_dealloc(struct heap *h, u64 a, bytes b)
+{
+    g_cf_frees++;
+    gh->dealloc(gh, a, b);
+}
+static struct heap g_cfheap;
+
+/* Scenario 101: gve_dma_defer_pbufs when the array or the node cannot be
+ * allocated: the pbufs are leaked (not freed, even after an acknowledged
+ * release) and the array is given back when the node fails; the control
+ * defers them and the release frees them once. */
+static void scenario_defer_pbufs_alloc_fail(void)
+{
+    rprintf("scenario_defer_pbufs_alloc_fail\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    heap saved = a->general;
+    g_cfheap.alloc = cfheap_alloc;
+    g_cfheap.dealloc = cfheap_dealloc;
+    g_cfheap.pagesize = gh->pagesize;
+    for (int fail = 0; fail < 3; fail++) {   /* 0: none, 1: array, 2: node */
+        int base = pbufs_live;
+        struct pbuf *arr[4] = { make_pkt(64), NULL, make_pkt(64), make_pkt(64) };
+        a->general = &g_cfheap;
+        g_cf_allocs = g_cf_frees = g_cf_seen = 0;
+        g_cf_fail_nth = fail;
+        gve_dma_defer_pbufs(a, arr, 4);
+        gve_dma_deferred_done(a, true);      /* an acknowledged release */
+        g_cf_fail_nth = 0;
+        a->general = saved;
+        CHECK(g_cf_allocs == g_cf_frees, "fail %d: the heap balance is %d "
+              "allocations against %d frees", fail, g_cf_allocs, g_cf_frees);
+        CHECK(!a->dma_deferred, "fail %d: the list is empty", fail);
+        if (fail == 0) {
+            CHECK(pbufs_live == base, "control: the release freed the "
+                  "deferred pbufs (%d live, expected %d)", pbufs_live, base);
+        } else {
+            CHECK(pbufs_live == base + 3 && arr[0]->ref == 1 &&
+                  arr[2]->ref == 1 && arr[3]->ref == 1,
+                  "fail %d: the pbufs were leaked, not freed (%d live)",
+                  fail, pbufs_live - base);
+            pbuf_free(arr[0]);
+            pbuf_free(arr[2]);
+            pbuf_free(arr[3]);
+        }
+    }
 }
 
 /* Scenario 100: the admin command wait budget is about 10 s: a command the
@@ -7041,6 +7107,7 @@ int main(int argc, char **argv)
         S(scenario_setup_timeout),
         S(scenario_probe_timeout),
         S(scenario_adminq_wait_budget),
+        S(scenario_defer_pbufs_alloc_fail),
         S(scenario_reset_status_recheck),
         S(scenario_probe_adminq_alloc_fail),
         S(scenario_watchdog_stopped_dqo),

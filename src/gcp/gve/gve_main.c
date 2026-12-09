@@ -205,11 +205,11 @@ static void gve_turnup_irqs(gve adapter)
  * run describe-device again, and that is the precedent followed here: the
  * device descriptor and the vector count are fixed for the adapter's life,
  * so the result of describe-device is still valid.
- * Timing: the release and each timed-out admin command wait in kernel_delay
- * with global_lock held in a bottom half (the release for up to 10 s, and a
- * second release on a failed re-registration for another 10 s).  Accepted:
- * it only happens when the device is already unresponsive and the adapter
- * ends up dead.
+ * Timing: a timed-out admin command (about 10 s) and a release that is not
+ * acknowledged (about 10 s) wait in kernel_delay with global_lock held in a
+ * bottom half, for each of the two admin queues of a reset: about 40 s in
+ * the worst case.  Accepted: it only happens when the device is already
+ * unresponsive and the adapter ends up dead.
  * If any step after the release fails, the adapter stays dead (the new
  * admin queue is released again, and leaked if the device does not
  * acknowledge) until the image is restarted.
@@ -860,7 +860,9 @@ static boolean gve_init(gve adapter)
         pci_bar_deinit(&adapter->reg_bar);
         return false;
     }
-    /* A command that times out during probe leaves its buffers with the
+    /* Worst case of probe: a timed-out command and an unacknowledged
+     * release, about 20 s in a bottom half.  A command that times out
+     * during probe leaves its buffers with the
      * device until the admin queue is released (err1 below). */
     adapter->dma_defer = true;
 
@@ -905,7 +907,8 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
     adapter->num_queues = gve_calc_num_queues(adapter, config);
     rprintf("GVE: using %d TX/RX queue pair(s)\n", adapter->num_queues);
 
-    /* A command that times out here leaves the memory it names with the
+    /* Worst case of setup: a timed-out command and an unacknowledged
+     * release, about 20 s.  A command that times out here leaves the memory it names with the
      * device: gve_dma_free keeps it until the admin queue is released.  A
      * failed setup is final (nothing retries it), so every failure path ends
      * by releasing the admin queue (err_adminq) and then frees what was
