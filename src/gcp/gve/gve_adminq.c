@@ -572,7 +572,7 @@ static void gve_destroy_tx_queue(gve adapter, gve_tx_queue tx,
     struct pbuf *p;
     while ((p = dequeue(tx->br)) != INVALID_ADDRESS)
         pbuf_free(p);
-    /* tx->br stays allocated (and non-NULL) for the adapter's lifetime:
+    tx->br = NULL; /* tx->br stays allocated (and non-NULL) for the adapter's lifetime:
      * lwIP has no big lock, so a sender on another CPU that passed
      * gve_netif_up() just before the reset can still enqueue on it.  Its
      * packet waits in the ring (the drain returns while ONGOING_RESET is
@@ -986,7 +986,7 @@ static void gve_destroy_tx_queue_dqo(gve adapter,
     struct pbuf *p;
     while ((p = dequeue(tx->br)) != INVALID_ADDRESS)
         pbuf_free(p);
-    /* tx->br stays allocated (and non-NULL) for the adapter's lifetime:
+    tx->br = NULL; /* tx->br stays allocated (and non-NULL) for the adapter's lifetime:
      * lwIP has no big lock, so a sender on another CPU that passed
      * gve_netif_up() just before the reset can still enqueue on it.  Its
      * packet waits in the ring (the drain returns while ONGOING_RESET is
