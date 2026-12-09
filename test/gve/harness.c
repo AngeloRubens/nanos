@@ -6377,6 +6377,8 @@ static gve bring_up_rec(u16 opt, int ncpu)
     gve a = bring_up(opt, ncpu);
     g_contig_override = NULL;
     a->contiguous = record_heap();
+    CHECK(!a->dma_defer && !a->dma_deferred,
+          "bring-up left deferral state behind (defer %d)", (int)a->dma_defer);
     return a;
 }
 
@@ -6434,9 +6436,10 @@ static void check_deferred_blocks(gve a, int fmt, u32 op, int stuck)
             garbage++;
     CHECK(garbage == 0, "fmt %d op %u stuck %d: an address read from device-written memory was "
           "freed (%d)", fmt, op, stuck, garbage);
-    CHECK(!a->dma_defer && !a->dma_deferred,
-          "fmt %d op %u stuck %d: deferral state left behind (defer %d, "
-          "list %p)", fmt, op, stuck, (int)a->dma_defer, a->dma_deferred);
+    if (a)    /* NULL: the probe freed the adapter */
+        CHECK(!a->dma_defer && !a->dma_deferred,
+              "fmt %d op %u stuck %d: deferral state left behind (defer %d, "
+              "list %p)", fmt, op, stuck, (int)a->dma_defer, a->dma_deferred);
     CHECK(nlive > 0, "fmt %d op %u stuck %d: blocks were held at the stall", fmt, op, stuck);
     CHECK(bad == 0, "fmt %d op %u stuck %d: %d blocks were freed early, twice, with another "
           "size, or not after the acknowledgement (acked %d)", fmt, op, stuck, bad,
@@ -6543,6 +6546,8 @@ static gve bring_up_opts_rec(const u16 *opts, int n, int ncpu)
     gve a = bring_up_opts(opts, n, ncpu);
     g_contig_override = NULL;
     a->contiguous = record_heap();
+    CHECK(!a->dma_defer && !a->dma_deferred,
+          "bring-up left deferral state behind (defer %d)", (int)a->dma_defer);
     return a;
 }
 
@@ -6587,23 +6592,35 @@ static void scenario_reset_rx_pbufs_leak(void)
 {
     rprintf("scenario_reset_rx_pbufs_leak\n");
     int saved_tp = total_processors;
-    gve a = bring_up_rec(GVE_DEV_OPT_ID_DQO_RDA, 1);
-    gve_rx_dqo_queue rx = &a->rx_dqo[0];
-    int posted = 0;
-    for (u32 i = 0; i < rx->num_bufs; i++)
-        if (rx->pbufs[i])
-            posted++;
-    int live = pbufs_live;
-    g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_RX_QUEUE;
-    g_pfn_hold = -1;
-    reset_logged(a);
-    reset_knobs_clear();
-    g_adminq_noanswer_op = 0;
-    CHECK(posted > 0, "RX buffers were posted (%d)", posted);
-    CHECK(gve_dead(a), "the adapter is dead");
-    CHECK(pbufs_live >= live, "%d RX buffers posted to a device that never "
-          "let go were freed", live - pbufs_live);
-    CHECK(!a->dma_defer && !a->dma_deferred, "deferral state clean");
+    for (int timeout = 0; timeout < 2; timeout++) {
+        gve a = bring_up_rec(GVE_DEV_OPT_ID_DQO_RDA, 1);
+        gve_rx_dqo_queue rx = &a->rx_dqo[0];
+        int posted = 0;
+        for (u32 i = 0; i < rx->num_bufs; i++)
+            if (rx->pbufs[i])
+                posted++;
+        int live = pbufs_live;
+        if (timeout) {
+            g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_RX_QUEUE;
+            g_pfn_hold = -1;
+        }
+        reset_logged(a);
+        reset_knobs_clear();
+        g_adminq_noanswer_op = 0;
+        CHECK(posted > 0, "RX buffers were posted (%d)", posted);
+        if (timeout) {
+            CHECK(gve_dead(a), "the adapter is dead");
+            CHECK(pbufs_live >= live, "%d RX buffers posted to a device that "
+                  "never let go were freed", live - pbufs_live);
+        } else {
+            /* control: a healthy reset frees the old buffers (and posts as
+             * many new ones) */
+            CHECK(pbufs_live == live, "a healthy reset left %d RX buffers "
+                  "behind (live %d, before %d)", pbufs_live - live,
+                  pbufs_live, live);
+        }
+        CHECK(!a->dma_defer && !a->dma_deferred, "deferral state clean");
+    }
     total_processors = saved_tp;
 }
 
@@ -6686,6 +6703,48 @@ static void scenario_setup_timeout(void)
     total_processors = saved_tp;
 }
 
+
+/* Scenario 99: a command times out during probe (gve_init): the descriptor
+ * or driver_info page the device was given is freed only after the PFN-0
+ * read-back, and never when the device does not let go. */
+static void scenario_probe_timeout(void)
+{
+    rprintf("scenario_probe_timeout\n");
+    int saved_tp = total_processors;
+    static const u32 ops[] = {
+        GVE_ADMINQ_DESCRIBE_DEVICE, GVE_ADMINQ_VERIFY_DRIVER_COMPATIBILITY,
+    };
+    for (unsigned k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
+        for (int stuck = 0; stuck < 2; stuck++) {
+            g_desc_nopts = 1; g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
+            g_max_tx = g_max_rx = 8; g_msix = 64; g_msix_avail = 64;
+            g_msix_setup_fail_after = -1; total_processors = 1;
+            g_adminq = NULL; g_probe = 0; g_life_netif = 0;
+            g_dead_bar = NULL;
+            g_rec_nofree = true;
+            g_rec_nfrees = 0;
+            g_rec_nallocs = 0;
+            g_nev = 0;
+            g_ev_on = true;
+            g_adminq_noanswer_op = ops[k];
+            g_pfn_hold = stuck ? -1 : 1;
+            g_pfn0_stomp = true;
+            g_contig_override = record_heap();
+            init_gve((kernel_heaps)0);
+            boolean pr = apply(g_probe, (pci_dev)pointer_from_u64(0x42));
+            g_contig_override = NULL;
+            g_ev_on = false;
+            g_pfn0_stomp = false;
+            reset_knobs_clear();
+            g_adminq_noanswer_op = 0;
+            CHECK(!pr, "op %u stuck %d: probe fails when the command times "
+                  "out", ops[k], stuck);
+            /* the probe freed the adapter: no adapter to look at */
+            check_deferred_blocks(NULL, 8, ops[k], stuck);
+        }
+    }
+    total_processors = saved_tp;
+}
 
 /* Scenario 93: a reset request the device raises while the reset runs is not
  * lost: the status is read again once RESETTING is clear and another reset
@@ -6896,6 +6955,7 @@ int main(int argc, char **argv)
         S(scenario_reset_rx_pbufs_leak),
         S(scenario_reset_tx_pbufs_leak),
         S(scenario_setup_timeout),
+        S(scenario_probe_timeout),
         S(scenario_reset_status_recheck),
         S(scenario_probe_adminq_alloc_fail),
         S(scenario_watchdog_stopped_dqo),

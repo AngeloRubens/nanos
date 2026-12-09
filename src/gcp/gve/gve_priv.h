@@ -864,8 +864,9 @@ typedef struct gve {
     u32    adminq_head;
     u32    adminq_mask;
     boolean adminq_running;   /* cleared on timeout; reset before any admin cmds */
-    boolean dma_defer;        /* reset teardown: keep device memory until the
-                               * admin queue is released (gve_dma_free) */
+    boolean dma_defer;        /* gve_init, gve_setup and gve_reset: device
+                               * memory of a timed-out command is kept until
+                               * the admin queue is released (gve_dma_free) */
     void   *dma_deferred;     /* list of such blocks */
     u8     reset_recheck;     /* resets chained because the device status
                                * still had the RESET bit (bounded) */

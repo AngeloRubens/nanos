@@ -72,15 +72,15 @@ boolean gve_adminq_setup(gve adapter)
  * is the device's acknowledgement that it no longer uses the page; only then
  * is the page freed (the Linux gve_adminq_release does the same).  Returns
  * true when the page was released and freed.  Called by gve_reset
- * (before it registers a fresh page), by the probe failure path and by the
- * failure paths of a reset.  No admin command may be issued once it has
- * been called.
+ * (before it registers a fresh page), by the failure paths of a reset, by
+ * the probe failure path (gve_init err1) and by the failure paths of
+ * gve_setup.  No admin command may be issued once it has been called.
  *
- * Accepted, and the same as Linux: the describe descriptor page and the
- * driver_info page are freed right after their command returns, also when
- * the command failed or timed out.  Only the admin queue page, which the
- * device is told to use for the whole life of the adapter, waits for the
- * device's acknowledgement.
+ * The describe descriptor page and the driver_info page are freed right
+ * after their command returns when it completed.  If it timed out, they are
+ * deferred like the rings (gve_dma_free, dma_defer set by gve_init, gve_setup
+ * and gve_reset) and freed by gve_dma_deferred_done after this release
+ * is acknowledged, or leaked if it is not.
  *
  * Linux and FreeBSD wait for the same acknowledgement without a time limit
  * (Linux only warns once, after GVE_MAX_ADMINQ_RELEASE_CHECK polls, and
@@ -404,9 +404,10 @@ boolean gve_cfg_device_resources(gve adapter)
  * block is leaked.
  *
  * Packet buffers (pbufs) the device may still read or write (posted RX
- * buffers of DQO-RDA, TX packets in flight) are not deferred but leaked:
- * the pbuf pool is not ours to free later without a per-object callback, a
- * dead admin queue is rare and what leaks is bounded by the ring sizes.
+ * buffers of DQO-RDA, TX packets in flight) are not deferred but leaked,
+ * also when the release is later acknowledged: deferral of pbufs was not
+ * implemented.  Accepted for now: it only happens after a timed-out destroy
+ * command, and what leaks is bounded by the ring sizes.
  */
 struct gve_dma_deferred {
     struct gve_dma_deferred *next;
@@ -743,8 +744,9 @@ static void gve_destroy_tx_queue(gve adapter, gve_tx_queue tx,
     tx->desc = NULL;
     if (adapter->raw_addressing) {
         /* If the device may still read the packets (dead admin queue during
-         * a reset or setup), they are leaked, not freed: see
-         * gve_dma_deferring. */
+         * a reset or setup), they are leaked, not freed, and stay leaked
+         * even if the release is acknowledged later: deferral of pbufs was
+         * not implemented (see gve_dma_free). */
         if (!gve_dma_deferring(adapter))
             for (u32 i = 0; i <= tx->mask; i++)
                 if (tx->pending[i])
@@ -1165,8 +1167,10 @@ static void gve_destroy_tx_queue_dqo(gve adapter,
      * (at most GVE_BUF_RING_SIZE pbufs per queue) in a dead adapter. */
 
     u16 desc_cnt = adapter->tx_desc_cnt;
-    /* Free any in-flight pbufs (leaked if the device may still read them:
-     * see gve_dma_deferring). */
+    /* Free any in-flight pbufs (leaked, also after an acknowledged release,
+     * if the device may still read them: see gve_dma_free).  The guard is
+     * not limited to RDA: QPL formats keep copies and have no pending pbuf
+     * to lose. */
     if (!gve_dma_deferring(adapter))
         for (u32 i = 0; i <= tx->mask; i++)
             if (tx->pending[i])
@@ -1361,7 +1365,9 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
      * reference to the pbuf (the device's reference is gone).  Not when the
      * destroy command timed out during a reset or setup: the device may still
      * write into the buffers (DQO-RDA pbufs are the receive buffers), so they
-     * are leaked (see gve_dma_deferring). */
+     * are leaked, also if the release is acknowledged later: deferral of
+     * pbufs was not implemented (see gve_dma_free).  The guard covers RDA
+     * and QPL alike; it changes nothing outside a dead admin queue. */
     if (!gve_dma_deferring(adapter))
         for (u32 i = 0; i < num_bufs; i++)
             if (rx->pbufs[i])

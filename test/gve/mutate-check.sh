@@ -96,6 +96,9 @@ N42 packets the device may still use are freed after a timed-out destroy|gve_adm
 N43 gve_setup does not defer frees of device memory|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/adapter->dma_defer = true;/adapter->dma_defer = false;/|scenario_setup_timeout
 N44 the failed-reset exit leaves dma_defer set|gve_main.c|/^  done:/{n;s/adapter->dma_defer = false;/(void)0;/}|scenario_reset_adminq_release_stuck
 N45 a successful reset leaves dma_defer set|gve_main.c|/Every deferral implies a dead admin queue/,/adapter->dma_defer = false;/s/adapter->dma_defer = false;/(void)0;/|scenario_reset_destroy_timeout
+N46 gve_init does not defer frees of device memory|gve_main.c|/^static boolean gve_init(gve adapter)/,/^}/s/adapter->dma_defer = true;/adapter->dma_defer = false;/|scenario_probe_timeout
+N47 a successful gve_setup leaves dma_defer set|gve_main.c|/No deferral can be pending here/,/adapter->dma_defer = false;/s/adapter->dma_defer = false;/(void)0;/|scenario_reset_destroy_timeout
+N48 DQO RX teardown always leaks the posted buffers|gve_adminq.c|/^static void gve_destroy_rx_queue_dqo/,/^}/s/if (!gve_dma_deferring(adapter))/if (0)/|scenario_reset_rx_pbufs_leak
 "
 
 T=${MUTANT_TIMEOUT:-120}
