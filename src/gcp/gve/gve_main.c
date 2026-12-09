@@ -233,32 +233,19 @@ closure_func_basic(thunk, void, gve_reset)
     gve_teardown_queues(adapter);
     gve_free_device_resources(adapter);
 
-    /* The old admin queue is no longer needed: give it back.  On failure the
-     * page is leaked and no admin command may follow. */
-    if (!gve_adminq_release(adapter)) {
-        msg_err("GVE: reset: the device did not release the admin queue");
-        goto done;
-    }
-    if (!gve_adminq_setup(adapter)) {
-        msg_err("GVE: reset: failed to allocate the admin queue");
-        goto done;
-    }
-    if (!gve_verify_driver_compatibility(adapter))
-        gve_debug("driver compatibility verification not accepted, continuing");
-
     if (!gve_cfg_device_resources(adapter)) {
         msg_err("GVE: reset: failed to reconfigure device resources");
-        goto err_release;
+        goto done;
     }
     if (adapter->dqo && !gve_get_ptype_map_dqo(adapter)) {
         msg_err("GVE: reset: failed to get DQO ptype map");
         gve_free_device_resources(adapter);
-        goto err_release;
+        goto done;
     }
     if (!gve_setup_queues(adapter)) {
         msg_err("GVE: reset: failed to recreate queues");
         gve_free_device_resources(adapter);
-        goto err_release;
+        goto done;
     }
     /* Re-apply RSS after the queues exist (fresh random key); best-effort
      * as at init. */
@@ -301,10 +288,6 @@ closure_func_basic(thunk, void, gve_reset)
     gve_global_unlock(adapter);
     return;
 
-  err_release:
-    /* Failure after the new admin queue was registered: take it back the
-     * safe way (leaked if the device does not acknowledge). */
-    gve_adminq_release(adapter);
   done:
     /* Failure: leave RESETTING and ONGOING_RESET set so the watchdog, the
      * RX service interrupt re-arm and further reset triggers all stay
