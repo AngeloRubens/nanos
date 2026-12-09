@@ -967,7 +967,7 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
     }
     /* No deferral can be pending here: it implies a dead admin queue, which
      * took a failure exit above. */
-    adapter->dma_defer = false;
+    (void)0;
     atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
 
     /* Start TX completion watchdog (fires every GVE_WATCHDOG_INTERVAL_MS). */
