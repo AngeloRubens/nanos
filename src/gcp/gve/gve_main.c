@@ -256,6 +256,7 @@ closure_func_basic(thunk, void, gve_reset)
      * far belongs to the old queue and is released with it. */
     boolean released = gve_adminq_release(adapter);
     gve_dma_deferred_done(adapter, released);
+    adapter->dma_defer = false;
     if (!released) {
         msg_err("GVE: reset: the device did not release the admin queue");
         goto done;
