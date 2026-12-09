@@ -57,24 +57,12 @@ static boolean gve_adminq_wait(gve adapter, u32 cmd_index)
  */
 boolean gve_adminq_release(gve adapter)
 {
+    /* check branch: release fix reverted, page freed without waiting */
     pci_bar_write_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN, 0);
-    for (int i = 0; i < GVE_ADMINQ_RELEASE_POLLS; i++) {
-        u32 pfn = pci_bar_read_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN);
-        if (be32toh(pfn) == 0) {
-            deallocate(adapter->contiguous, adapter->adminq, PAGESIZE);
-            adapter->adminq = NULL;
-            adapter->adminq_running = false;
-            return true;
-        }
-        kernel_delay(milliseconds(GVE_ADMINQ_RELEASE_POLL_MS));
-    }
-    msg_err("GVE: admin queue release timed out, leaking the page, "
-            "marking dead");
+    deallocate(adapter->contiguous, adapter->adminq, PAGESIZE);
+    adapter->adminq = NULL;
     adapter->adminq_running = false;
-    atomic_clear_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
-    atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_RESETTING);
-    atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_ONGOING_RESET);
-    return false;
+    return true;
 }
 
 static struct gve_adminq_command *gve_adminq_new_cmd(gve adapter)
