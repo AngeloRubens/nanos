@@ -48,7 +48,6 @@ void gve_global_unlock(gve adapter)
      * can read the other's old value (seen on arm64: the lock release is a
      * store with only a store barrier before it, the flag access is a
      * relaxed atomic), and the event is lost. */
-    memory_barrier();
     if (atomic_test_and_clear_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY))
         async_apply_bh((thunk)&adapter->link_task);
 }
@@ -74,7 +73,6 @@ closure_func_basic(thunk, void, gve_link_task)
     gve_debug("link task");
     if (!spin_try(&adapter->global_lock)) {
         atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY);
-        memory_barrier();   /* flag store before the lock re-read (see above) */
         if (!spin_try(&adapter->global_lock))
             return;
     }
