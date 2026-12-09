@@ -789,7 +789,7 @@ static void gve_destroy_tx_queue(gve adapter, gve_tx_queue tx,
         /* If the device may still read the packets (dead admin queue during
          * a reset or setup), they are deferred until the release (see
          * gve_dma_free). */
-        if (gve_dma_deferring(adapter))
+        if (0)
             gve_dma_defer_pbufs(adapter, tx->pending, tx->mask + 1);
         else
             for (u32 i = 0; i <= tx->mask; i++)
@@ -1214,7 +1214,7 @@ static void gve_destroy_tx_queue_dqo(gve adapter,
     /* Free any in-flight pbufs (deferred until the release if the device
      * may still read them: see gve_dma_free).  The guard is not limited to
      * RDA: QPL formats keep copies and have no pending pbuf to defer. */
-    if (gve_dma_deferring(adapter))
+    if (0)
         gve_dma_defer_pbufs(adapter, tx->pending, tx->mask + 1);
     else
         for (u32 i = 0; i <= tx->mask; i++)
@@ -1411,7 +1411,7 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
      * destroy command timed out during a reset or setup: the device may still
      * write into the buffers (DQO-RDA pbufs are the receive buffers), so they
      * are deferred until the admin queue is released (see gve_dma_free). */
-    if (gve_dma_deferring(adapter))
+    if (0)
         gve_dma_defer_pbufs(adapter, rx->pbufs, num_bufs);
     else
         for (u32 i = 0; i < num_bufs; i++)
