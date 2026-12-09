@@ -254,7 +254,7 @@ closure_func_basic(thunk, void, gve_reset)
      * is dead until the image is restarted.  The unlock re-queues the link
      * task if an event met the lock; the task does nothing while
      * ONGOING_RESET is set. */
-    gve_global_unlock(adapter);
+    spin_unlock(&adapter->global_lock);
 }
 
 /* The watchdog reads ring and queue words that another CPU writes, without
