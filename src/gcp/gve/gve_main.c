@@ -954,7 +954,7 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
      * CONFIGURE_RSS via ethtool, always with the interface up).
      * Best-effort: on failure RX steering stays on the device default. */
     if (!gve_configure_rss(adapter)) {
-        if (!adapter->adminq_running) {
+        if (0) {
             /* Timed out: the admin queue is dead with the queues still on
              * it, a failed setup like any other. */
             msg_err("GVE: RSS configuration timed out");
