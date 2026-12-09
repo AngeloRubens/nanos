@@ -98,8 +98,7 @@ N44 the failed-reset exit leaves dma_defer set|gve_main.c|/^  done:/{n;s/adapter
 N45 a successful reset leaves dma_defer set|gve_main.c|/Every deferral implies a dead admin queue/,/adapter->dma_defer = false;/s/adapter->dma_defer = false;/(void)0;/|scenario_reset_destroy_timeout
 N46 gve_init does not defer frees of device memory|gve_main.c|/^static boolean gve_init(gve adapter)/,/^}/s/adapter->dma_defer = true;/adapter->dma_defer = false;/|scenario_probe_timeout
 N47 a successful gve_setup leaves dma_defer set|gve_main.c|/No deferral can be pending here/,/adapter->dma_defer = false;/s/adapter->dma_defer = false;/(void)0;/|scenario_reset_destroy_timeout
-N48 deferred packets are freed at once and again at the release|gve_adminq.c|s/^    node->pbufs = true;$/&
-    for (u32 q = 0; q < cnt; q++) pbuf_free(arr[q]);/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
+N48 deferred packets are freed at once and again at the release|gve_adminq.c|s/^    node->pbufs = true;$/    node->pbufs = true; for (u32 q = 0; q < cnt; q++) pbuf_free(arr[q]);/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
 N49 deferred packets are never freed after an acknowledged release|gve_adminq.c|s/^    if (released)$/    if (0)/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
 N50 admin command wait budget back to 64 polls (0.3 s)|gve_priv.h|s/#define GVE_ADMINQ_MAX_POLLS    2000/#define GVE_ADMINQ_MAX_POLLS    64/|scenario_adminq_wait_budget
 "
