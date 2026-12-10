@@ -113,7 +113,19 @@ typedef struct netsock {
  * current state of a socket). */
 #define SOCK_TCP_CFG_FLAGS   TF_NODELAY
 
-#define netsock_lock(s)     spin_lock(&(s)->sock.f.lock)
+static struct { u64 n, ns, max, pn, pns; volatile boolean printing; } lkdiag;
+#define netsock_lock(s) do { \
+    spinlock _l = &(s)->sock.f.lock; \
+    if (!spin_try(_l)) { \
+        u64 _t0 = nsec_from_timestamp(uptime()); \
+        boolean _p = lkdiag.printing; \
+        spin_lock(_l); \
+        u64 _d = nsec_from_timestamp(uptime()) - _t0; \
+        lkdiag.n++; lkdiag.ns += _d; \
+        if (_d > lkdiag.max) lkdiag.max = _d; \
+        if (_p) { lkdiag.pn++; lkdiag.pns += _d; } \
+    } \
+} while (0)
 #define netsock_unlock(s)   spin_unlock(&(s)->sock.f.lock)
 
 #define DEFAULT_SO_RCVBUF   0x34000 /* same as Linux */
@@ -2150,11 +2162,12 @@ static void accdiag_report(netsock s, int who)
     if (t - accdiag.last < 1000000000ull)
         return;
     accdiag.last = t;
-    rprintf("ACCDIAG %d qlen %d pend %d enq %ld over %ld bh %ld ok %ld dead %ld blk %ld a4 %ld ev %ld res %ld wk %ld done %ld prn %ld prus %ld prmaxus %ld\n", who,
+    rprintf("ACCDIAG %d qlen %d pend %d enq %ld over %ld bh %ld ok %ld dead %ld blk %ld a4 %ld ev %ld res %ld wk %ld done %ld prn %ld prus %ld prmaxus %ld lkn %ld lkus %ld lkmaxus %ld lkpn %ld lkpus %ld\n", who,
             (int)queue_length(s->incoming), (int)((struct tcp_pcb_listen *)s->info.tcp.lw)->accepts_pending,
             accdiag.enq_ok, accdiag.overrun, accdiag.bh_calls, accdiag.bh_ok, accdiag.bh_dead,
             accdiag.bh_block, accdiag.a4, accdiag.ev, accdiag.resumed, accdiag.wk, accdiag.done,
-            accdiag.pr_n, accdiag.pr_ns / 1000, accdiag.pr_max / 1000);
+            accdiag.pr_n, accdiag.pr_ns / 1000, accdiag.pr_max / 1000,
+            lkdiag.n, lkdiag.ns / 1000, lkdiag.max / 1000, lkdiag.pn, lkdiag.pns / 1000);
 }
 
 static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
@@ -2189,7 +2202,9 @@ static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
     tcp_sent(lw, lwip_tcp_sent);
     if (!enqueue(s->incoming, sn)) {
         u64 t0 = nsec_from_timestamp(uptime());
+        lkdiag.printing = true;
         msg_err("%s queue overrun", func_ss);
+        lkdiag.printing = false;
         u64 dt = nsec_from_timestamp(uptime()) - t0;
         accdiag.pr_n++;
         accdiag.pr_ns += dt;
