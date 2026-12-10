@@ -114,16 +114,21 @@ typedef struct netsock {
 #define SOCK_TCP_CFG_FLAGS   TF_NODELAY
 
 static struct { u64 n, ns, max, pn, pns; volatile boolean printing; } lkdiag;
+static struct { u64 n, ns, pn, pns, ln, lns; } lkline[4096];
 #define netsock_lock(s) do { \
     spinlock _l = &(s)->sock.f.lock; \
     if (!spin_try(_l)) { \
         u64 _t0 = nsec_from_timestamp(uptime()); \
         boolean _p = lkdiag.printing; \
+        boolean _ls = ((s)->sock.type == SOCK_STREAM && (s)->info.tcp.state == TCP_SOCK_LISTENING); \
         spin_lock(_l); \
         u64 _d = nsec_from_timestamp(uptime()) - _t0; \
         lkdiag.n++; lkdiag.ns += _d; \
         if (_d > lkdiag.max) lkdiag.max = _d; \
         if (_p) { lkdiag.pn++; lkdiag.pns += _d; } \
+        lkline[__LINE__ & 4095].n++; lkline[__LINE__ & 4095].ns += _d; \
+        if (_p) { lkline[__LINE__ & 4095].pn++; lkline[__LINE__ & 4095].pns += _d; } \
+        if (_ls) { lkline[__LINE__ & 4095].ln++; lkline[__LINE__ & 4095].lns += _d; } \
     } \
 } while (0)
 #define netsock_unlock(s)   spin_unlock(&(s)->sock.f.lock)
@@ -2168,6 +2173,13 @@ static void accdiag_report(netsock s, int who)
             accdiag.bh_block, accdiag.a4, accdiag.ev, accdiag.resumed, accdiag.wk, accdiag.done,
             accdiag.pr_n, accdiag.pr_ns / 1000, accdiag.pr_max / 1000,
             lkdiag.n, lkdiag.ns / 1000, lkdiag.max / 1000, lkdiag.pn, lkdiag.pns / 1000);
+    static int rep;
+    if ((++rep % 5) == 0) {
+        for (int i = 0; i < 4096; i++)
+            if (lkline[i].n)
+                rprintf("LKLINE %d n %ld us %ld pn %ld pus %ld ln %ld lus %ld\n", i, lkline[i].n, lkline[i].ns / 1000,
+                        lkline[i].pn, lkline[i].pns / 1000, lkline[i].ln, lkline[i].lns / 1000);
+    }
 }
 
 static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
