@@ -200,7 +200,7 @@ static netsock get_netsock(struct sock *sock)
 }
 
 static struct {
-    u64 enq_ok, overrun, bh_calls, bh_ok, bh_dead, bh_block, last, a4, ev, resumed, wk, done;
+    u64 enq_ok, overrun, bh_calls, bh_ok, bh_dead, bh_block, last, a4, ev, resumed, wk, done, pr_n, pr_ns, pr_max;
 } accdiag;
 
 static u32 netsock_events_locked(netsock s)
@@ -2150,10 +2150,11 @@ static void accdiag_report(netsock s, int who)
     if (t - accdiag.last < 1000000000ull)
         return;
     accdiag.last = t;
-    rprintf("ACCDIAG %d qlen %d pend %d enq %ld over %ld bh %ld ok %ld dead %ld blk %ld a4 %ld ev %ld res %ld wk %ld done %ld\n", who,
+    rprintf("ACCDIAG %d qlen %d pend %d enq %ld over %ld bh %ld ok %ld dead %ld blk %ld a4 %ld ev %ld res %ld wk %ld done %ld prn %ld prus %ld prmaxus %ld\n", who,
             (int)queue_length(s->incoming), (int)((struct tcp_pcb_listen *)s->info.tcp.lw)->accepts_pending,
             accdiag.enq_ok, accdiag.overrun, accdiag.bh_calls, accdiag.bh_ok, accdiag.bh_dead,
-            accdiag.bh_block, accdiag.a4, accdiag.ev, accdiag.resumed, accdiag.wk, accdiag.done);
+            accdiag.bh_block, accdiag.a4, accdiag.ev, accdiag.resumed, accdiag.wk, accdiag.done,
+            accdiag.pr_n, accdiag.pr_ns / 1000, accdiag.pr_max / 1000);
 }
 
 static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
@@ -2187,7 +2188,13 @@ static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
     tcp_err(lw, lwip_tcp_conn_err);
     tcp_sent(lw, lwip_tcp_sent);
     if (!enqueue(s->incoming, sn)) {
+        u64 t0 = nsec_from_timestamp(uptime());
         msg_err("%s queue overrun", func_ss);
+        u64 dt = nsec_from_timestamp(uptime()) - t0;
+        accdiag.pr_n++;
+        accdiag.pr_ns += dt;
+        if (dt > accdiag.pr_max)
+            accdiag.pr_max = dt;
         accdiag.overrun++;
         accdiag_report(s, 1);
         err = ERR_BUF;      /* lwIP will do tcp_abort */
