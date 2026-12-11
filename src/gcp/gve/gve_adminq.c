@@ -320,9 +320,9 @@ boolean gve_describe_device(gve adapter)
         } else if (opt_gqi_rda) {
             adapter->raw_addressing = true;
         }   /* else: GQI-QPL fallback (all flags false) */
-        rprintf("GVE-HW: default format chosen by priority: %s\n",
-                adapter->dqo ? (adapter->dqo_qpl ? "DQO-QPL" : "DQO-RDA") :
-                adapter->raw_addressing ? "GQI-RDA" : "GQI-QPL");
+        rprintf("GVE-HW: default format chosen by priority (dqo %d, dqo_qpl %d, "
+                "raw_addressing %d)\n", adapter->dqo, adapter->dqo_qpl,
+                adapter->raw_addressing);
 
         /* DQO-QPL does not use the GQI tx_pages_per_qpl descriptor
          * field (which may be 0 there): reserve one
@@ -1540,9 +1540,8 @@ void gve_hw_force_format(gve adapter)
         adapter->rx_desc_cnt > adapter->rx_data_slot_cnt)
         adapter->rx_desc_cnt = adapter->rx_data_slot_cnt;
     adapter->rx_desc_cnt_dev = adapter->rx_desc_cnt;
-    rprintf("GVE-HW: gve_debug_format: forced format %s (dqo %d, dqo_qpl %d, "
+    rprintf("GVE-HW: gve_debug_format: forced format (dqo %d, dqo_qpl %d, "
             "raw_addressing %d, rx_desc %d, tx_pages_per_qpl %d)\n",
-            dqo ? (qpl ? "DQO-QPL" : "DQO-RDA") : raw ? "GQI-RDA" : "GQI-QPL",
             dqo, qpl, raw, adapter->rx_desc_cnt, adapter->tx_pages_per_qpl);
 }
 

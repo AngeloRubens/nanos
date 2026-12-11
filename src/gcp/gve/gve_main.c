@@ -31,13 +31,6 @@
 #include "gve_priv.h"
 
 /* hwtest: name of the queue format chosen in gve_describe_device */
-static const char *gve_hw_format(gve adapter)
-{
-    if (adapter->dqo)
-        return adapter->dqo_qpl ? "DQO_QPL" : "DQO_RDA";
-    return adapter->raw_addressing ? "GQI_RDA" : "GQI_QPL";
-}
-
 /* ------------------------------------------------------------------ */
 /* Link status                                                          */
 /* ------------------------------------------------------------------ */
@@ -228,10 +221,10 @@ closure_func_basic(thunk, void, gve_reset)
     struct netif *net_if = &adapter->ndev.n;
     rprintf("GVE: starting adapter reset\n");
     timestamp hw_t0 = uptime();
-    rprintf("GVE-HW: [%ld ms] reset start: pci revid 0x%x, queue format %s "
+    rprintf("GVE-HW: [%ld ms] reset start: pci revid 0x%x, queue format "
             "(dqo %d, dqo_qpl %d, raw_addressing %d)\n",
             msec_from_timestamp(hw_t0), pci_get_revid(adapter->pdev),
-            gve_hw_format(adapter), adapter->dqo, adapter->dqo_qpl,
+            adapter->dqo, adapter->dqo_qpl,
             adapter->raw_addressing);
 
     spin_lock(&adapter->global_lock);
@@ -909,10 +902,10 @@ static boolean gve_init(gve adapter)
         goto err1;
     }
     adapter->dma_defer = false;
-    rprintf("GVE-HW: [%ld ms] gve_init: pci revid 0x%x, queue format %s "
+    rprintf("GVE-HW: [%ld ms] gve_init: pci revid 0x%x, queue format "
             "(dqo %d, dqo_qpl %d, raw_addressing %d), DEVICE_STATUS 0x%x\n",
             msec_from_timestamp(uptime()), pci_get_revid(adapter->pdev),
-            gve_hw_format(adapter), adapter->dqo, adapter->dqo_qpl,
+            adapter->dqo, adapter->dqo_qpl,
             adapter->raw_addressing,
             be32toh(pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS)));
     return true;
