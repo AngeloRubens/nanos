@@ -1,0 +1,73 @@
+TEMPORARY gVNIC hardware-test build (branch gve-hwtest of the fork).
+Never merge into gve-fixes.  x86_64 only.
+
+Artifact nanos-hwtest-x86_64 contains:
+  boot.img  kernel.img  mkfs  (dump)  COMMIT  SHA256SUMS  README
+Layout matches what ops takes through the Boot, Kernel and Mkfs keys of its
+config (not verified here: see the note at the end).
+
+1. Unpack and make mkfs executable
+     unzip nanos-hwtest-x86_64.zip -d nanos-hwtest && cd nanos-hwtest
+     chmod +x mkfs && sha256sum -c SHA256SUMS
+   (the artifact download from "gh run download" already unzips it)
+
+2. Minimal HTTP server (any static x86_64 Linux binary or an ops package,
+   here the Go example server)
+     cat > server.go <<'X'
+     package main
+     import ("fmt";"net/http")
+     func main(){ http.HandleFunc("/",func(w http.ResponseWriter,r *http.Request){fmt.Fprintln(w,"hello from nanos")}); http.ListenAndServe(":8080",nil) }
+     X
+     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o server server.go
+
+3. Config using this kernel (config.json).  Replace D by the absolute path
+   of the nanos-hwtest directory.  The "Debug" keys of the driver go into
+   ManifestPassthrough (root tuple); all are optional, default off.
+     {
+       "Boot":   "D/boot.img",
+       "Kernel": "D/kernel.img",
+       "Mkfs":   "D/mkfs",
+       "RunConfig": {"Ports": ["8080"]},
+       "ManifestPassthrough": {
+         "gve_debug_reset_after": "60",
+         "gve_debug_reset_count": "3",
+         "gve_debug_reset_interval": "30",
+         "gve_debug_format": "dqo_rda",
+         "gve_debug_queues": "2"
+       }
+     }
+
+4. Image and instance on GCP (project and bucket are yours)
+     ops image create -t gcp -c config.json -i gve-hwtest-http \
+         --package-less server   # or: ops image create -t gcp -c config.json -a server -i gve-hwtest-http
+     ops instance create gve-hwtest-http -t gcp -c config.json \
+         -z <zone> -p <project> --machine-type n2-standard-4 \
+         --nic-type GVNIC   # check "ops instance create --help" for the exact flag
+   The image must be created with the GVNIC guest OS feature (gcloud
+   compute images create ... --guest-os-features=GVNIC) if ops does not set it.
+   Read the serial console: lines start with "GVE-HW:".
+
+Driver debug options (root tuple, via ManifestPassthrough; values are strings)
+  gve_debug_reset_after     seconds after queue setup of the first forced reset;
+                            unset or 0 = hook off (default)
+  gve_debug_reset_count     number of forced resets (default 1)
+  gve_debug_reset_interval  seconds between resets (default 30)
+  gve_debug_format          gqi_qpl | gqi_rda | dqo_qpl | dqo_rda.  Forces the
+                            format only if the device advertised it (gqi_qpl
+                            also if no format option is advertised); otherwise
+                            logs "format not offered by this device" and keeps
+                            the default (priority DQO-RDA > DQO-QPL > GQI-RDA >
+                            GQI-QPL).
+  gve_debug_queues          cap on the number of queue pairs (never raises it)
+
+Log lines (serial console), all prefixed GVE-HW:
+  every device option id and length, the default format, the forced format,
+  queue pairs used and device maxima, adminq PFN written, release polls and
+  microseconds, pci revid, DEVICE_STATUS before release / after rebuild,
+  ADMINQ_EVT_CNT after the new registration, per-reset SUMMARY (SUCCESS or
+  FAILURE, total ms), and each forced reset with the uptime in ms.
+
+Note: the ops flags above (Mkfs key, ManifestPassthrough, nic type) were not
+run from this build; check them against your ops version.  Fallback if ops
+rejects a key: copy boot.img, kernel.img and mkfs over the same files of the
+nanos version directory under ~/.ops/<version>/ (keep a backup).
