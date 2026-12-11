@@ -386,7 +386,7 @@ boolean gve_cfg_device_resources(gve adapter)
         htobe64(physical_from_virtual(adapter->irq_db_indices));
     cmd->cfg_dev_resources.num_counters =
         htobe32(adapter->num_event_counters);
-    cmd->cfg_dev_resources.num_irq_dbs   = htobe32(nirq);
+    cmd->cfg_dev_resources.num_irq_dbs   = htobe32(nirq - 1);
     cmd->cfg_dev_resources.irq_db_stride =
         htobe32(sizeof(*adapter->irq_db_indices));
     cmd->cfg_dev_resources.ntfy_blk_msix_base_idx = htobe32(0);
