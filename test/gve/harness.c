@@ -578,6 +578,8 @@ void kernel_delay(timestamp t)
     }
 }
 static int g_msix = 64;
+static u32 g_cfg_irq_dbs;             /* num_irq_dbs of the last CONFIGURE_DEVICE_RESOURCES */
+static int g_cfg_count;               /* how many were seen */
 int pci_get_msix_count(pci_dev d) { return g_msix; }
 
 static struct pci_bar *g_reg_bar;     /* the adapter's register BAR */
@@ -755,8 +757,20 @@ static void adminq_process(struct gve_adminq_command *cmd)
         g_qpl_pages[id & 63] = 0;
         break;
     }
+    case GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES: {
+        /* The real device counts only the notify blocks (MSI-X vectors minus
+         * the management one) and rejects more. */
+        u32 n = be32toh(cmd->cfg_dev_resources.num_irq_dbs);
+        g_cfg_irq_dbs = n;
+        g_cfg_count++;
+        if (g_msix > 1 && n > (u32)(g_msix - 1)) {
+            cmd->status = htobe32(GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT);
+            return;
+        }
+        break;
+    }
     default:
-        break;   /* verify / cfg-resources / ptype / destroy */
+        break;   /* verify / ptype / destroy */
     }
     if (op == g_adminq_fail_op)
         cmd->status = htobe32(GVE_ADMINQ_COMMAND_ERROR_ABORTED);
@@ -6505,6 +6519,48 @@ static void scenario_reset_destroy_timeout(void)
     total_processors = saved_tp;
 }
 
+/* The interrupt doorbell count sent to the device is the number of notify
+ * blocks (2 per queue pair), not counting the management block.  The fake
+ * device has msix = 2*nq + 1 vectors, as GCP gVNIC does (5 for 2 pairs), and
+ * rejects a larger count; the count is checked at setup and after a reset. */
+static void scenario_cfg_irq_db_count(void)
+{
+    rprintf("scenario_cfg_irq_db_count\n");
+    int saved_tp = total_processors;
+    for (int nq = 1; nq <= 2; nq++) {
+        g_desc_nopts = 1;
+        g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
+        g_max_tx = g_max_rx = 8;
+        g_msix = 2 * nq + 1; g_msix_avail = 2 * nq + 1;
+        g_msix_setup_fail_after = -1;
+        msix_state_reset();
+        total_processors = 8;
+        g_adminq = NULL; g_probe = 0; g_life_netif = 0;
+        g_cfg_count = 0; g_cfg_irq_dbs = 0;
+        init_gve((kernel_heaps)0);
+        apply(g_probe, (pci_dev)pointer_from_u64(0x42));
+        gve a = g_life_netif->state;
+        apply((netif_dev_setup)&a->ndev.setup, (tuple)0);
+        CHECK((int)a->num_queues == nq, "nq %d: queue pairs (%d)", nq,
+              (int)a->num_queues);
+        CHECK(g_cfg_count >= 1 && g_cfg_irq_dbs == (u32)(2 * nq),
+              "nq %d: setup sent %d interrupt doorbells, want %d", nq,
+              (int)g_cfg_irq_dbs, 2 * nq);
+        CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+              "nq %d: the device accepted the setup", nq);
+        int before = g_cfg_count;
+        g_cfg_irq_dbs = 0;
+        reset_logged(a);
+        CHECK(g_cfg_count > before && g_cfg_irq_dbs == (u32)(2 * nq),
+              "nq %d: reset sent %d interrupt doorbells, want %d", nq,
+              (int)g_cfg_irq_dbs, 2 * nq);
+        CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+              "nq %d: the device accepted the reset", nq);
+    }
+    g_msix = 64; g_msix_avail = 64;
+    total_processors = saved_tp;
+}
+
 /* Scenario 92b: an admin command times out while the reset rebuilds the
  * queues: what the device was given since the new registration is kept until
  * the second release of the admin queue, for every format and for each of the
@@ -7100,6 +7156,7 @@ int main(int argc, char **argv)
         S(scenario_reset_adminq_failures),
         S(scenario_reset_on_dead_adapter),
         S(scenario_reset_destroy_timeout),
+        S(scenario_cfg_irq_db_count),
         S(scenario_reset_rebuild_timeout),
         S(scenario_reset_rss_timeout),
         S(scenario_reset_rx_pbufs_leak),

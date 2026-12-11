@@ -362,7 +362,13 @@ boolean gve_cfg_device_resources(gve adapter)
         htobe64(physical_from_virtual(adapter->irq_db_indices));
     cmd->cfg_dev_resources.num_counters =
         htobe32(adapter->num_event_counters);
-    cmd->cfg_dev_resources.num_irq_dbs   = htobe32(nirq);
+    /* Only the notify blocks are counted (2*nq: TX then RX), not the
+     * management block that follows them in the array: the device rejects
+     * the command with INVALID_ARGUMENT when the management block is
+     * included (seen on GCP gVNIC with 5 MSI-X vectors).  Linux passes
+     * num_ntfy_blks the same way.  The array is still sized for the
+     * management entry (nirq) and freed with that size. */
+    cmd->cfg_dev_resources.num_irq_dbs   = htobe32(GVE_IRQ_DB_MGMT(nq));
     cmd->cfg_dev_resources.irq_db_stride =
         htobe32(sizeof(*adapter->irq_db_indices));
     cmd->cfg_dev_resources.ntfy_blk_msix_base_idx = htobe32(0);

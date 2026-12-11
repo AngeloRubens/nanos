@@ -103,6 +103,7 @@ N49 deferred packets are never freed after an acknowledged release|gve_adminq.c|
 N50 admin command wait budget back to 64 polls (0.3 s)|gve_priv.h|s/#define GVE_ADMINQ_MAX_POLLS    2000/#define GVE_ADMINQ_MAX_POLLS    64/|scenario_adminq_wait_budget
 N51 pbuf array not given back when the deferral node cannot be allocated|gve_adminq.c|/^    if (node == INVALID_ADDRESS) {/,/^    }/s/^        deallocate(adapter->general, arr, cnt \* sizeof(\*arr));$/        (void)0;/|scenario_defer_pbufs_alloc_fail
 N52 packets are always deferred, also by a healthy reset|gve_adminq.c|s/if (gve_dma_deferring(adapter))$/if (1)/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
+N53 the management block is counted in num_irq_dbs|gve_adminq.c|s/htobe32(GVE_IRQ_DB_MGMT(nq));/htobe32(GVE_IRQ_DB_COUNT(nq));/|scenario_cfg_irq_db_count
 "
 
 T=${MUTANT_TIMEOUT:-120}
