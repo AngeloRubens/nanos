@@ -154,6 +154,7 @@ static boolean gve_adminq_execute_cmd(gve adapter,
     read_barrier();
     u32 status = be32toh(cmd->status);
     gve_debug("cmd %d, status %d", be32toh(cmd->opcode), status);
+    rprintf("GVE-HW: admin cmd opcode %d status 0x%x\n", be32toh(cmd->opcode), status);
     return (status == GVE_ADMINQ_COMMAND_PASSED);
 }
 
@@ -393,6 +394,9 @@ boolean gve_cfg_device_resources(gve adapter)
         adapter->dqo ? (adapter->dqo_qpl ? GVE_DQO_QPL_FORMAT : GVE_DQO_RDA_FORMAT) :
         adapter->raw_addressing ? GVE_GQI_RDA_FORMAT : GVE_GQI_QPL_FORMAT;
 
+    rprintf("GVE-HW: cfg_dev_resources: counters %d irq_dbs %d stride %d msix_base 0 format %d nq %d\n",
+            adapter->num_event_counters, nirq, (int)sizeof(*adapter->irq_db_indices),
+            (int)be32toh(cmd->cfg_dev_resources.queue_format), nq);
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
     if (success)
         return true;
