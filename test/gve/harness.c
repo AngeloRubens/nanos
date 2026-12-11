@@ -758,8 +758,10 @@ static void adminq_process(struct gve_adminq_command *cmd)
         break;
     }
     case GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES: {
-        /* The real device counts only the notify blocks (MSI-X vectors minus
-         * the management one) and rejects more. */
+        /* Model of the real device: it takes the notify blocks only, the
+         * MSI-X vectors minus the management one.  Measured on GCP gVNIC:
+         * with 5 vectors it rejected 5 and accepted 4; with 9 vectors (c3)
+         * it accepted 4 doorbells for 2 queues and 8 for 4 queues. */
         u32 n = be32toh(cmd->cfg_dev_resources.num_irq_dbs);
         g_cfg_irq_dbs = n;
         g_cfg_count++;
@@ -6521,41 +6523,50 @@ static void scenario_reset_destroy_timeout(void)
 
 /* The interrupt doorbell count sent to the device is the number of notify
  * blocks (2 per queue pair), not counting the management block.  The fake
- * device has msix = 2*nq + 1 vectors, as GCP gVNIC does (5 for 2 pairs), and
- * rejects a larger count; the count is checked at setup and after a reset. */
+ * device rejects a count above its vectors minus one.  Cases: msix = 2*nq+1
+ * as on GCP gVNIC (5 vectors for 2 pairs), and nq below what the vectors
+ * allow (5 vectors, one CPU: 2 doorbells, not 4), for DQO and GQI-QPL.  The
+ * count is checked at setup and after a reset. */
 static void scenario_cfg_irq_db_count(void)
 {
     rprintf("scenario_cfg_irq_db_count\n");
+    static const struct { u16 opt; int msix, ncpu, nq; } cases[] = {
+        { GVE_DEV_OPT_ID_DQO_RDA, 3, 8, 1 },
+        { GVE_DEV_OPT_ID_DQO_RDA, 5, 8, 2 },
+        { GVE_DEV_OPT_ID_DQO_RDA, 5, 1, 1 },
+        { 0 /* GQI-QPL */,        5, 8, 2 },
+    };
     int saved_tp = total_processors;
-    for (int nq = 1; nq <= 2; nq++) {
-        g_desc_nopts = 1;
-        g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        int nq = cases[c].nq;
+        g_desc_nopts = cases[c].opt ? 1 : 0;
+        g_desc_opts[0] = cases[c].opt;
         g_max_tx = g_max_rx = 8;
-        g_msix = 2 * nq + 1; g_msix_avail = 2 * nq + 1;
+        g_msix = cases[c].msix; g_msix_avail = cases[c].msix;
         g_msix_setup_fail_after = -1;
         msix_state_reset();
-        total_processors = 8;
+        total_processors = cases[c].ncpu;
         g_adminq = NULL; g_probe = 0; g_life_netif = 0;
         g_cfg_count = 0; g_cfg_irq_dbs = 0;
         init_gve((kernel_heaps)0);
         apply(g_probe, (pci_dev)pointer_from_u64(0x42));
         gve a = g_life_netif->state;
         apply((netif_dev_setup)&a->ndev.setup, (tuple)0);
-        CHECK((int)a->num_queues == nq, "nq %d: queue pairs (%d)", nq,
+        CHECK((int)a->num_queues == nq, "case %u: queue pairs (%d)", c,
               (int)a->num_queues);
         CHECK(g_cfg_count >= 1 && g_cfg_irq_dbs == (u32)(2 * nq),
-              "nq %d: setup sent %d interrupt doorbells, want %d", nq,
+              "case %u: setup sent %d interrupt doorbells, want %d", c,
               (int)g_cfg_irq_dbs, 2 * nq);
         CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
-              "nq %d: the device accepted the setup", nq);
+              "case %u: the device accepted the setup", c);
         int before = g_cfg_count;
         g_cfg_irq_dbs = 0;
         reset_logged(a);
         CHECK(g_cfg_count > before && g_cfg_irq_dbs == (u32)(2 * nq),
-              "nq %d: reset sent %d interrupt doorbells, want %d", nq,
+              "case %u: reset sent %d interrupt doorbells, want %d", c,
               (int)g_cfg_irq_dbs, 2 * nq);
         CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
-              "nq %d: the device accepted the reset", nq);
+              "case %u: the device accepted the reset", c);
     }
     g_msix = 64; g_msix_avail = 64;
     total_processors = saved_tp;

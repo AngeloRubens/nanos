@@ -377,6 +377,8 @@ struct gve_adminq_command {
  * IRQ DB slots: one TX + one RX per queue pair, plus one management.
  * Layout: [0 .. num_queues-1] = TX, [num_queues .. 2*num_queues-1] = RX,
  *         [2*num_queues] = management.
+ * The management entry is not reported to the device and never written by it
+ * (see gve_cfg_device_resources).
  */
 #define GVE_IRQ_DB_TX(n, q)     ((q))
 #define GVE_IRQ_DB_RX(n, q)     ((n) + (q))
