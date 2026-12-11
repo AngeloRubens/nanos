@@ -3,8 +3,10 @@ Never merge into gve-fixes.  x86_64 only.
 
 Artifact nanos-hwtest-x86_64 contains:
   boot.img  kernel.img  mkfs  (dump)  COMMIT  SHA256SUMS  README
-Layout matches what ops takes through the Boot, Kernel and Mkfs keys of its
-config (not verified here: see the note at the end).
+Boot and Kernel are what ops takes through the Boot and Kernel keys of its
+config (the nanos release.sh smoke test does the same).  mkfs is unchanged by
+this branch: the mkfs that ops already has works; ours is included only for
+completeness.
 
 1. Unpack and make mkfs executable
      unzip nanos-hwtest-x86_64.zip -d nanos-hwtest && cd nanos-hwtest
@@ -26,7 +28,6 @@ config (not verified here: see the note at the end).
      {
        "Boot":   "D/boot.img",
        "Kernel": "D/kernel.img",
-       "Mkfs":   "D/mkfs",
        "RunConfig": {"Ports": ["8080"]},
        "ManifestPassthrough": {
          "gve_debug_reset_after": "60",
@@ -38,8 +39,7 @@ config (not verified here: see the note at the end).
      }
 
 4. Image and instance on GCP (project and bucket are yours)
-     ops image create -t gcp -c config.json -i gve-hwtest-http \
-         --package-less server   # or: ops image create -t gcp -c config.json -a server -i gve-hwtest-http
+     ops image create -t gcp -c config.json -i gve-hwtest-http server
      ops instance create gve-hwtest-http -t gcp -c config.json \
          -z <zone> -p <project> --machine-type n2-standard-4 \
          --nic-type GVNIC   # check "ops instance create --help" for the exact flag
@@ -67,7 +67,7 @@ Log lines (serial console), all prefixed GVE-HW:
   ADMINQ_EVT_CNT after the new registration, per-reset SUMMARY (SUCCESS or
   FAILURE, total ms), and each forced reset with the uptime in ms.
 
-Note: the ops flags above (Mkfs key, ManifestPassthrough, nic type) were not
+Note: the ops flags above (Boot and Kernel keys, ManifestPassthrough, nic type) were not
 run from this build; check them against your ops version.  Fallback if ops
 rejects a key: copy boot.img, kernel.img and mkfs over the same files of the
 nanos version directory under ~/.ops/<version>/ (keep a backup).
