@@ -908,6 +908,14 @@ typedef struct gve {
     struct spinlock global_lock;  /* held during full reset sequence */
     struct timer watchdog_timer;
     closure_struct(timer_handler, watchdog_task);
+    /* hwtest: scheduled reset hook */
+    struct timer hw_reset_timer;
+    closure_struct(timer_handler, hw_reset_task);
+    u32 hw_opt_mask;             /* hwtest: bit n set if option id n advertised */
+    u16 hw_tx_pages_desc;        /* hwtest: tx_pages_per_qpl as in descriptor */
+    u16 hw_rx_desc_orig;         /* hwtest: rx_desc_cnt before GQI clamp */
+    u64 hw_reset_left;
+    u64 hw_reset_total;
     u32 next_monitored_tx_qid;   /* rotation cursor for watchdog TX/RX checks */
     u64 *wd_seen;                /* watchdog scratch bitmap, one bit per TX tag */
     u32 wd_seen_words;
@@ -975,6 +983,7 @@ void    gve_free_device_resources(gve adapter);
 boolean gve_get_ptype_map_dqo(gve adapter);
 boolean gve_configure_rss(gve adapter);
 u32     gve_calc_num_queues(gve adapter, tuple config);
+void    gve_hw_force_format(gve adapter);
 boolean gve_setup_queues(gve adapter);
 void    gve_teardown_queues(gve adapter);
 

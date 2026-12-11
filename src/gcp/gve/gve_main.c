@@ -30,6 +30,14 @@
 
 #include "gve_priv.h"
 
+/* hwtest: name of the queue format chosen in gve_describe_device */
+static const char *gve_hw_format(gve adapter)
+{
+    if (adapter->dqo)
+        return adapter->dqo_qpl ? "DQO_QPL" : "DQO_RDA";
+    return adapter->raw_addressing ? "GQI_RDA" : "GQI_QPL";
+}
+
 /* ------------------------------------------------------------------ */
 /* Link status                                                          */
 /* ------------------------------------------------------------------ */
@@ -219,6 +227,12 @@ closure_func_basic(thunk, void, gve_reset)
     gve adapter = struct_from_field(closure_self(), gve, reset_handler);
     struct netif *net_if = &adapter->ndev.n;
     rprintf("GVE: starting adapter reset\n");
+    timestamp hw_t0 = uptime();
+    rprintf("GVE-HW: [%ld ms] reset start: pci revid 0x%x, queue format %s "
+            "(dqo %d, dqo_qpl %d, raw_addressing %d)\n",
+            msec_from_timestamp(hw_t0), pci_get_revid(adapter->pdev),
+            gve_hw_format(adapter), adapter->dqo, adapter->dqo_qpl,
+            adapter->raw_addressing);
 
     spin_lock(&adapter->global_lock);
     /* ONGOING_RESET is already set on entry only if an earlier reset failed
@@ -254,6 +268,9 @@ closure_func_basic(thunk, void, gve_reset)
     /* The old admin queue is no longer needed: give it back.  On failure the
      * page is leaked and no admin command may follow.  What was deferred so
      * far belongs to the old queue and is released with it. */
+    rprintf("GVE-HW: [%ld ms] reset: DEVICE_STATUS before release 0x%x\n",
+            msec_from_timestamp(uptime()),
+            be32toh(pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS)));
     boolean released = gve_adminq_release(adapter);
     gve_dma_deferred_done(adapter, released);
     if (!released) {
@@ -264,6 +281,10 @@ closure_func_basic(thunk, void, gve_reset)
         msg_err("GVE: reset: failed to allocate the admin queue");
         goto done;
     }
+    rprintf("GVE-HW: [%ld ms] reset: ADMINQ_EVT_CNT right after new "
+            "registration: %d\n", msec_from_timestamp(uptime()),
+            be32toh(pci_bar_read_4(&adapter->reg_bar,
+                                   GVE_REG_ADMINQ_EVT_CNT)));
     if (!gve_verify_driver_compatibility(adapter))
         gve_debug("driver compatibility verification not accepted, continuing");
 
@@ -302,6 +323,12 @@ closure_func_basic(thunk, void, gve_reset)
     gve_netif_set_up(net_if, true);
     gve_turnup_irqs(adapter);
     rprintf("GVE: adapter reset complete\n");
+    rprintf("GVE-HW: [%ld ms] reset: DEVICE_STATUS after rebuild 0x%x\n",
+            msec_from_timestamp(uptime()),
+            be32toh(pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS)));
+    rprintf("GVE-HW: [%ld ms] reset SUMMARY: SUCCESS, total %ld ms\n",
+            msec_from_timestamp(uptime()),
+            msec_from_timestamp(uptime() - hw_t0));
     boolean reset_again = false;
     {
         u32 status = pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS);
@@ -370,6 +397,12 @@ closure_func_basic(thunk, void, gve_reset)
      * this queue and goes with its release. */
     gve_dma_deferred_done(adapter, gve_adminq_release(adapter));
   done:
+    rprintf("GVE-HW: [%ld ms] reset: DEVICE_STATUS at failure 0x%x\n",
+            msec_from_timestamp(uptime()),
+            be32toh(pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS)));
+    rprintf("GVE-HW: [%ld ms] reset SUMMARY: FAILURE, total %ld ms\n",
+            msec_from_timestamp(uptime()),
+            msec_from_timestamp(uptime() - hw_t0));
     adapter->dma_defer = false;
     /* Failure: leave RESETTING and ONGOING_RESET set so the watchdog, the
      * RX service interrupt re-arm and further reset triggers all stay
@@ -876,6 +909,12 @@ static boolean gve_init(gve adapter)
         goto err1;
     }
     adapter->dma_defer = false;
+    rprintf("GVE-HW: [%ld ms] gve_init: pci revid 0x%x, queue format %s "
+            "(dqo %d, dqo_qpl %d, raw_addressing %d), DEVICE_STATUS 0x%x\n",
+            msec_from_timestamp(uptime()), pci_get_revid(adapter->pdev),
+            gve_hw_format(adapter), adapter->dqo, adapter->dqo_qpl,
+            adapter->raw_addressing,
+            be32toh(pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS)));
     return true;
 
   err1:
@@ -892,6 +931,55 @@ static boolean gve_init(gve adapter)
 }
 
 /*
+ * hwtest only: scheduled reset hook.  Root tuple keys (all decimal seconds or
+ * counts, off unless gve_debug_reset_after is set and > 0):
+ *   gve_debug_reset_after     seconds from setup to the first reset
+ *   gve_debug_reset_count     number of resets (default 1)
+ *   gve_debug_reset_interval  seconds between resets (default 30)
+ */
+closure_func_basic(timer_handler, void, gve_hw_reset_task,
+                   u64 expiry, u64 overruns)
+{
+    if (overruns == timer_disabled)
+        return;
+    gve adapter = struct_from_closure(gve, hw_reset_task);
+    if (!adapter->hw_reset_left)
+        return;
+    u64 n = adapter->hw_reset_total - adapter->hw_reset_left + 1;
+    adapter->hw_reset_left--;
+    boolean busy = (adapter->flags & (1ULL << GVE_FLAG_RESETTING)) != 0;
+    rprintf("GVE-HW: [%ld ms] debug reset %ld of %ld firing (reset already "
+            "in progress: %d)\n", msec_from_timestamp(uptime()), n,
+            adapter->hw_reset_total, busy);
+    gve_trigger_reset(adapter);
+}
+
+static void gve_hw_reset_arm(gve adapter)
+{
+    tuple root = get_root_tuple();
+    u64 after = 0, count = 1, interval = 30;
+    if (!root || !get_u64(root, sym_this("gve_debug_reset_after"), &after) ||
+        after == 0)
+        return;
+    get_u64(root, sym_this("gve_debug_reset_count"), &count);
+    get_u64(root, sym_this("gve_debug_reset_interval"), &interval);
+    if (count == 0)
+        return;
+    if (interval == 0)
+        interval = 1;
+    adapter->hw_reset_left = adapter->hw_reset_total = count;
+    rprintf("GVE-HW: [%ld ms] debug reset armed: first after %ld s, count %ld, "
+            "interval %ld s\n", msec_from_timestamp(uptime()), after, count,
+            interval);
+    init_timer(&adapter->hw_reset_timer);
+    register_timer(kernel_timers, &adapter->hw_reset_timer,
+                   CLOCK_ID_MONOTONIC, seconds(after), false,
+                   seconds(interval),
+                   init_closure_func(&adapter->hw_reset_task, timer_handler,
+                                     gve_hw_reset_task));
+}
+
+/*
  * gve_setup — netif_dev setup callback, applied by net.c once the
  * per-interface config tuple is available (after the filesystem is
  * mounted).  This is where the io-queues manifest option can finally be
@@ -904,6 +992,7 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
     gve adapter = struct_from_closure(gve, ndev.setup);
     struct netif *net_if = &adapter->ndev.n;
 
+    gve_hw_force_format(adapter);
     adapter->num_queues = gve_calc_num_queues(adapter, config);
     rprintf("GVE: using %d TX/RX queue pair(s)\n", adapter->num_queues);
 
@@ -1001,6 +1090,7 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
         msg_err("GVE: device requested reset during setup");
         gve_trigger_reset(adapter);
     }
+    gve_hw_reset_arm(adapter);
     return true;
 
   err_intr:

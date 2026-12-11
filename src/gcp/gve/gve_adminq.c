@@ -57,6 +57,10 @@ boolean gve_adminq_setup(gve adapter)
     pci_bar_write_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN,
                     htobe32(physical_from_virtual(adapter->adminq)
                             >> PAGELOG));
+    rprintf("GVE-HW: [%ld ms] adminq_setup: PFN written 0x%lx (phys 0x%lx)\n",
+            msec_from_timestamp(uptime()),
+            (u64)(physical_from_virtual(adapter->adminq) >> PAGELOG),
+            (u64)physical_from_virtual(adapter->adminq));
     adapter->adminq_running = true;
     return true;
 }
@@ -95,10 +99,14 @@ boolean gve_adminq_setup(gve adapter)
  */
 boolean gve_adminq_release(gve adapter)
 {
+    timestamp hw_t0 = uptime();
     pci_bar_write_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN, 0);
     for (int i = 0; i < GVE_ADMINQ_RELEASE_POLLS; i++) {
         u32 pfn = pci_bar_read_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN);
         if (be32toh(pfn) == 0) {
+            rprintf("GVE-HW: [%ld ms] adminq_release: PFN read back 0 after "
+                    "%d poll(s), %ld us\n", msec_from_timestamp(uptime()),
+                    i + 1, usec_from_timestamp(uptime() - hw_t0));
             deallocate(adapter->contiguous, adapter->adminq, PAGESIZE);
             adapter->adminq = NULL;
             adapter->adminq_running = false;
@@ -106,6 +114,10 @@ boolean gve_adminq_release(gve adapter)
         }
         kernel_delay(milliseconds(GVE_ADMINQ_RELEASE_POLL_MS));
     }
+    rprintf("GVE-HW: [%ld ms] adminq_release: TIMEOUT after %d polls, %ld us, "
+            "PFN reg 0x%x\n", msec_from_timestamp(uptime()),
+            GVE_ADMINQ_RELEASE_POLLS, usec_from_timestamp(uptime() - hw_t0),
+            be32toh(pci_bar_read_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN)));
     msg_err("GVE: admin queue release timed out, leaking the page, "
             "marking dead");
     adapter->adminq_running = false;
@@ -267,6 +279,11 @@ boolean gve_describe_device(gve adapter)
          * DQO-RDA > DQO-QPL > GQI-RDA > GQI-QPL. */
         boolean opt_dqo_rda = false, opt_dqo_qpl = false, opt_gqi_rda = false;
         u16 num_opts   = be16toh(desc->num_device_options);
+        adapter->hw_opt_mask = 0;
+        adapter->hw_tx_pages_desc = adapter->tx_pages_per_qpl;
+        adapter->hw_rx_desc_orig = adapter->rx_desc_cnt;
+        rprintf("GVE-HW: descriptor lists %d device option(s), total_length "
+                "%d\n", num_opts, be16toh(desc->total_length));
         /* The device-reported length is untrusted for bounds purposes: the
          * descriptor lives in a single page, so never walk past it. */
         u16 total_len  = MIN(be16toh(desc->total_length), (u16)PAGESIZE);
@@ -281,6 +298,9 @@ boolean gve_describe_device(gve adapter)
             /* the option's payload must lie inside the descriptor too */
             if ((u8 *)(opt + 1) + len > desc_end)
                 break;
+            rprintf("GVE-HW: device option id 0x%x length %d\n", id, len);
+            if (id < 32)
+                adapter->hw_opt_mask |= 1u << id;
             if (id == GVE_DEV_OPT_ID_DQO_RDA)
                 opt_dqo_rda = true;
             else if (id == GVE_DEV_OPT_ID_DQO_QPL)
@@ -300,6 +320,9 @@ boolean gve_describe_device(gve adapter)
         } else if (opt_gqi_rda) {
             adapter->raw_addressing = true;
         }   /* else: GQI-QPL fallback (all flags false) */
+        rprintf("GVE-HW: default format chosen by priority: %s\n",
+                adapter->dqo ? (adapter->dqo_qpl ? "DQO-QPL" : "DQO-RDA") :
+                adapter->raw_addressing ? "GQI-RDA" : "GQI-QPL");
 
         /* DQO-QPL does not use the GQI tx_pages_per_qpl descriptor
          * field (which may be 0 there): reserve one
@@ -1464,6 +1487,65 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
  *   4. CPU count
  *   5. "io-queues" manifest option
  */
+/*
+ * hwtest only: root tuple gve_debug_format = gqi_qpl | gqi_rda | dqo_qpl |
+ * dqo_rda.  Applied from gve_setup (the root tuple is not readable at probe)
+ * before any queue is sized.  Never forces a format the device did not
+ * advertise; GQI-QPL is allowed when advertised or when the device advertised
+ * none of the four format options.
+ */
+void gve_hw_force_format(gve adapter)
+{
+    tuple root = get_root_tuple();
+    string v = root ? get_string(root, sym_this("gve_debug_format")) : 0;
+    if (!v)
+        return;
+    buffer b = (buffer)v;
+    boolean dqo = false, qpl = false, raw = false, ok = false;
+    u32 m = adapter->hw_opt_mask;
+    boolean any_fmt = (m & ((1u << GVE_DEV_OPT_ID_GQI_RAW_ADDRESSING) |
+                            (1u << GVE_DEV_OPT_ID_GQI_RDA) |
+                            (1u << GVE_DEV_OPT_ID_GQI_QPL) |
+                            (1u << GVE_DEV_OPT_ID_DQO_RDA) |
+                            (1u << GVE_DEV_OPT_ID_DQO_QPL))) != 0;
+    if (!buffer_strcmp(b, "dqo_rda")) {
+        dqo = true;
+        ok = (m & (1u << GVE_DEV_OPT_ID_DQO_RDA)) != 0;
+    } else if (!buffer_strcmp(b, "dqo_qpl")) {
+        dqo = qpl = true;
+        ok = (m & (1u << GVE_DEV_OPT_ID_DQO_QPL)) != 0;
+    } else if (!buffer_strcmp(b, "gqi_rda")) {
+        raw = true;
+        ok = (m & ((1u << GVE_DEV_OPT_ID_GQI_RDA) |
+                   (1u << GVE_DEV_OPT_ID_GQI_RAW_ADDRESSING))) != 0;
+    } else if (!buffer_strcmp(b, "gqi_qpl")) {
+        ok = (m & (1u << GVE_DEV_OPT_ID_GQI_QPL)) || !any_fmt;
+    } else {
+        rprintf("GVE-HW: gve_debug_format value not recognised, ignored\n");
+        return;
+    }
+    if (!ok) {
+        rprintf("GVE-HW: gve_debug_format: format not offered by this device "
+                "(option mask 0x%x), keeping the default\n", m);
+        return;
+    }
+    adapter->dqo = dqo;
+    adapter->dqo_qpl = qpl;
+    adapter->raw_addressing = raw;
+    adapter->tx_pages_per_qpl = qpl ?
+        gve_dqo_tx_qpl_pages(adapter->tx_desc_cnt) : adapter->hw_tx_pages_desc;
+    adapter->tx_pages_per_qpl_dev = adapter->tx_pages_per_qpl;
+    adapter->rx_desc_cnt = adapter->hw_rx_desc_orig;
+    if (!dqo && adapter->rx_data_slot_cnt &&
+        adapter->rx_desc_cnt > adapter->rx_data_slot_cnt)
+        adapter->rx_desc_cnt = adapter->rx_data_slot_cnt;
+    adapter->rx_desc_cnt_dev = adapter->rx_desc_cnt;
+    rprintf("GVE-HW: gve_debug_format: forced format %s (dqo %d, dqo_qpl %d, "
+            "raw_addressing %d, rx_desc %d, tx_pages_per_qpl %d)\n",
+            dqo ? (qpl ? "DQO-QPL" : "DQO-RDA") : raw ? "GQI-RDA" : "GQI-QPL",
+            dqo, qpl, raw, adapter->rx_desc_cnt, adapter->tx_pages_per_qpl);
+}
+
 u32 gve_calc_num_queues(gve adapter, tuple config)
 {
     u32 dev_max_tx = be32toh(pci_bar_read_4(&adapter->reg_bar,
@@ -1498,9 +1580,18 @@ u32 gve_calc_num_queues(gve adapter, tuple config)
             && manifest_val > 0)
         nq = MIN(nq, (u32)manifest_val);
 
+    u64 hw_cap = 0;
+    tuple hw_root = get_root_tuple();
+    if (hw_root && get_u64(hw_root, sym_this("gve_debug_queues"), &hw_cap) &&
+        hw_cap > 0)
+        nq = MIN(nq, (u32)hw_cap);
+
     if (nq == 0)
         nq = 1;
 
+    rprintf("GVE-HW: queue pairs: using %d (device max tx %d rx %d, msix %d, "
+            "cpus %d, gve_debug_queues cap %ld)\n", nq, dev_max_tx, dev_max_rx,
+            pci_get_msix_count(adapter->pdev), (u32)total_processors, hw_cap);
     return nq;
 }
 
