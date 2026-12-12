@@ -183,6 +183,14 @@ typedef struct nvme {
     int ioq_order;     /* I/O queue size */
     struct nvme_sq iosq;    /* I/O submission queue */
     struct nvme_cq iocq;    /* I/O completion queue */
+    /* The I/O CQ head doorbell is only written while no command is in flight
+     * or after io_cq_batch consumed entries: a doorbell write that lands
+     * while the controller is still posting a burst of completions stalls
+     * the completions of the c4 hyperdisk controller for good. */
+    u32 io_inflight;        /* commands submitted and not yet completed */
+    u32 io_unacked;         /* completions consumed, head doorbell not yet written */
+    u32 io_cq_batch;        /* write the head doorbell after this many */
+    u32 io_max_inflight;    /* keeps inflight + unacked below the CQ size */
     int attach_id;
     closure_struct(thunk, io_irq);
     struct list pending_reqs, free_reqs, done_reqs;
@@ -335,6 +343,8 @@ static void nvme_service_pending(nvme n, boolean allocate)
     boolean new_reqs = false;
     list l;
     while ((l = list_get_next(&n->pending_reqs))) {
+        if (n->io_inflight >= n->io_max_inflight)
+            break;
         nvme_iocmd cmd = nvme_get_iocmd(n, allocate);
         if (cmd == INVALID_ADDRESS)
             break;
@@ -366,6 +376,7 @@ static void nvme_service_pending(nvme n, boolean allocate)
         sqe->cdw10 = req->blocks.start;
         sqe->cdw12 = nlb - 1;
         cmd->req = req;
+        n->io_inflight++;
         req->pending_cmds++;
         req->blocks.start += nlb;
         new_reqs = true;
@@ -407,7 +418,10 @@ closure_func_basic(thunk, void, nvme_io_irq)
     spin_lock(&n->lock);
     boolean done_empty = list_empty(&n->done_reqs);
     struct nvme_cqe *cqe;
+    u32 consumed = 0;
     while ((cqe = nvme_get_cqe(&n->iocq))) {
+        consumed++;
+        n->io_inflight--;
         n->iosq.head = NVME_SQ_HEAD(cqe->dw2);
         nvme_iocmd cmd = vector_get(n->cmds, NVME_CMD_ID(cqe->dw3));
         nvme_debug("  cmd ID 0x%0x complete", cmd->id);
@@ -423,7 +437,11 @@ closure_func_basic(thunk, void, nvme_io_irq)
         if (req_complete)
             list_push_back(&n->done_reqs, &req->l);
     }
-    nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
+    n->io_unacked += consumed;
+    if (n->io_unacked && (!n->io_inflight || (n->io_unacked >= n->io_cq_batch))) {
+        nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
+        n->io_unacked = 0;
+    }
     nvme_service_pending(n, false);
     if (done_empty && !list_empty(&n->done_reqs))
         async_apply_bh((thunk)&n->bh_service);
@@ -856,6 +874,15 @@ closure_function(3, 1, boolean, nvme_probe,
         goto free_cmds;
     }
     n->attach_id = -1;
+    u32 ioq_size = U64_FROM_BIT(n->ioq_order);
+    n->io_inflight = n->io_unacked = 0;
+    if (ioq_size >= 16) {
+        n->io_cq_batch = ioq_size / 8;
+        n->io_max_inflight = ioq_size - n->io_cq_batch - 1;
+    } else {
+        n->io_cq_batch = 1;
+        n->io_max_inflight = ioq_size - 1;
+    }
     list_init(&n->pending_reqs);
     list_init(&n->free_reqs);
     list_init(&n->done_reqs);
