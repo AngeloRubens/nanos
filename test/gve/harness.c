@@ -675,6 +675,8 @@ static u32  g_op_count[64];
  * enables both; queue state follows CREATE/DESTROY.  g_dev_rss_c4 (default
  * off) makes CONFIGURE_RSS answer INVALID_ARGUMENT to a table with an entry
  * of 2 or more, as c4 does; the key alone and tables of 0/1 pass. */
+/* Called with every write to the doorbell BAR (null = none). */
+static void (*g_db_hook)(u64 offset, u32 val);
 static boolean g_dev_strict_teardown = true;
 static boolean g_dev_rss_c4;
 static boolean g_txq_live[GVE_MAX_IO_QUEUES + 1], g_rxq_live[GVE_MAX_IO_QUEUES + 1];
@@ -1186,6 +1188,8 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
         }
         return;
     }
+    if (g_db_hook)
+        g_db_hook(offset, val);
     /* Doorbell BAR — telemetry only.  Atomic so concurrent service/drain
      * threads in the TSan harness don't race on this harness-side field
      * (it is not driver state). */
@@ -4967,6 +4971,92 @@ static void scenario_setup_link_event(void)
     g_dev_status = 0;
 }
 
+/* Scenario 117 (SMP build): the end of setup arms the interrupts while it
+ * still holds global_lock.  DEVICE_RUNNING is set by then, so a reset can
+ * start on another CPU as soon as the lock is free and it frees what the
+ * turnup reads.  Observer: the interrupt-throttle writes of the turnup see
+ * the lock taken. */
+static gve g_tu_a;
+static u32 g_tu_total, g_tu_unlocked;
+static void tu_db_hook(u64 offset, u32 val)
+{
+    u32 itr = GVE_DQO_ITR_ENABLE | ((GVE_DQO_RX_IRQ_THROTTLE_US / 2) <<
+                                    GVE_DQO_ITR_INTERVAL_SHIFT);
+    if (val != itr)
+        return;
+    g_tu_total++;
+    if (!__atomic_load_n(&g_tu_a->global_lock.w, __ATOMIC_RELAXED))
+        g_tu_unlocked++;
+}
+static void scenario_setup_turnup_locked(void)
+{
+    rprintf("scenario_setup_turnup_locked\n");
+    gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 2);
+    g_tu_a = a;
+    g_tu_total = g_tu_unlocked = 0;
+    g_db_hook = tu_db_hook;
+    boolean ok = apply((netif_dev_setup)&a->ndev.setup, (tuple)0);
+    g_db_hook = NULL;
+    CHECK(ok, "setup completed");
+    CHECK(g_tu_total == a->num_queues, "the turnup armed %u of %u RX queues",
+          g_tu_total, a->num_queues);
+    CHECK(g_tu_unlocked == 0, "%u interrupt arming writes ran without "
+          "global_lock: a reset on another CPU could free what they read",
+          g_tu_unlocked);
+}
+
+/* Scenario 118 (SMP build): a watchdog tick that finds global_lock taken (a
+ * reset or a link update) does nothing: a reset on another CPU frees the
+ * rings and counters the tick reads.  Observer: the tick consumes
+ * first_interrupt of the RX queue; under the lock it must not. */
+static void scenario_watchdog_skips_when_locked(void)
+{
+    rprintf("scenario_watchdog_skips_when_locked\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    a->rx_dqo[0].first_interrupt = true;
+    spin_lock(&a->global_lock);
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    CHECK(a->rx_dqo[0].first_interrupt, "a tick that met global_lock held "
+          "ran its checks");
+    spin_unlock(&a->global_lock);
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    CHECK(!a->rx_dqo[0].first_interrupt, "the next tick ran its checks");
+    CHECK(!__atomic_load_n(&a->global_lock.w, __ATOMIC_RELAXED),
+          "the tick left global_lock taken");
+}
+
+/* Scenario 119 (SMP build): the queue create functions do not initialise the
+ * queue locks.  A reset rebuilds the queues while a late sender or a stale
+ * service pass can hold or wait on the lock; initialising a taken lock lets
+ * two holders in.  Observer: the init functions leave a taken lock taken. */
+static void scenario_queue_locks_kept(void)
+{
+    rprintf("scenario_queue_locks_kept\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    spin_lock(&a->tx_dqo[0].ring_mtx);
+    spin_lock(&a->rx_dqo[0].service_lock);
+    gve_tx_init_dqo(&a->tx_dqo[0]);
+    gve_rx_dqo_init(&a->rx_dqo[0]);
+    CHECK(__atomic_load_n(&a->tx_dqo[0].ring_mtx.w, __ATOMIC_RELAXED),
+          "DQO: the TX create re-initialised a taken ring_mtx");
+    CHECK(__atomic_load_n(&a->rx_dqo[0].service_lock.w, __ATOMIC_RELAXED),
+          "DQO: the RX create re-initialised a taken service_lock");
+    spin_unlock(&a->tx_dqo[0].ring_mtx);
+    spin_unlock(&a->rx_dqo[0].service_lock);
+
+    gve b = bring_up(GVE_DEV_OPT_ID_GQI_RDA, 1);
+    spin_lock(&b->tx[0].ring_mtx);
+    spin_lock(&b->rx[0].service_lock);
+    gve_tx_init_gqi(&b->tx[0]);
+    gve_rx_init(&b->rx[0]);
+    CHECK(__atomic_load_n(&b->tx[0].ring_mtx.w, __ATOMIC_RELAXED),
+          "GQI: the TX create re-initialised a taken ring_mtx");
+    CHECK(__atomic_load_n(&b->rx[0].service_lock.w, __ATOMIC_RELAXED),
+          "GQI: the RX create re-initialised a taken service_lock");
+    spin_unlock(&b->tx[0].ring_mtx);
+    spin_unlock(&b->rx[0].service_lock);
+}
+
 #endif /* GVE_HARNESS_SMP */
 
 #ifndef GVE_HARNESS_SMP
@@ -7684,6 +7774,7 @@ static void scenario_rss_c4_fallback(void)
           "4 queues: the second command has the key (%u) and no table (%u)",
           (u32)g_rss_key_size, (u32)g_rss_lut_size);
     CHECK(a->adminq_running, "4 queues: the admin queue is alive");
+    CHECK(a->rss_fallback_logged, "4 queues: the fallback was reported");
     CHECK(g_contig_live == live, "4 queues: %d blocks left behind",
           (int)(g_contig_live - live));
 
@@ -7700,6 +7791,8 @@ static void scenario_rss_c4_fallback(void)
           "commands (ok %d, hits %u, sent %u)", (int)ok, g_status_hits,
           a->adminq_head);
     CHECK(a->adminq_running, "both refused: the admin queue is alive");
+    CHECK(!a->rss_fallback_logged, "both refused: a failure is not reported "
+          "as the quiet fallback");
     CHECK(g_contig_live == live, "both refused: %d blocks left behind",
           (int)(g_contig_live - live));
 
@@ -7712,6 +7805,17 @@ static void scenario_rss_c4_fallback(void)
     reset_knobs_clear();
     CHECK(!ok && a->adminq_head == 1, "other status: one command (ok %d, "
           "sent %u)", (int)ok, a->adminq_head);
+
+    /* 2 queues, the device refuses the table: it names queues 0 and 1 only,
+     * the key alone would not change it, so no retry */
+    a = rss_adapter(2);
+    g_status_op = GVE_ADMINQ_CONFIGURE_RSS;
+    g_status_val = GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT;
+    g_status_hits = 0;
+    ok = gve_configure_rss(a);
+    reset_knobs_clear();
+    CHECK(!ok && a->adminq_head == 1, "2 queues refused: one command, no "
+          "retry (ok %d, sent %u)", (int)ok, a->adminq_head);
 
     /* 4 queues, the first command times out: one command, no retry */
     live = g_contig_live;
@@ -7752,6 +7856,131 @@ static void scenario_rss_c4_fallback(void)
               (int)(g_contig_live - live0));
     }
     g_dev_rss_c4 = false;
+}
+
+/* Scenario 114: a late link task after a failed setup.  The management
+ * interrupt is live during setup, so a link task can run after the setup
+ * failed and took the netif down for good.  It must change nothing: marking
+ * the link up would let a send reach the rings the failed setup freed. */
+static void scenario_failed_setup_link_task(void)
+{
+    rprintf("scenario_failed_setup_link_task\n");
+    static const u16 fmts[] = { 0, GVE_DEV_OPT_ID_DQO_RDA };
+    for (unsigned f = 0; f < 2; f++) {
+        gve a = bring_up_probe_only(fmts[f], 1);
+        struct netif *nif = &a->ndev.n;
+        g_dev_status = 0;
+        nif->flags &= ~NETIF_FLAG_LINK_UP;
+        g_status_op = GVE_ADMINQ_CREATE_RX_QUEUE;
+        g_status_val = GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT;
+        g_status_hits = 0;
+        boolean ok = apply((netif_dev_setup)&a->ndev.setup, (tuple)0);
+        reset_knobs_clear();
+        CHECK(!ok, "fmt %u: the setup failed", f);
+        CHECK(!(nif->flags & NETIF_FLAG_UP), "fmt %u: the netif is down after "
+              "the failed setup", f);
+        g_dev_status = GVE_DEVICE_STATUS_LINK_STATUS;
+        apply((thunk)&a->link_task);
+        g_dev_status = 0;
+        CHECK(!(nif->flags & NETIF_FLAG_LINK_UP), "fmt %u: a link task that "
+              "ran after the failed setup marked the link up", f);
+    }
+}
+
+/* Scenario 115: a page list the device refuses to unregister (a status on a
+ * live admin queue) is still registered, so the device may still use its
+ * pages: they are leaked, never freed.  Reset teardown and the rollback of a
+ * failed setup (the page lists of the destroyed queues and the one of the
+ * queue whose create failed), GQI-QPL and DQO-QPL, 2 queue pairs.  The
+ * leaked blocks are the page lists: DQO-QPL has one per queue and
+ * direction. */
+static void scenario_unregister_refused_leak(void)
+{
+    rprintf("scenario_unregister_refused_leak\n");
+    static const u16 fmts[] = { 0, GVE_DEV_OPT_ID_DQO_QPL };
+    for (unsigned f = 0; f < 2; f++) {
+        sstring fmt = f == 0 ? ss("GQI-QPL") : ss("DQO-QPL");
+        /* teardown */
+        qpl_model_reset();
+        u64 live0 = g_contig_live;
+        gve a = bring_up(fmts[f], 2);
+        if (!CHECK_RUNNING(a))
+            continue;
+        u32 nq = a->num_queues;
+        g_status_op = GVE_ADMINQ_UNREGISTER_PAGE_LIST;
+        g_status_val = GVE_ADMINQ_COMMAND_ERROR_FAILED_PRECONDITION;
+        g_status_hits = 0;
+        gve_teardown_queues(a);
+        reset_knobs_clear();
+        CHECK(g_status_hits >= nq, "%s: the unregisters were refused (%u)",
+              fmt, g_status_hits);
+        gve_free_device_resources(a);
+        gve_adminq_release(a);
+        u64 leaked = g_contig_live - live0;
+        if (f == 1)
+            CHECK(leaked == 2 * nq, "%s teardown: %d blocks leaked, want %u "
+                  "(one per page list)", fmt, (int)leaked, 2 * nq);
+        else
+            CHECK(leaked >= nq, "%s teardown: %d blocks leaked, want at "
+                  "least %u", fmt, (int)leaked, nq);
+
+        /* rollback of a failed setup: every RX create is refused */
+        qpl_model_reset();
+        live0 = g_contig_live;
+        gve b = bring_up_to_cfg(fmts[f], 2);
+        nq = b->num_queues;
+        g_adminq_fail_op = GVE_ADMINQ_CREATE_RX_QUEUE;
+        g_status_op = GVE_ADMINQ_UNREGISTER_PAGE_LIST;
+        g_status_val = GVE_ADMINQ_COMMAND_ERROR_FAILED_PRECONDITION;
+        g_status_hits = 0;
+        boolean ok = gve_setup_queues(b);
+        reset_knobs_clear();
+        CHECK(!ok, "%s: the setup failed", fmt);
+        CHECK(g_status_hits >= nq + 1, "%s rollback: the unregisters were "
+              "refused (%u)", fmt, g_status_hits);
+        gve_free_device_resources(b);
+        gve_adminq_release(b);
+        leaked = g_contig_live - live0;
+        if (f == 1)
+            CHECK(leaked == nq + 1, "%s rollback: %d blocks leaked, want %u "
+                  "(the TX lists and the failed RX list)", fmt, (int)leaked,
+                  nq + 1);
+        else
+            CHECK(leaked >= nq + 1, "%s rollback: %d blocks leaked, want at "
+                  "least %u", fmt, (int)leaked, nq + 1);
+    }
+}
+
+/* Scenario 116: GQI-QPL with a small max_registered_pages.  The queue count
+ * and the ring sizes follow the budget, as for DQO-QPL: the device is never
+ * asked for more pages than it allows (a REGISTER_PAGE_LIST refused for the
+ * budget is a status error, which setup does not retry). */
+static void scenario_gqi_qpl_budget(void)
+{
+    rprintf("scenario_gqi_qpl_budget\n");
+    static const struct { u64 budget; int cpus; u32 nq; u16 ring; } cases[] = {
+        { 200, 1, 1, 128 },     /* 32 + 128 pages at half-size rings */
+        { 100, 4, 1, 64 },      /* minimum pair is 16 + 64: one queue only */
+    };
+    int saved_tp = total_processors;
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        qpl_model_reset();
+        g_desc_max_reg_pages = cases[c].budget;
+        gve a = bring_up(0, cases[c].cpus);
+        desc_model_reset();
+        if (!CHECK_RUNNING(a))
+            continue;
+        CHECK(a->num_queues == cases[c].nq, "case %u: %u queue pairs, want %u",
+              c, a->num_queues, cases[c].nq);
+        CHECK(a->tx_desc_cnt == cases[c].ring &&
+              a->rx_desc_cnt == cases[c].ring, "case %u: rings TX %u RX %u, "
+              "want %u", c, (u32)a->tx_desc_cnt, (u32)a->rx_desc_cnt,
+              (u32)cases[c].ring);
+        CHECK(g_reg_pages_peak <= cases[c].budget, "case %u: %d pages asked "
+              "for, the device allows %d", c, (int)g_reg_pages_peak,
+              (int)cases[c].budget);
+    }
+    total_processors = saved_tp;
 }
 
 /* index in the event log of the first free of the block p (-1: none) */
@@ -7824,8 +8053,15 @@ static void scenario_reset_refused_teardown(void)
                   g_op_count[GVE_ADMINQ_DESTROY_TX_QUEUE],
                   g_op_count[GVE_ADMINQ_DESTROY_RX_QUEUE],
                   g_op_count[GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES]);
-            CHECK(g_contig_live == live, "case %u: %d blocks of the contiguous "
-                  "heap left behind", c, (int)(g_contig_live - live));
+            /* a refused UNREGISTER_PAGE_LIST leaves the page list registered:
+             * its pages are leaked on purpose, never given back */
+            if (cases[k].op == GVE_ADMINQ_UNREGISTER_PAGE_LIST)
+                CHECK(g_contig_live > live, "case %u: the pages of a page "
+                      "list the device refused to unregister were freed", c);
+            else
+                CHECK(g_contig_live == live, "case %u: %d blocks of the "
+                      "contiguous heap left behind", c,
+                      (int)(g_contig_live - live));
             CHECK(g_reg_pages == regs, "case %u: %d pages registered after the "
                   "reset, %d before", c, (int)g_reg_pages, (int)regs);
             CHECK(!a->dma_defer && !a->dma_deferred,
@@ -8570,6 +8806,9 @@ int main(int argc, char **argv)
         S(scenario_status_unknown_bits),
         S(scenario_teardown_order),
         S(scenario_rss_c4_fallback),
+        S(scenario_failed_setup_link_task),
+        S(scenario_unregister_refused_leak),
+        S(scenario_gqi_qpl_budget),
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),
         S(scenario_conc_rx),
@@ -8581,6 +8820,9 @@ int main(int argc, char **argv)
         S(scenario_link_flap_not_lost),
         S(scenario_link_event_in_reset_window),
         S(scenario_setup_link_event),
+        S(scenario_setup_turnup_locked),
+        S(scenario_watchdog_skips_when_locked),
+        S(scenario_queue_locks_kept),
 #endif
     };
 #undef S
