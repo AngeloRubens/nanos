@@ -937,6 +937,17 @@ typedef struct gve {
     struct spinlock global_lock;  /* held during full reset sequence */
     struct timer watchdog_timer;
     closure_struct(timer_handler, watchdog_task);
+    /* Page lists whose unregister is deferred until every queue is destroyed
+     * (see gve_qpl_unregister_all).  base/bytes: contiguous block, chunks/
+     * num_pages: GQI RX chunk array, neither: unregister only. */
+    struct {
+        u32 id;
+        void *base;
+        u64 bytes;
+        void **chunks;
+        u32 num_pages;
+    } qpl_unreg[2 * GVE_MAX_IO_QUEUES];
+    u32 qpl_unreg_n;
     u32 next_monitored_tx_qid;   /* rotation cursor for watchdog TX/RX checks */
     u64 *wd_seen;                /* watchdog scratch bitmap, one bit per TX tag */
     u32 wd_seen_words;

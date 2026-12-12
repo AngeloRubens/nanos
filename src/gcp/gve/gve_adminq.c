@@ -577,6 +577,29 @@ boolean gve_configure_rss(gve adapter)
     cmd->configure_rss.hash_key_addr = htobe64(physical_from_virtual(key));
     cmd->configure_rss.hash_lut_addr = htobe64(physical_from_virtual(lut));
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
+    /* Seen on GCE c4 with 4 queues: the device answers INVALID_ARGUMENT to a
+     * table that names more than two RX queues (tables with entries 0 and 1
+     * only, and the key alone, are accepted).  Retry once with the key only,
+     * so the flow hash stays random.  Not after a timeout: the admin queue
+     * is dead then (adminq_running cleared) and the status is not one the
+     * device wrote. */
+    if (!success && adapter->adminq_running && adapter->num_queues > 2 &&
+        be32toh(cmd->status) == (u32)GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT) {
+        u32 first = be32toh(cmd->status);
+        cmd = gve_adminq_new_cmd(adapter);
+        cmd->opcode = htobe32(GVE_ADMINQ_CONFIGURE_RSS);
+        cmd->configure_rss.hash_types    = htobe16(GVE_RSS_HASH_TYPES);
+        cmd->configure_rss.hash_alg      = GVE_RSS_HASH_ALG_TOEPLITZ;
+        cmd->configure_rss.hash_key_size = htobe16(GVE_RSS_KEY_SIZE);
+        cmd->configure_rss.hash_key_addr = htobe64(physical_from_virtual(key));
+        success = gve_adminq_execute_cmd(adapter, cmd);
+        msg_err("GVE: CONFIGURE_RSS (opcode %u) with the indirection table "
+                "was refused by the device, status 0x%x; retried with the key "
+                "only: status 0x%x. %s",
+                (u32)GVE_ADMINQ_CONFIGURE_RSS, first, be32toh(cmd->status),
+                success ? ss("Flow hash key set, the indirection table is the "
+                             "device default") : ss("Nothing configured"));
+    }
     gve_dma_free(adapter, key, PAGESIZE);
     return success;
 }
@@ -723,6 +746,66 @@ static void gve_destroy_qpl(gve adapter, void *qpl_base,
 {
     gve_unregister_qpl(adapter, id);
     gve_dma_free(adapter, qpl_base, num_pages * PAGESIZE);
+}
+
+/* The device (seen on GCE n4 and, forced, c3) answers FAILED_PRECONDITION
+ * (0xfffffff5) to UNREGISTER_PAGE_LIST of page list 0 while any queue still
+ * exists, and then also to DECONFIGURE_DEVICE_RESOURCES because list 0 stays
+ * registered.  Like Linux, destroy every TX and RX queue first and only then
+ * unregister the page lists: the destroy functions record their page list
+ * with gve_qpl_unregister_later, and gve_qpl_unregister_all, called once the
+ * last queue is destroyed, unregisters them in ascending id order and then
+ * frees their memory (never before the unregister). */
+static void gve_qpl_unregister_later(gve adapter, u32 id, void *base,
+                                     u64 bytes, void **chunks, u32 num_pages)
+{
+    u32 n = adapter->qpl_unreg_n;
+    if (n >= sizeof(adapter->qpl_unreg) / sizeof(adapter->qpl_unreg[0])) {
+        /* cannot happen: two page lists per queue at most */
+        gve_unregister_qpl(adapter, id);
+        if (base)
+            gve_dma_free(adapter, base, bytes);
+        if (chunks)
+            gve_qpl_chunks_free(adapter, chunks, num_pages);
+        return;
+    }
+    adapter->qpl_unreg[n].id = id;
+    adapter->qpl_unreg[n].base = base;
+    adapter->qpl_unreg[n].bytes = bytes;
+    adapter->qpl_unreg[n].chunks = chunks;
+    adapter->qpl_unreg[n].num_pages = num_pages;
+    adapter->qpl_unreg_n = n + 1;
+}
+
+static void gve_destroy_qpl_later(gve adapter, void *qpl_base,
+                                  u32 num_pages, u32 id)
+{
+    gve_qpl_unregister_later(adapter, id, qpl_base,
+                             (u64)num_pages * PAGESIZE, NULL, 0);
+}
+
+static void gve_qpl_unregister_all(gve adapter)
+{
+    u32 n = adapter->qpl_unreg_n;
+    adapter->qpl_unreg_n = 0;
+    /* ascending id order, the order validated on hardware */
+    for (u32 i = 1; i < n; i++) {
+        for (u32 j = i; j > 0 &&
+                 adapter->qpl_unreg[j - 1].id > adapter->qpl_unreg[j].id; j--) {
+            typeof(adapter->qpl_unreg[0]) t = adapter->qpl_unreg[j];
+            adapter->qpl_unreg[j] = adapter->qpl_unreg[j - 1];
+            adapter->qpl_unreg[j - 1] = t;
+        }
+    }
+    for (u32 i = 0; i < n; i++) {
+        gve_unregister_qpl(adapter, adapter->qpl_unreg[i].id);
+        if (adapter->qpl_unreg[i].base)
+            gve_dma_free(adapter, adapter->qpl_unreg[i].base,
+                         adapter->qpl_unreg[i].bytes);
+        if (adapter->qpl_unreg[i].chunks)
+            gve_qpl_chunks_free(adapter, adapter->qpl_unreg[i].chunks,
+                                adapter->qpl_unreg[i].num_pages);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -903,8 +986,8 @@ static void gve_destroy_tx_queue(gve adapter, gve_tx_queue tx,
         deallocate(adapter->general, tx->qpl_allocated,
                    adapter->tx_desc_cnt * sizeof(*tx->qpl_allocated));
         tx->qpl_allocated = NULL;
-        gve_destroy_qpl(adapter, tx->qpl_base,
-                        adapter->tx_pages_per_qpl, index);
+        gve_destroy_qpl_later(adapter, tx->qpl_base,
+                              adapter->tx_pages_per_qpl, index);
         tx->qpl_base = NULL;
     }
 
@@ -1091,14 +1174,17 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
         msg_err("GVE: RX teardown: queue %d still has buffers held by the "
                 "stack; leaking its pbuf pool and page list", index);
         if (!adapter->raw_addressing)
-            gve_unregister_qpl(adapter, nq + index);
+            gve_qpl_unregister_later(adapter, nq + index, NULL, 0, NULL, 0);
     } else {
         deallocate(adapter->general, rx->pbufs,
                    rx->qpl_count * sizeof(*rx->pbufs));
         if (!adapter->raw_addressing)
-            gve_unregister_qpl(adapter, nq + index);
-        gve_qpl_chunks_free(adapter, rx->qpl_chunks,
-                            adapter->rx_data_slot_cnt);
+            gve_qpl_unregister_later(adapter, nq + index, NULL, 0,
+                                     rx->qpl_chunks,
+                                     adapter->rx_data_slot_cnt);
+        else
+            gve_qpl_chunks_free(adapter, rx->qpl_chunks,
+                                adapter->rx_data_slot_cnt);
     }
     rx->pbufs = NULL;
     rx->qpl_chunks = NULL;
@@ -1350,8 +1436,8 @@ static void gve_destroy_tx_queue_dqo(gve adapter,
         deallocate(adapter->general, tx->qpl_slot_list,
                    tx->qpl_num_slots * sizeof(*tx->qpl_slot_list));
         tx->qpl_slot_list = NULL;
-        gve_destroy_qpl(adapter, tx->qpl_base,
-                        adapter->tx_pages_per_qpl, index);
+        gve_destroy_qpl_later(adapter, tx->qpl_base,
+                              adapter->tx_pages_per_qpl, index);
         tx->qpl_base = NULL;
     }
 
@@ -1533,8 +1619,8 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
     rx->pbufs = NULL;
     if (adapter->dqo_qpl) {
         u32 qpl_pages = gve_dqo_rx_qpl_pages(num_bufs);
-        gve_destroy_qpl(adapter, rx->qpl_base, qpl_pages,
-                        adapter->num_queues + index);
+        gve_destroy_qpl_later(adapter, rx->qpl_base, qpl_pages,
+                              adapter->num_queues + index);
         rx->qpl_base = NULL;
     }
     spin_unlock(&rx->service_lock);
@@ -1618,6 +1704,7 @@ static boolean gve_try_setup_queues(gve adapter)
       err_tx_dqo:
         for (u32 j = 0; j < i; j++)
             gve_destroy_tx_queue_dqo(adapter, &adapter->tx_dqo[j], j);
+        gve_qpl_unregister_all(adapter);
         return false;
     }
 
@@ -1638,6 +1725,7 @@ static boolean gve_try_setup_queues(gve adapter)
   err_tx:
     for (u32 j = 0; j < i; j++)
         gve_destroy_tx_queue(adapter, &adapter->tx[j], j);
+    gve_qpl_unregister_all(adapter);
     return false;
 }
 
@@ -1730,10 +1818,12 @@ void gve_teardown_queues(gve adapter)
             gve_destroy_rx_queue_dqo(adapter, &adapter->rx_dqo[i], i);
         for (u32 i = 0; i < nq; i++)
             gve_destroy_tx_queue_dqo(adapter, &adapter->tx_dqo[i], i);
+        gve_qpl_unregister_all(adapter);
     } else {
         for (u32 i = 0; i < nq; i++)
             gve_destroy_rx_queue(adapter, &adapter->rx[i], i);
         for (u32 i = 0; i < nq; i++)
             gve_destroy_tx_queue(adapter, &adapter->tx[i], i);
+        gve_qpl_unregister_all(adapter);
     }
 }
