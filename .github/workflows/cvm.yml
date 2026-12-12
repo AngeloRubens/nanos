@@ -11,13 +11,13 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        stage: [1, 2, 3]
+        stage: [4, 5]
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y nasm
       - name: Set stage
-        run: sed -i 's/#define CVM_STAGE 0/#define CVM_STAGE ${{ matrix.stage }}/' src/x86_64/uefi.c && grep -n 'define CVM_STAGE' src/x86_64/uefi.c
+        run: sed -i 's/#define CVM_STAGE 0/#define CVM_STAGE 3/' src/x86_64/uefi.c && sed -i 's/#define CVM_KSTAGE 0/#define CVM_KSTAGE ${{ matrix.stage }}/' platform/pc/service.c && grep -n 'define CVM_STAGE' src/x86_64/uefi.c
       - name: Build kernel, UEFI loader and tools (x86_64)
         run: make -j$(nproc) kernel mkfs PLATFORM=pc ENABLE_UEFI=1
       - name: Collect

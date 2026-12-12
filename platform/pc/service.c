@@ -366,9 +366,16 @@ static void setup_initmap(void)
     create_region(initial_pages_base, INITIAL_PAGES_SIZE, REGION_INITIAL_PAGES);
 }
 
+#ifndef CVM_KSTAGE
+#define CVM_KSTAGE 0
+#endif
+
 // init linker set
 void init_service(u64 rdi, u64 rsi, hvm_start_info start_info)
 {
+#if CVM_KSTAGE == 4
+    while (1);
+#endif
     u8 *params = pointer_from_u64(rsi);
     const char *cmdline = 0;
     u32 cmdline_size = 0;
@@ -396,6 +403,9 @@ void init_service(u64 rdi, u64 rsi, hvm_start_info start_info)
         do_setup_initmap = true;
     }
 
+#if CVM_KSTAGE == 5
+    while (1);
+#endif
     serial_init();
     early_init_debug("init_service");
 
