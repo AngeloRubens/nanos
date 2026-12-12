@@ -377,6 +377,8 @@ struct gve_adminq_command {
  * IRQ DB slots: one TX + one RX per queue pair, plus one management.
  * Layout: [0 .. num_queues-1] = TX, [num_queues .. 2*num_queues-1] = RX,
  *         [2*num_queues] = management.
+ * The management entry is not reported to the device and never written by it
+ * (see gve_cfg_device_resources).
  */
 #define GVE_IRQ_DB_TX(n, q)     ((q))
 #define GVE_IRQ_DB_RX(n, q)     ((n) + (q))
@@ -691,10 +693,14 @@ typedef struct gve_tx_queue {
 typedef struct gve_rx_queue {
     u32 head, tail;
     u32 qpl_head, qpl_available;
-    u64 rda_base_phys;  /* RDA: physical_from_virtual(qpl_base); 0 in QPL mode */
     struct gve *adapter;
     u16  mask;
-    void *qpl_base;
+    /* The buffer pages, in GVE_QPL_CHUNK_BYTES blocks (see gve_qpl_page):
+     * page i is not at a fixed distance from page 0.  The array is allocated
+     * from the general heap, one entry per chunk. */
+    void **qpl_chunks;
+    boolean rda;        /* RDA: the data ring holds physical addresses; QPL:
+                         * offsets into the registered page list */
     u32  qpl_count;
     struct gve_rx_desc       *desc;
     u64                      *data;
@@ -722,6 +728,25 @@ typedef struct gve_rx_queue {
      * no nanos equivalent). */
     struct spinlock service_lock;
 } *gve_rx_queue;
+
+/* The contiguous heap does not serve a request above 2 MiB (measured on GCP:
+ * every 4 MiB request failed with gigabytes free, 2 MiB ones succeeded), and
+ * the GQI RX page list of a 1024-slot ring is 4 MiB.  The device takes the
+ * pages as an array of addresses and does not need them adjacent, so the GQI
+ * RX pages are allocated in chunks of at most this size.  Only the RX
+ * datapath touches a page of the list one at a time (a buffer is one page or
+ * its second half), which is why it can use chunks; the TX bounce area and the
+ * DQO page lists are copied into at arbitrary offsets or addressed by one base
+ * physical address and stay single blocks. */
+#define GVE_QPL_CHUNK_BYTES     (2u << 20)
+#define GVE_QPL_CHUNK_PAGES     (GVE_QPL_CHUNK_BYTES / PAGESIZE)
+
+/* Virtual address of page idx of a GQI RX page list. */
+static inline void *gve_rx_page(gve_rx_queue rx, u32 idx)
+{
+    return (u8 *)rx->qpl_chunks[idx / GVE_QPL_CHUNK_PAGES] +
+           (u64)(idx % GVE_QPL_CHUNK_PAGES) * PAGESIZE;
+}
 
 /* ------------------------------------------------------------------ */
 /* DQO per-queue structs                                                */
@@ -875,6 +900,10 @@ typedef struct gve {
                                * still had the RESET bit (bounded) */
     u16    tx_desc_cnt, rx_desc_cnt;
     u16    tx_pages_per_qpl, rx_data_slot_cnt;
+    boolean setup_dev_err;    /* the current queue setup attempt failed on a
+                               * device status (not on a local allocation):
+                               * smaller rings cannot help.  Cleared at the
+                               * start of every attempt. */
     u64    max_registered_pages;   /* device limit across all page lists; 0 = none */
 
     /* Device-reported (canonical) ring sizes. The working fields above may
@@ -910,6 +939,8 @@ typedef struct gve {
     closure_struct(timer_handler, watchdog_task);
     /* hwtest: scheduled reset hook */
     struct timer hw_reset_timer;
+    struct timer hw_stat_timer;
+    closure_struct(timer_handler, hw_stat_task);
     closure_struct(timer_handler, hw_reset_task);
     u32 hw_opt_mask;             /* hwtest: bit n set if option id n advertised */
     u16 hw_tx_pages_desc;        /* hwtest: tx_pages_per_qpl as in descriptor */

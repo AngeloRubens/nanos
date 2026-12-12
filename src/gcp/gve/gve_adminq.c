@@ -395,7 +395,13 @@ boolean gve_cfg_device_resources(gve adapter)
         htobe64(physical_from_virtual(adapter->irq_db_indices));
     cmd->cfg_dev_resources.num_counters =
         htobe32(adapter->num_event_counters);
-    cmd->cfg_dev_resources.num_irq_dbs   = htobe32(nirq - 1);
+    /* Only the notify blocks are counted (2*nq: TX then RX), not the
+     * management block that follows them in the array: the device rejects
+     * the command with INVALID_ARGUMENT when the management block is
+     * included (seen on GCP gVNIC with 5 MSI-X vectors).  Linux passes
+     * num_ntfy_blks the same way.  The array is still sized for the
+     * management entry (nirq) and freed with that size. */
+    cmd->cfg_dev_resources.num_irq_dbs   = htobe32(GVE_IRQ_DB_MGMT(nq));
     cmd->cfg_dev_resources.irq_db_stride =
         htobe32(sizeof(*adapter->irq_db_indices));
     cmd->cfg_dev_resources.ntfy_blk_msix_base_idx = htobe32(0);
@@ -615,24 +621,43 @@ boolean gve_configure_rss(gve adapter)
 /* QPL management                                                       */
 /* ------------------------------------------------------------------ */
 
-static void *gve_create_qpl(gve adapter, u16 num_pages, u32 id)
+/* Run one command of the queue setup (REGISTER_PAGE_LIST, CREATE_TX_QUEUE,
+ * CREATE_RX_QUEUE).  A device that answers with an error status is not short
+ * of memory here: smaller rings would be refused the same way, so the
+ * refusal is logged with its opcode and status and recorded in setup_dev_err
+ * for gve_setup_queues, which then does not retry.  A command that timed out
+ * (adminq_running cleared by the wait) or was never sent is not recorded. */
+static boolean gve_setup_cmd(gve adapter, struct gve_adminq_command *cmd)
 {
-    void *qpl_base = allocate(adapter->contiguous,
-                              num_pages * PAGESIZE);
-    if (qpl_base == INVALID_ADDRESS) {
-        GVE_HW_ALLOC_FAIL("gve_create_qpl qpl_base", id, num_pages * PAGESIZE);
-        return qpl_base;
+    if (gve_adminq_execute_cmd(adapter, cmd))
+        return true;
+    if (adapter->adminq_running) {
+        adapter->setup_dev_err = true;
+        msg_err("GVE: queue setup: admin command %u refused by the device, "
+                "status 0x%x", be32toh(cmd->opcode), be32toh(cmd->status));
     }
+    return false;
+}
+
+/* Register a page list with the device.  The pages are the num_pages pages
+ * from base, or, when chunks is given, the pages of a chunked list (see
+ * gve_qpl_chunks_alloc).  The list of addresses is a temporary block. */
+static boolean gve_register_qpl(gve adapter, u32 num_pages, u32 id,
+                                void *base, void **chunks)
+{
     u64 *page_list = allocate(adapter->contiguous,
                               num_pages * sizeof(*page_list));
     if (page_list == INVALID_ADDRESS) {
-        GVE_HW_ALLOC_FAIL("gve_create_qpl page_list", id, num_pages * sizeof(*page_list));
-        goto error;
+        GVE_HW_ALLOC_FAIL("gve_register_qpl page_list", id,
+                          num_pages * sizeof(*page_list));
+        return false;
     }
-    u64 page_addr = physical_from_virtual(qpl_base);
-    for (u16 page = 0; page < num_pages; page++) {
-        page_list[page] = htobe64(page_addr);
-        page_addr += PAGESIZE;
+    for (u32 page = 0; page < num_pages; page++) {
+        void *va = chunks ?
+            (u8 *)chunks[page / GVE_QPL_CHUNK_PAGES] +
+                (u64)(page % GVE_QPL_CHUNK_PAGES) * PAGESIZE :
+            (u8 *)base + (u64)page * PAGESIZE;
+        page_list[page] = htobe64(physical_from_virtual(va));
     }
     struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
     cmd->opcode = htobe32(GVE_ADMINQ_REGISTER_PAGE_LIST);
@@ -641,15 +666,89 @@ static void *gve_create_qpl(gve adapter, u16 num_pages, u32 id)
     cmd->register_page_list.page_address_list_addr =
         htobe64(physical_from_virtual(page_list));
     cmd->register_page_list.page_size               = htobe64(PAGESIZE);
-    boolean success = gve_adminq_execute_cmd(adapter, cmd);
+    boolean success = gve_setup_cmd(adapter, cmd);
     gve_dma_free(adapter, page_list,
                num_pages * sizeof(*page_list));
-    if (success)
+    return success;
+}
+
+/* One physically and virtually contiguous block: the TX bounce area (copied
+ * into at any offset) and the DQO page lists (addressed by one base address)
+ * need that, and stay within what the contiguous heap serves. */
+static void *gve_create_qpl(gve adapter, u16 num_pages, u32 id)
+{
+    void *qpl_base = allocate(adapter->contiguous,
+                              num_pages * PAGESIZE);
+    if (qpl_base == INVALID_ADDRESS) {
+        GVE_HW_ALLOC_FAIL("gve_create_qpl qpl_base", id, num_pages * PAGESIZE);
+        return qpl_base;
+    }
+    if (gve_register_qpl(adapter, num_pages, id, qpl_base, NULL))
         return qpl_base;
     GVE_HW_ALLOC_FAIL("gve_create_qpl register_page_list", id,
                       num_pages * PAGESIZE);
-  error:
     gve_dma_free(adapter, qpl_base, num_pages * PAGESIZE);
+    return INVALID_ADDRESS;
+}
+
+/* Chunked page memory for the GQI RX pages, no block above
+ * GVE_QPL_CHUNK_BYTES (see there).  Each chunk is physically contiguous, so
+ * the pages of a chunk are at consecutive physical addresses; the page list
+ * the device receives is an array of addresses and does not care about the
+ * order of the chunks.  The chunk array is a driver structure, from the
+ * general heap; it is not given to the device. */
+static u32 gve_qpl_nchunks(u32 num_pages)
+{
+    return (num_pages + GVE_QPL_CHUNK_PAGES - 1) / GVE_QPL_CHUNK_PAGES;
+}
+
+static bytes gve_qpl_chunk_bytes(u32 num_pages, u32 chunk)
+{
+    return (bytes)MIN(num_pages - chunk * GVE_QPL_CHUNK_PAGES,
+                      (u32)GVE_QPL_CHUNK_PAGES) * PAGESIZE;
+}
+
+static void **gve_qpl_chunks_alloc(gve adapter, u32 num_pages)
+{
+    u32 n = gve_qpl_nchunks(num_pages);
+    void **chunks = allocate(adapter->general, n * sizeof(*chunks));
+    if (chunks == INVALID_ADDRESS)
+        return chunks;
+    for (u32 c = 0; c < n; c++) {
+        chunks[c] = allocate(adapter->contiguous,
+                             gve_qpl_chunk_bytes(num_pages, c));
+        if (chunks[c] == INVALID_ADDRESS) {
+            rprintf("GVE-HW: alloc fail: rx chunk size %ld chunk %d of %d\n",
+                    (u64)gve_qpl_chunk_bytes(num_pages, c), c, n);
+            /* never given to the device: freed at once */
+            while (c--)
+                deallocate(adapter->contiguous, chunks[c],
+                           gve_qpl_chunk_bytes(num_pages, c));
+            deallocate(adapter->general, chunks, n * sizeof(*chunks));
+            return INVALID_ADDRESS;
+        }
+    }
+    return chunks;
+}
+
+/* Free the chunks (after the device was given them: deferred like any block
+ * the device may still use, see gve_dma_free) and the chunk array. */
+static void gve_qpl_chunks_free(gve adapter, void **chunks, u32 num_pages)
+{
+    u32 n = gve_qpl_nchunks(num_pages);
+    for (u32 c = 0; c < n; c++)
+        gve_dma_free(adapter, chunks[c], gve_qpl_chunk_bytes(num_pages, c));
+    deallocate(adapter->general, chunks, n * sizeof(*chunks));
+}
+
+static void **gve_create_qpl_chunked(gve adapter, u32 num_pages, u32 id)
+{
+    void **chunks = gve_qpl_chunks_alloc(adapter, num_pages);
+    if (chunks == INVALID_ADDRESS)
+        return chunks;
+    if (gve_register_qpl(adapter, num_pages, id, NULL, chunks))
+        return chunks;
+    gve_qpl_chunks_free(adapter, chunks, num_pages);
     return INVALID_ADDRESS;
 }
 
@@ -763,7 +862,7 @@ static boolean gve_create_tx_queue(gve adapter, gve_tx_queue tx,
     cmd->create_tx_queue.tx_ring_size         =
         htobe16(adapter->tx_desc_cnt);
 
-    if (!gve_adminq_execute_cmd(adapter, cmd)) {
+    if (!gve_setup_cmd(adapter, cmd)) {
         GVE_HW_ALLOC_FAIL("gve_create_tx_queue admin cmd", index, 0);
         goto err_after_br;
     }
@@ -880,23 +979,19 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     u32 qpl_id;
 
     if (rda) {
-        rx->qpl_base = allocate(adapter->contiguous,
-                                num_pages * PAGESIZE);
-        if (rx->qpl_base == INVALID_ADDRESS) {
-            GVE_HW_ALLOC_FAIL("gve_create_rx_queue rx->qpl_base", index, num_pages * PAGESIZE);
-            return false;
-        }
-        rx->rda_base_phys = physical_from_virtual(rx->qpl_base);
+        rx->qpl_chunks = gve_qpl_chunks_alloc(adapter, num_pages);
         qpl_id = GVE_RAW_ADDRESSING_QPL_ID;
     } else {
         qpl_id = nq + index;
-        rx->qpl_base = gve_create_qpl(adapter, num_pages, qpl_id);
-        if (rx->qpl_base == INVALID_ADDRESS) {
-            GVE_HW_ALLOC_FAIL("gve_create_rx_queue rx->qpl_base", index, num_pages * PAGESIZE);
-            return false;
-        }
-        rx->rda_base_phys = 0;
+        rx->qpl_chunks = gve_create_qpl_chunked(adapter, num_pages, qpl_id);
     }
+    if (rx->qpl_chunks == INVALID_ADDRESS) {
+        GVE_HW_ALLOC_FAIL("gve_create_rx_queue rx->qpl_chunks", index,
+                          num_pages * PAGESIZE);
+        rx->qpl_chunks = NULL;
+        return false;
+    }
+    rx->rda = rda;
 
     rx->qpl_available = rx->qpl_count = num_pages;
 
@@ -951,7 +1046,7 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     /* rx_buff_ring_size stays 0 for GQI: both the HW-proven original driver
      * and the official driver set it only for DQO queues. */
 
-    if (!gve_adminq_execute_cmd(adapter, cmd)) {
+    if (!gve_setup_cmd(adapter, cmd)) {
         GVE_HW_ALLOC_FAIL("gve_create_rx_queue admin cmd", index, 0);
         goto err_after_q_res;
     }
@@ -997,11 +1092,10 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     deallocate(adapter->general, rx->pbufs,
                rx->qpl_count * sizeof(*rx->pbufs));
   err_after_qpl:
-    if (rda)
-        gve_dma_free(adapter, rx->qpl_base,
-                   num_pages * PAGESIZE);
-    else
-        gve_destroy_qpl(adapter, rx->qpl_base, num_pages, qpl_id);
+    if (!rda)
+        gve_unregister_qpl(adapter, qpl_id);
+    gve_qpl_chunks_free(adapter, rx->qpl_chunks, num_pages);
+    rx->qpl_chunks = NULL;
     return false;
 }
 
@@ -1072,16 +1166,13 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
     } else {
         deallocate(adapter->general, rx->pbufs,
                    rx->qpl_count * sizeof(*rx->pbufs));
-        if (adapter->raw_addressing) {
-            gve_dma_free(adapter, rx->qpl_base,
-                       adapter->rx_data_slot_cnt * PAGESIZE);
-        } else {
-            gve_destroy_qpl(adapter, rx->qpl_base,
-                            adapter->rx_data_slot_cnt, nq + index);
-        }
+        if (!adapter->raw_addressing)
+            gve_unregister_qpl(adapter, nq + index);
+        gve_qpl_chunks_free(adapter, rx->qpl_chunks,
+                            adapter->rx_data_slot_cnt);
     }
     rx->pbufs = NULL;
-    rx->qpl_base = NULL;
+    rx->qpl_chunks = NULL;
     spin_unlock(&rx->service_lock);
 }
 
@@ -1215,7 +1306,7 @@ static boolean gve_create_tx_queue_dqo(gve adapter,
         htobe64(physical_from_virtual(tx->compl));
     cmd->create_tx_queue.tx_comp_ring_size    = htobe16(desc_cnt);
 
-    if (!gve_adminq_execute_cmd(adapter, cmd)) {
+    if (!gve_setup_cmd(adapter, cmd)) {
         GVE_HW_ALLOC_FAIL("gve_create_tx_queue_dqo admin cmd", index, 0);
         goto err_cmd;
     }
@@ -1444,7 +1535,7 @@ static boolean gve_create_rx_queue_dqo(gve adapter,
     cmd->create_rx_queue.packet_buffer_size  = htobe16(GVE_DQO_BUF_SIZE);
     cmd->create_rx_queue.rx_buff_ring_size   = htobe16(num_bufs);
 
-    if (!gve_adminq_execute_cmd(adapter, cmd)) {
+    if (!gve_setup_cmd(adapter, cmd)) {
         GVE_HW_ALLOC_FAIL("gve_create_rx_queue_dqo admin cmd", index, 0);
         goto err_cmd;
     }
@@ -1709,6 +1800,7 @@ static boolean gve_try_setup_queues(gve adapter)
     u32 nq = adapter->num_queues;
     u32 i;
 
+    adapter->setup_dev_err = false;
     if (adapter->dqo) {
         for (i = 0; i < nq; i++) {
             if (!gve_create_tx_queue_dqo(adapter, &adapter->tx_dqo[i], i)) {
@@ -1789,8 +1881,18 @@ boolean gve_setup_queues(gve adapter)
         return false;
 
     for (;;) {
-        if (gve_try_setup_queues(adapter))
+        if (gve_try_setup_queues(adapter)) {
+            rprintf("GVE-HW: queues up: tx_desc %d rx_desc %d\n",
+                    adapter->tx_desc_cnt, adapter->rx_desc_cnt);
             return true;
+        }
+
+        /* A device that refused a command with a status is not short of
+         * memory either (gve_setup_cmd logged it): the same command would be
+         * refused with smaller rings, and each retry builds and tears down
+         * every queue again. */
+        if (adapter->setup_dev_err)
+            return false;
 
         /* A timed-out admin command is not a memory shortage: a smaller
          * ring would not help and every further command fails at once. */

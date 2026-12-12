@@ -947,6 +947,34 @@ closure_func_basic(timer_handler, void, gve_hw_reset_task,
     gve_trigger_reset(adapter);
 }
 
+/* hwtest only: every 10 s while the debug reset hook is active, the packet
+ * counters summed over the queues (they are not cleared by a reset). */
+closure_func_basic(timer_handler, void, gve_hw_stat_task,
+                   u64 expiry, u64 overruns)
+{
+    if (overruns == timer_disabled)
+        return;
+    gve adapter = struct_from_closure(gve, hw_stat_task);
+    u64 rxp = 0, rxb = 0, txp = 0, txb = 0;
+    for (u32 i = 0; i < adapter->num_queues && i < GVE_MAX_IO_QUEUES; i++) {
+        if (adapter->dqo) {
+            rxp += adapter->rx_dqo[i].rx_stats.cnt;
+            rxb += adapter->rx_dqo[i].rx_stats.bytes;
+            txp += adapter->tx_dqo[i].tx_stats.cnt;
+            txb += adapter->tx_dqo[i].tx_stats.bytes;
+        } else {
+            rxp += adapter->rx[i].rx_stats.cnt;
+            rxb += adapter->rx[i].rx_stats.bytes;
+            txp += adapter->tx[i].tx_stats.cnt;
+            txb += adapter->tx[i].tx_stats.bytes;
+        }
+    }
+    rprintf("GVE-HW: [%ld ms] stats: rx_pkts %ld rx_bytes %ld tx_pkts %ld "
+            "tx_bytes %ld resets_left %ld flags 0x%lx\n",
+            msec_from_timestamp(uptime()), rxp, rxb, txp, txb,
+            adapter->hw_reset_left, (u64)adapter->flags);
+}
+
 static void gve_hw_reset_arm(gve adapter)
 {
     tuple root = get_root_tuple();
@@ -970,6 +998,11 @@ static void gve_hw_reset_arm(gve adapter)
                    seconds(interval),
                    init_closure_func(&adapter->hw_reset_task, timer_handler,
                                      gve_hw_reset_task));
+    init_timer(&adapter->hw_stat_timer);
+    register_timer(kernel_timers, &adapter->hw_stat_timer,
+                   CLOCK_ID_MONOTONIC, seconds(10), false, seconds(10),
+                   init_closure_func(&adapter->hw_stat_task, timer_handler,
+                                     gve_hw_stat_task));
 }
 
 /*

@@ -132,10 +132,53 @@ static boolean check_running(gve a, int line)
 /* ------------------------------------------------------------------ */
 
 heap heap_locked(kernel_heaps kh)        { return gh; }
+
+/* Model of the real contiguous heap: it serves no single request above
+ * 2 MiB (measured on GCP: every 4 MiB request failed with gigabytes free,
+ * 2 MiB requests succeeded).  Every heap that stands for the contiguous heap
+ * below applies it; g_contig_rejects counts the refusals, so a scenario can
+ * tell "the driver asked for too much" from other failures. */
+#define HARNESS_CONTIG_MAX  (2u << 20)
+static u64 g_contig_rejects;
+static boolean contig_too_big(bytes b)
+{
+    if (b <= HARNESS_CONTIG_MAX)
+        return false;
+    __atomic_fetch_add(&g_contig_rejects, 1, __ATOMIC_SEQ_CST);
+    return true;
+}
+
+/* The default contiguous heap: gh with the size limit, and a count of the
+ * live blocks so a scenario can assert that a failed setup gave everything
+ * back. */
+static u64 g_contig_live;
+static u64 conthp_alloc(struct heap *h, bytes b)
+{
+    if (contig_too_big(b))
+        return INVALID_PHYSICAL;
+    u64 a = gh->alloc(gh, b);
+    if (a != INVALID_PHYSICAL)
+        __atomic_fetch_add(&g_contig_live, 1, __ATOMIC_SEQ_CST);
+    return a;
+}
+static void conthp_dealloc(struct heap *h, u64 a, bytes b)
+{
+    __atomic_fetch_sub(&g_contig_live, 1, __ATOMIC_SEQ_CST);
+    gh->dealloc(gh, a, b);
+}
+static struct heap g_conthp;
+static heap contig_heap(void)
+{
+    g_conthp.alloc = conthp_alloc;
+    g_conthp.dealloc = conthp_dealloc;
+    g_conthp.pagesize = gh->pagesize;
+    return &g_conthp;
+}
+
 /* The contiguous (DMA) heap handed to the driver at init_gve().  A scenario
  * can point it at record_heap() to observe what the driver frees from it. */
 static heap g_contig_override;
-heap heap_linear_backed(kernel_heaps kh) { return g_contig_override ? g_contig_override : gh; }
+heap heap_linear_backed(kernel_heaps kh) { return g_contig_override ? g_contig_override : contig_heap(); }
 
 /* Failing-heap wrapper: delegates to gh but returns INVALID after a set
  * number of allocations, so the driver's alloc-failure cascades and the
@@ -144,6 +187,8 @@ static int g_alloc_fail_after = -1;       /* -1 = never fail */
 static int g_alloc_fail_once;             /* fail exactly the next allocation */
 static u64 failheap_alloc(struct heap *h, bytes b)
 {
+    if (contig_too_big(b))
+        return INVALID_PHYSICAL;
     if (g_alloc_fail_once) {
         g_alloc_fail_once = 0;
         return INVALID_PHYSICAL;
@@ -171,7 +216,13 @@ static heap fail_heap(void)
  * assert how many allocations the driver makes (e.g. that the TX-RDA hot
  * path makes none per packet). */
 static u64 g_heap_allocs, g_heap_frees;
-static u64 counthp_alloc(struct heap *h, bytes b)  { g_heap_allocs++; return gh->alloc(gh, b); }
+static u64 counthp_alloc(struct heap *h, bytes b)
+{
+    if (contig_too_big(b))
+        return INVALID_PHYSICAL;
+    g_heap_allocs++;
+    return gh->alloc(gh, b);
+}
 static void counthp_dealloc(struct heap *h, u64 a, bytes b) { g_heap_frees++; gh->dealloc(gh, a, b); }
 static struct heap g_counthp;
 static heap count_heap(void)
@@ -225,6 +276,8 @@ static int g_rec_nfrees;
 static int g_rec_tag;
 static u64 rechp_alloc(struct heap *h, bytes b)
 {
+    if (contig_too_big(b))
+        return INVALID_PHYSICAL;
     if (g_rec_fail_page && b == PAGESIZE) {
         g_rec_fail_page = false;
         return INVALID_PHYSICAL;
@@ -282,6 +335,8 @@ static int g_poison_seen;
 static u64 g_poisoned_addr;
 static u64 poisonhp_alloc(struct heap *h, bytes b)
 {
+    if (contig_too_big(b))
+        return INVALID_PHYSICAL;
     u64 a = gh->alloc(gh, b);
     if (g_poison_nth && b == PAGESIZE && a != INVALID_PHYSICAL &&
         ++g_poison_seen == g_poison_nth) {
@@ -578,6 +633,8 @@ void kernel_delay(timestamp t)
     }
 }
 static int g_msix = 64;
+static u32 g_cfg_irq_dbs;             /* num_irq_dbs of the last CONFIGURE_DEVICE_RESOURCES */
+static int g_cfg_count;               /* how many were seen */
 int pci_get_msix_count(pci_dev d) { return g_msix; }
 
 static struct pci_bar *g_reg_bar;     /* the adapter's register BAR */
@@ -599,6 +656,14 @@ static u32  g_max_tx = 8, g_max_rx = 8;
 static u16  g_desc_opts[8];           /* device options to advertise */
 static int  g_desc_nopts;
 static u32  g_adminq_fail_op;          /* opcode to fail (0 = none) */
+/* Refusal with a chosen status: the device answers g_status_val to every
+ * command with opcode g_status_op (0 = none), without carrying it out;
+ * g_status_hits counts those commands.  g_op_count counts the commands
+ * processed per opcode (< 64). */
+static u32  g_status_op;
+static s32  g_status_val;
+static u32  g_status_hits;
+static u32  g_op_count[64];
 static int  g_adminq_no_answer;        /* 1 = device never writes a status */
 static u32  g_rss_lut[128];           /* captured from CONFIGURE_RSS */
 static u16  g_rss_lut_size;
@@ -673,6 +738,13 @@ static void qpl_model_reset(void)
 static void adminq_process(struct gve_adminq_command *cmd)
 {
     u32 op = be32toh(cmd->opcode);
+    if (op < 64)
+        g_op_count[op]++;
+    if (g_status_op && op == g_status_op) {
+        g_status_hits++;
+        cmd->status = htobe32((u32)g_status_val);
+        return;
+    }
     switch (op) {
     case GVE_ADMINQ_DESCRIBE_DEVICE: {
         struct gve_device_descriptor *d =
@@ -755,8 +827,22 @@ static void adminq_process(struct gve_adminq_command *cmd)
         g_qpl_pages[id & 63] = 0;
         break;
     }
+    case GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES: {
+        /* Model of the real device: it takes the notify blocks only, the
+         * MSI-X vectors minus the management one.  Measured on GCP gVNIC:
+         * with 5 vectors it rejected 5 and accepted 4; with 9 vectors (c3)
+         * it accepted 4 doorbells for 2 queues and 8 for 4 queues. */
+        u32 n = be32toh(cmd->cfg_dev_resources.num_irq_dbs);
+        g_cfg_irq_dbs = n;
+        g_cfg_count++;
+        if (g_msix > 1 && n > (u32)(g_msix - 1)) {
+            cmd->status = htobe32(GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT);
+            return;
+        }
+        break;
+    }
     default:
-        break;   /* verify / cfg-resources / ptype / destroy */
+        break;   /* verify / ptype / destroy */
     }
     if (op == g_adminq_fail_op)
         cmd->status = htobe32(GVE_ADMINQ_COMMAND_ERROR_ABORTED);
@@ -1739,6 +1825,38 @@ static void scenario_gqi_tx_qpl(void)
 static u32 gqi_rx_cursor;        /* device: next desc/data slot to fill */
 static boolean gqi_dev_in_packet;   /* device-side: currently mid-packet? */
 
+/* The GQI RX pages are kept in chunks of 512 pages (2 MiB).  The harness
+ * knows the layout on its own, not through the driver's gve_rx_page, so a
+ * wrong translation in the driver shows as data in the wrong place. */
+#define H_CHUNK_PAGES 512u
+static u32 h_rx_nchunks(gve_rx_queue rx)
+{
+    return (rx->qpl_count + H_CHUNK_PAGES - 1) / H_CHUNK_PAGES;
+}
+static bytes h_rx_chunk_bytes(gve_rx_queue rx, u32 c)
+{
+    return (bytes)MIN(rx->qpl_count - c * H_CHUNK_PAGES, H_CHUNK_PAGES) * PAGESIZE;
+}
+static void *h_rx_page(gve_rx_queue rx, u32 idx)
+{
+    return (u8 *)rx->qpl_chunks[idx / H_CHUNK_PAGES] +
+           (u64)(idx % H_CHUNK_PAGES) * PAGESIZE;
+}
+/* What the device does with a data ring entry: QPL mode, an offset into the
+ * registered page list; RDA mode, a physical address, which lies in one of
+ * the chunks. */
+static u8 *h_dev_va(gve_rx_queue rx, u64 entry)
+{
+    if (!rx->rda)
+        return (u8 *)h_rx_page(rx, entry / PAGESIZE) + entry % PAGESIZE;
+    for (u32 c = 0; c < h_rx_nchunks(rx); c++) {
+        u64 base = physical_from_virtual(rx->qpl_chunks[c]);
+        if (entry >= base && entry < base + h_rx_chunk_bytes(rx, c))
+            return (u8 *)rx->qpl_chunks[c] + (entry - base);
+    }
+    return NULL;
+}
+
 static void make_rx_gqi(gve adapter, gve_rx_queue rx, u16 n)
 {
     boolean rda = adapter->raw_addressing;
@@ -1746,8 +1864,11 @@ static void make_rx_gqi(gve adapter, gve_rx_queue rx, u16 n)
     adapter->rx_data_slot_cnt = n;
     u16 num_pages = n;
 
-    rx->qpl_base = allocate(gh, num_pages * PAGESIZE);
-    rx->rda_base_phys = rda ? physical_from_virtual(rx->qpl_base) : 0;
+    rx->rda = rda;
+    rx->qpl_count = num_pages;
+    rx->qpl_chunks = allocate(gh, h_rx_nchunks(rx) * sizeof(void *));
+    for (u32 c = 0; c < h_rx_nchunks(rx); c++)
+        rx->qpl_chunks[c] = allocate(gh, h_rx_chunk_bytes(rx, c));
     rx->qpl_available = rx->qpl_count = num_pages;
     rx->pbufs = allocate(gh, rx->qpl_count * sizeof(*rx->pbufs));
     rx->desc  = allocate_zero(gh, n * sizeof(*rx->desc));
@@ -1787,9 +1908,14 @@ static void make_rx_gqi(gve adapter, gve_rx_queue rx, u16 n)
 static void gqi_dev_rx_complete(gve_rx_queue rx, u16 pkt_len, u16 flags)
 {
     u32 slot = gqi_rx_cursor & rx->mask;
-    u64 offset = be64toh(rx->data[slot]) - rx->rda_base_phys;
     u16 pad = gqi_dev_in_packet ? 0 : GVE_RX_PADDING;   /* pad first buffer only */
-    u8 *dst = (u8 *)rx->qpl_base + offset + pad;
+    u8 *dst = h_dev_va(rx, be64toh(rx->data[slot]));
+    if (!dst) {
+        CHECK(false, "the data ring entry of slot %u is in no page of the list",
+              slot);
+        return;
+    }
+    dst += pad;
     for (u16 i = 0; i < pkt_len; i++) dst[i] = (u8)(i + 1);
     rx->desc[slot].len = htobe16(pkt_len + pad);
     rx->desc[slot].flags_seq = flags;
@@ -1887,7 +2013,7 @@ static void scenario_dqo_rx_qpl(void)
 static gve negotiate(const u16 *opts, int nopts)
 {
     gve adapter = make_adapter_common();
-    adapter->contiguous = gh;
+    adapter->contiguous = contig_heap();
     adapter->adminq = allocate(gh, PAGESIZE);
     adapter->adminq_mask = PAGESIZE / sizeof(struct gve_adminq_command) - 1;
     adapter->adminq_head = 0;
@@ -2264,7 +2390,7 @@ static void scenario_multiqueue_rss(void)
 {
     rprintf("scenario_multiqueue_rss\n");
     gve adapter = make_adapter_common();
-    adapter->contiguous = gh;
+    adapter->contiguous = contig_heap();
     adapter->num_queues = 6;
     adapter->rss_supported = true;
     adapter->adminq = allocate(gh, PAGESIZE);
@@ -2529,7 +2655,7 @@ static void scenario_setup_alloc_fail(void)
     g_alloc_fail_after = 20;           /* create one queue, fail the next */
     CHECK(!gve_setup_queues(a), "DQO setup fails (inter-queue failure)");
     g_alloc_fail_after = -1;
-    a->contiguous = gh; a->general = gh;
+    a->contiguous = contig_heap(); a->general = gh;
 
     gve b = bring_up_to_cfg(0, 1);     /* GQI-QPL fallback */
     b->contiguous = fail_heap();
@@ -2537,7 +2663,7 @@ static void scenario_setup_alloc_fail(void)
     g_alloc_fail_after = 4;
     CHECK(!gve_setup_queues(b), "GQI-QPL setup fails under alloc failure");
     g_alloc_fail_after = -1;
-    b->contiguous = gh; b->general = gh;
+    b->contiguous = contig_heap(); b->general = gh;
 
     /* Failed reset: a full adapter is reset, but the re-create allocation
      * fails (cfg succeeds, setup_queues does not), so the reset takes its
@@ -2553,7 +2679,7 @@ static void scenario_setup_alloc_fail(void)
     sched_reset();
     gve_trigger_reset(c);              /* async_apply_bh runs synchronously */
     g_alloc_fail_after = -1;
-    c->contiguous = gh; c->general = gh;
+    c->contiguous = contig_heap(); c->general = gh;
     CHECK(!(c->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)),
           "failed reset clears DEVICE_RUNNING");
     CHECK(c->flags & (1ULL << GVE_FLAG_ONGOING_RESET),
@@ -2675,7 +2801,7 @@ static void scenario_setup_failpaths(void)
     g_alloc_fail_after = 13;           /* bitmap+cfg+ptype pass, queues fail */
     CHECK(!apply((netif_dev_setup)&e->ndev.setup, (tuple)0),
           "setup fails at queue creation (deinit interrupts path)");
-    g_alloc_fail_after = -1; e->contiguous = gh; e->general = gh;
+    g_alloc_fail_after = -1; e->contiguous = contig_heap(); e->general = gh;
 
     /* success tail: link up and a device-requested reset during setup. */
     gve f = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
@@ -3059,7 +3185,7 @@ static void sweep_setup_fail(u16 opt)
         g_alloc_fail_after = k;
         boolean ok = gve_setup_queues(a);
         g_alloc_fail_after = -1;
-        a->contiguous = gh; a->general = gh;
+        a->contiguous = contig_heap(); a->general = gh;
         if (ok)
             reached_success = true;    /* every cascade depth exercised */
         else
@@ -3328,13 +3454,14 @@ static void scenario_gqi_rx_copy_fallback(void)
     /* Plant a known payload at the half-way point of QPL page 0 (after the
      * 2-byte pad), and post that buffer's address at ring slot 0. */
     const u16 len = 200;
-    u8 *src = (u8 *)rx->qpl_base + PAGESIZE / 2 + GVE_RX_PADDING;
+    u8 *src = (u8 *)h_rx_page(rx, 0) + PAGESIZE / 2 + GVE_RX_PADDING;
     for (u16 i = 0; i < len; i++) src[i] = (u8)(i * 3 + 5);
 
     rx->qpl_head = 0;
     rx->qpl_available = 0;                 /* qpl_index = 0 */
     rx->tail = 0;
-    rx->data[0] = htobe64(rx->rda_base_phys + PAGESIZE / 2);   /* != 0*PAGESIZE */
+    rx->data[0] = htobe64((rx->rda ? physical_from_virtual(h_rx_page(rx, 0)) : 0) +
+                          PAGESIZE / 2);   /* != 0*PAGESIZE */
     rx->desc[0].len = htobe16(len + GVE_RX_PADDING);
     rx->desc[0].flags_seq = 0;             /* single-buffer packet */
     adapter->event_counters[rx->event_counter_idx] = htobe32(1);
@@ -3466,7 +3593,7 @@ static void scenario_teardown_held(void)
         rx->ctx_head = make_pkt(200);
         gve_teardown_queues(adapter);
         CHECK(adapter->tx[0].qpl_base == NULL, "GQI-QPL TX QPL released");
-        CHECK(rx->qpl_base == NULL, "GQI-QPL RX QPL released");
+        CHECK(rx->qpl_chunks == NULL, "GQI-QPL RX QPL released");
     }
 
     /* DQO-RDA: pending pbufs and a partial RX chain freed at teardown. */
@@ -3523,7 +3650,7 @@ static void scenario_rx_teardown_stack_ref(void)
     /* Exactly what gve_rx_service's zero-copy path publishes to the stack:
      * the pool pbuf, payload into the QPL, one extra reference. */
     struct pbuf *held = &rx->pbufs[0];
-    void *held_payload = (u8 *)rx->qpl_base + GVE_RX_PADDING;
+    void *held_payload = (u8 *)h_rx_page(rx, 0) + GVE_RX_PADDING;
     held->payload = held_payload;
     held->len = held->tot_len = 100;
     pbuf_ref(held);                            /* lwIP owns it now */
@@ -3532,7 +3659,7 @@ static void scenario_rx_teardown_stack_ref(void)
     adapter->general = record_heap();
     adapter->contiguous = record_heap();
     gve_teardown_queues(adapter);
-    adapter->general = gh; adapter->contiguous = gh;
+    adapter->general = gh; adapter->contiguous = contig_heap();
 
     /* held / held_payload must NOT be dereferenced after this point if the
      * driver did free them — that is the defect, so only the recorded ranges
@@ -3754,7 +3881,7 @@ static void scenario_ring_size_restore(void)
     CHECK(a->tx_desc_cnt < tx_dev, "working TX ring shrank during backoff (%u < %u)",
           a->tx_desc_cnt, tx_dev);
     g_alloc_fail_after = -1;
-    a->contiguous = gh; a->general = gh;
+    a->contiguous = contig_heap(); a->general = gh;
 
     CHECK(gve_setup_queues(a), "the next clean setup succeeds");
     CHECK(a->tx_desc_cnt == tx_dev, "TX ring restored to canonical %u, got %u",
@@ -3762,6 +3889,162 @@ static void scenario_ring_size_restore(void)
     CHECK(a->rx_desc_cnt == rx_dev, "RX ring restored to canonical %u, got %u",
           rx_dev, a->rx_desc_cnt);
 
+    total_processors = saved_tp;
+}
+
+static void reset_knobs_clear(void);
+static void reset_logged(gve a);
+
+/* Scenario 53b: GQI with the device's real ring sizes (1024 descriptors, a
+ * 1024-page RX page list = 4 MiB, a 512-page TX list) against a contiguous
+ * heap that serves no request above 2 MiB.  The RX pages must come in blocks
+ * the heap serves, so the setup keeps the device's ring sizes at the first
+ * attempt (no halving, one CREATE_RX_QUEUE), for QPL and RDA.  The datapath
+ * then works across the chunk boundary (page 512 is the first page of the
+ * second block): payloads land where the device was told to put them, and
+ * a reset rebuilds the same queues without leaking a block. */
+static void scenario_gqi_qpl_big_rings(void)
+{
+    rprintf("scenario_gqi_qpl_big_rings\n");
+    int saved_tp = total_processors;
+    for (int rda = 0; rda < 2; rda++) {
+        sstring fmt = rda ? ss("GQI-RDA") : ss("GQI-QPL");
+        g_desc_tx_entries = g_desc_rx_entries = 1024;
+        g_desc_tx_pages = 512;
+        g_desc_rx_pages = 1024;
+        g_contig_rejects = 0;
+        zero(g_op_count, sizeof(g_op_count));
+        gve a = bring_up(rda ? GVE_DEV_OPT_ID_GQI_RDA : 0, 1);
+        desc_model_reset();
+        if (!CHECK_RUNNING(a))
+            continue;
+        CHECK(a->tx_desc_cnt == 1024 && a->rx_desc_cnt == 1024,
+              "%s: rings at the device values (TX %u RX %u)", fmt,
+              (u32)a->tx_desc_cnt, (u32)a->rx_desc_cnt);
+        CHECK(a->rx_data_slot_cnt == 1024 && a->tx_pages_per_qpl == 512,
+              "%s: page counts at the device values (RX %u TX %u)", fmt,
+              (u32)a->rx_data_slot_cnt, (u32)a->tx_pages_per_qpl);
+        CHECK(g_contig_rejects == 0, "%s: the driver asked the contiguous heap "
+              "for a block above 2 MiB %u times", fmt, (u32)g_contig_rejects);
+        CHECK(g_op_count[GVE_ADMINQ_CREATE_TX_QUEUE] == 1 &&
+              g_op_count[GVE_ADMINQ_CREATE_RX_QUEUE] == 1,
+              "%s: one attempt (CREATE_TX %u, CREATE_RX %u)", fmt,
+              g_op_count[GVE_ADMINQ_CREATE_TX_QUEUE],
+              g_op_count[GVE_ADMINQ_CREATE_RX_QUEUE]);
+        if (!rda)
+            CHECK(g_qpl_pages[(a->num_queues + 0) & 63] == 1024,
+                  "%s: the RX page list registered 1024 pages (%u)", fmt,
+                  g_qpl_pages[(a->num_queues + 0) & 63]);
+
+        for (int round = 0; round < 2; round++) {
+            gve_rx_queue rx = &a->rx[0];
+            if (rx->qpl_count != 1024) {
+                CHECK(false, "%s: RX queue has %u pages, want 1024", fmt,
+                      rx->qpl_count);
+                break;
+            }
+            gqi_rx_cursor = 0;
+            gqi_dev_in_packet = false;
+            int delivered0 = rx_delivered, bad = 0, n = 600;
+            for (int i = 0; i < n; i++) {
+                gqi_dev_rx_complete(rx, 100, 0);
+                g_input_hold = 1; g_last_input = NULL;
+                apply((thunk)&rx->service);
+                g_input_hold = 0;
+                struct pbuf *p = g_last_input;
+                if (!p || p->tot_len != 100 ||
+                    p->payload != (u8 *)h_rx_page(rx, i) + GVE_RX_PADDING)
+                    bad++;
+                else
+                    for (u16 k = 0; k < 100; k++)
+                        if (((u8 *)p->payload)[k] != (u8)(k + 1)) {
+                            bad++;
+                            break;
+                        }
+                if (p)
+                    pbuf_free(p);
+            }
+            CHECK(rx_delivered == delivered0 + n, "%s round %d: %d of %d packets "
+                  "delivered", fmt, round, rx_delivered - delivered0, n);
+            CHECK(bad == 0, "%s round %d: %d of %d packets not at the zero-copy "
+                  "address of their page (pages 512 and up are in the second "
+                  "block)", fmt, round, bad, n);
+            if (round)
+                break;
+            /* a reset rebuilds the same queues at the same sizes */
+            u64 live = g_contig_live;
+            zero(g_op_count, sizeof(g_op_count));
+            reset_logged(a);
+            CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+                  "%s: the device accepted the reset", fmt);
+            CHECK(a->tx_desc_cnt == 1024 && a->rx_desc_cnt == 1024,
+                  "%s: rings at the device values after the reset (TX %u RX %u)",
+                  fmt, (u32)a->tx_desc_cnt, (u32)a->rx_desc_cnt);
+            CHECK(g_contig_rejects == 0, "%s: the reset asked for a block above "
+                  "2 MiB", fmt);
+            CHECK(g_op_count[GVE_ADMINQ_CREATE_RX_QUEUE] == 1,
+                  "%s: the reset made one attempt (CREATE_RX %u)", fmt,
+                  g_op_count[GVE_ADMINQ_CREATE_RX_QUEUE]);
+            CHECK(g_contig_live == live, "%s: the reset left %d blocks of the "
+                  "contiguous heap behind", fmt, (int)(g_contig_live - live));
+        }
+    }
+    total_processors = saved_tp;
+}
+
+/* Scenario 53c: a device that refuses a setup command with a status (seen on
+ * GCP: INVALID_ARGUMENT for CREATE_TX_QUEUE and CREATE_RX_QUEUE of forced
+ * GQI-RDA, REGISTER_PAGE_LIST) is not short of memory: smaller rings would be
+ * refused the same way.  The setup makes exactly one attempt, keeps the ring
+ * sizes, fails, and gives every block back.  A later setup that fails on an
+ * allocation still retries with halved rings (the device-error mark does not
+ * outlive the attempt that set it). */
+static void scenario_setup_dev_status_error(void)
+{
+    rprintf("scenario_setup_dev_status_error\n");
+    static const struct { u16 opt; u32 op; } cases[] = {
+        { 0 /* GQI-QPL */,            GVE_ADMINQ_CREATE_TX_QUEUE },
+        { 0,                          GVE_ADMINQ_CREATE_RX_QUEUE },
+        { 0,                          GVE_ADMINQ_REGISTER_PAGE_LIST },
+        { GVE_DEV_OPT_ID_GQI_RDA,     GVE_ADMINQ_CREATE_TX_QUEUE },
+        { GVE_DEV_OPT_ID_GQI_RDA,     GVE_ADMINQ_CREATE_RX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_RDA,     GVE_ADMINQ_CREATE_TX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_RDA,     GVE_ADMINQ_CREATE_RX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_QPL,     GVE_ADMINQ_CREATE_TX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_QPL,     GVE_ADMINQ_CREATE_RX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_QPL,     GVE_ADMINQ_REGISTER_PAGE_LIST },
+    };
+    int saved_tp = total_processors;
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        gve a = bring_up_to_cfg(cases[c].opt, 1);
+        u16 tx_dev = a->tx_desc_cnt_dev, rx_dev = a->rx_desc_cnt_dev;
+        u64 live = g_contig_live;
+        g_status_op = cases[c].op;
+        g_status_val = GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT;
+        g_status_hits = 0;
+        CHECK(!gve_setup_queues(a), "case %u: setup fails", c);
+        g_status_op = 0;
+        CHECK(g_status_hits == 1, "case %u: the refused command was sent %u "
+              "times, want 1 (no retry with smaller rings)", c, g_status_hits);
+        CHECK(a->tx_desc_cnt == tx_dev && a->rx_desc_cnt == rx_dev,
+              "case %u: ring sizes untouched (TX %u RX %u, device %u %u)", c,
+              (u32)a->tx_desc_cnt, (u32)a->rx_desc_cnt, (u32)tx_dev, (u32)rx_dev);
+        CHECK(g_contig_live == live, "case %u: %d blocks of the contiguous heap "
+              "left behind", c, (int)(g_contig_live - live));
+        CHECK(a->adminq_running, "case %u: the admin queue is still usable", c);
+
+        /* the next setup: one allocation fails, the retry with halved rings
+         * succeeds */
+        a->contiguous = fail_heap();
+        g_alloc_fail_once = 1;
+        CHECK(gve_setup_queues(a), "case %u: a later setup retries after an "
+              "allocation failure", c);
+        CHECK(a->tx_desc_cnt == tx_dev / 2, "case %u: and halves the rings "
+              "(TX %u, device %u)", c, (u32)a->tx_desc_cnt, (u32)tx_dev);
+        g_alloc_fail_once = 0;
+        a->contiguous = contig_heap();
+    }
+    reset_knobs_clear();
     total_processors = saved_tp;
 }
 
@@ -4317,7 +4600,7 @@ static void scenario_conc_reset_rx(void)
     pthread_join(tb, NULL);
 
     g_input_hook = NULL;
-    a->contiguous = gh;
+    a->contiguous = contig_heap();
 
     CHECK(rx_delivered == delivered_before + 1,
           "the packet was delivered once (%d)", rx_delivered - delivered_before);
@@ -4393,7 +4676,7 @@ static void scenario_conc_reset_rx_gqi(void)
           "the GQI RX service did not return after the reset freed its rings");
 
     g_input_hook = NULL;
-    a->contiguous = gh;
+    a->contiguous = contig_heap();
 
     CHECK(rx_delivered == delivered_before + 1,
           "the packet was delivered once (%d)", rx_delivered - delivered_before);
@@ -4796,7 +5079,7 @@ static void scenario_alloc_accounting(void)
     CHECK(g_heap_allocs == ha0, "TX-RDA send made no driver heap allocations");
     CHECK(pbuf_alloc_calls == pa0, "TX-RDA send allocated no pbufs");
 
-    adapter->general = gh; adapter->contiguous = gh;
+    adapter->general = gh; adapter->contiguous = contig_heap();
     for (u16 t = 0; t <= tx->mask; t++)
         if (tx->seg_counts[t])
             dqo_dev_complete_pkt(&the_dev, t, GVE_DQO_COMPL_TYPE_PKT);
@@ -6165,6 +6448,7 @@ static void reset_knobs_clear(void)
     g_pfn_hold_on_reg = 0;
     g_pfn_zero_pending = false;
     g_adminq_fail_op = 0;
+    g_status_op = 0;
     g_alloc_fail_after = -1;
     g_answer_after = 0;
     g_late_db_valid = false;
@@ -6502,6 +6786,57 @@ static void scenario_reset_destroy_timeout(void)
                       "format %u: the adapter works after the reset", f);
         }
     }
+    total_processors = saved_tp;
+}
+
+/* The interrupt doorbell count sent to the device is the number of notify
+ * blocks (2 per queue pair), not counting the management block.  The fake
+ * device rejects a count above its vectors minus one.  Cases: msix = 2*nq+1
+ * as on GCP gVNIC (5 vectors for 2 pairs), and nq below what the vectors
+ * allow (5 vectors, one CPU: 2 doorbells, not 4), for DQO and GQI-QPL.  The
+ * count is checked at setup and after a reset. */
+static void scenario_cfg_irq_db_count(void)
+{
+    rprintf("scenario_cfg_irq_db_count\n");
+    static const struct { u16 opt; int msix, ncpu, nq; } cases[] = {
+        { GVE_DEV_OPT_ID_DQO_RDA, 3, 8, 1 },
+        { GVE_DEV_OPT_ID_DQO_RDA, 5, 8, 2 },
+        { GVE_DEV_OPT_ID_DQO_RDA, 5, 1, 1 },
+        { 0 /* GQI-QPL */,        5, 8, 2 },
+    };
+    int saved_tp = total_processors;
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        int nq = cases[c].nq;
+        g_desc_nopts = cases[c].opt ? 1 : 0;
+        g_desc_opts[0] = cases[c].opt;
+        g_max_tx = g_max_rx = 8;
+        g_msix = cases[c].msix; g_msix_avail = cases[c].msix;
+        g_msix_setup_fail_after = -1;
+        msix_state_reset();
+        total_processors = cases[c].ncpu;
+        g_adminq = NULL; g_probe = 0; g_life_netif = 0;
+        g_cfg_count = 0; g_cfg_irq_dbs = 0;
+        init_gve((kernel_heaps)0);
+        apply(g_probe, (pci_dev)pointer_from_u64(0x42));
+        gve a = g_life_netif->state;
+        apply((netif_dev_setup)&a->ndev.setup, (tuple)0);
+        CHECK((int)a->num_queues == nq, "case %u: queue pairs (%d)", c,
+              (int)a->num_queues);
+        CHECK(g_cfg_count >= 1 && g_cfg_irq_dbs == (u32)(2 * nq),
+              "case %u: setup sent %d interrupt doorbells, want %d", c,
+              (int)g_cfg_irq_dbs, 2 * nq);
+        CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+              "case %u: the device accepted the setup", c);
+        int before = g_cfg_count;
+        g_cfg_irq_dbs = 0;
+        reset_logged(a);
+        CHECK(g_cfg_count > before && g_cfg_irq_dbs == (u32)(2 * nq),
+              "case %u: reset sent %d interrupt doorbells, want %d", c,
+              (int)g_cfg_irq_dbs, 2 * nq);
+        CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+              "case %u: the device accepted the reset", c);
+    }
+    g_msix = 64; g_msix_avail = 64;
     total_processors = saved_tp;
 }
 
@@ -7056,6 +7391,8 @@ int main(int argc, char **argv)
         S(scenario_rx_fixed_buffer_split),
         S(scenario_tx_qpl_oversize),
         S(scenario_ring_size_restore),
+        S(scenario_gqi_qpl_big_rings),
+        S(scenario_setup_dev_status_error),
         S(scenario_rss_key_fresh),
         S(scenario_no_csum_offload),
         S(scenario_dqo_desc_completion),
@@ -7100,6 +7437,7 @@ int main(int argc, char **argv)
         S(scenario_reset_adminq_failures),
         S(scenario_reset_on_dead_adapter),
         S(scenario_reset_destroy_timeout),
+        S(scenario_cfg_irq_db_count),
         S(scenario_reset_rebuild_timeout),
         S(scenario_reset_rss_timeout),
         S(scenario_reset_rx_pbufs_leak),
