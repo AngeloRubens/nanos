@@ -59,7 +59,7 @@ N3 DQO watchdog never judges an aged miss, whatever the ring holds|gve_main.c|s/
 N4 DQO watchdog judges a miss whose REINJECT is already in the ring|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (0 \&\& gve_tag_seen(seen, mi))/|scenario_tx_idle_miss_reinject_dqo
 N5 GQI watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& head != tail) {/if (!tx->stuck \&\& tx->running \&\& head != tail) {/|scenario_gqi_stopped_partial
 N6 DQO watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& tx->head != tx->desc_tail) {/if (!tx->stuck \&\& tx->running \&\& tx->head != tx->desc_tail) {/|scenario_watchdog_stopped_dqo
-N7 DQO watchdog passes run after the rotated loop triggered a reset|gve_main.c|/^closure_func_basic(timer_handler, void, gve_watchdog_task/,/^    } else {$/{/Re-check before touching any of it/,/return;/s/return;/(void)0;/}|scenario_watchdog_dqo_trigger_then_passes
+N7 DQO watchdog passes run after the rotated loop triggered a reset|gve_main.c|/^static boolean gve_watchdog_scan/,/^    } else {$/{/Re-check before touching any of it/,/return fire;/s/return fire;/(void)0;/}|scenario_watchdog_dqo_trigger_then_passes
 N8 GQI RX service does not re-queue itself on an exhausted budget|gve_datapath.c|s/if (exhausted)/if (false)/|scenario_rx_budget_gqi
 N10 queue count not capped by the registered-page budget|gve_adminq.c|s/nq = (u32)MIN((u64)nq, MAX(adapter->max_registered_pages \/ min_pair, 1));/(void)min_pair;/|scenario_dqo_qpl_sizing
 N11 device descriptor page not zeroed|gve_adminq.c|s/allocate_zero(adapter->contiguous, PAGESIZE);/allocate(adapter->contiguous, PAGESIZE);/|scenario_describe_zeroed
@@ -125,9 +125,9 @@ N71 DQO-QPL page budget computed in 32 bits|gve_adminq.c|s/u64 budget = adapter-
 N72 DQO-QPL queue cap computed in 32 bits|gve_adminq.c|s/MAX(adapter->max_registered_pages \/ min_pair, 1)/MAX((u32)(adapter->max_registered_pages \/ min_pair), 1)/|scenario_dqo_qpl_sizing
 N73 MSI-X left enabled when too few vectors are available|gve_main.c|/need %d MSI-X vectors, only %d available/,/return false;/{/pci_disable_msix/d}|scenario_setup_failpaths
 N74 setup carries on when the CONFIGURE_RSS command timed out|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/if (!adapter->adminq_running) {/if (0) {/|scenario_setup_timeout
-N75 GQI watchdog passes run after the rotated loop triggered a reset|gve_main.c|/^closure_func_basic(timer_handler, void, gve_watchdog_task/,/^}/{/^    } else {$/,/^}/{/Re-check before touching any of it/,/return;/s/return;/(void)0;/}}|scenario_watchdog_gqi_trigger_then_wakeup
+N75 GQI watchdog passes run after the rotated loop triggered a reset|gve_main.c|/^static boolean gve_watchdog_scan/,/^}/{/^    } else {$/,/^}/{/Re-check before touching any of it/,/return fire;/s/return fire;/(void)0;/}}|scenario_watchdog_gqi_trigger_then_wakeup
 N76 a setup command that timed out is recorded as refused by the device|gve_adminq.c|/^static boolean gve_setup_cmd/,/^}/s/if (adapter->adminq_running) {/if (1) {/|scenario_setup_cmd_timeout
-N77 a refused UNREGISTER_PAGE_LIST kills the admin queue|gve_adminq.c|/^static void gve_unregister_qpl/,/^}/s/^    gve_adminq_execute_cmd(adapter, cmd);$/    if (!gve_adminq_execute_cmd(adapter, cmd)) adapter->adminq_running = false;/|scenario_reset_refused_teardown
+N77 a refused UNREGISTER_PAGE_LIST kills the admin queue|gve_adminq.c|/^static boolean gve_unregister_qpl/,/^}/s/^    if (gve_adminq_execute_cmd(adapter, cmd) || !adapter->adminq_running)$/    if (!gve_adminq_execute_cmd(adapter, cmd)) adapter->adminq_running = false;\\n    if (1)/|scenario_reset_refused_teardown
 N78 a refused DECONFIGURE_DEVICE_RESOURCES kills the admin queue|gve_adminq.c|/^void gve_free_device_resources/,/^}/s/^    gve_adminq_execute_cmd(adapter, cmd);$/    if (!gve_adminq_execute_cmd(adapter, cmd)) adapter->adminq_running = false;/|scenario_reset_refused_teardown
 N79 the probe fails when VERIFY_DRIVER_COMPATIBILITY is refused|gve_main.c|/^static boolean gve_init(gve adapter)/,/^}/{/driver compatibility verification not accepted/s/.*/        goto err1;/}|scenario_refused_probe_configure
 N80 a failed gve_setup does not release the admin queue|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_dma_deferred_done(adapter, gve_adminq_release(adapter));$/    (void)0;/|scenario_refused_probe_configure
@@ -152,6 +152,12 @@ N98 GQI teardown does not unregister the recorded page lists|gve_adminq.c|/^void
 N99 CONFIGURE_RSS is not retried with the key only|gve_adminq.c|s/if (!success \&\& adapter->adminq_running \&\& adapter->num_queues > 2 \&\&/if (0 \&\& adapter->adminq_running \&\& adapter->num_queues > 2 \&\&/|scenario_rss_c4_fallback
 N100 CONFIGURE_RSS is retried also after a timeout|gve_adminq.c|s/if (!success \&\& adapter->adminq_running \&\& adapter->num_queues > 2 \&\&/if (!success \&\& adapter->num_queues > 2 \&\&/;;s/be32toh(cmd->status) == (u32)GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT) {/1) {/|scenario_rss_c4_fallback
 N101 CONFIGURE_RSS is retried for any refusal status|gve_adminq.c|s/be32toh(cmd->status) == (u32)GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT) {/1) {/|scenario_rss_c4_fallback
+N102 CONFIGURE_RSS is retried for a table of two queues or fewer|gve_adminq.c|s/ \&\& adapter->num_queues > 2 \&\&/ \&\&/|scenario_rss_c4_fallback
+N103 the key-only RSS fallback is reported at every reset|gve_adminq.c|s/adapter->rss_fallback_logged = true;/(void)0;/|scenario_rss_c4_fallback
+N104 a refused UNREGISTER_PAGE_LIST frees the pages anyway|gve_adminq.c|/^static boolean gve_unregister_qpl/,/^}/s/^    return false;$/    return true;/|scenario_unregister_refused_leak
+N105 the link task runs on an adapter that is not running|gve_main.c|/^closure_func_basic(thunk, void, gve_link_task)/,/^}/s/^    if ((adapter->flags \& (1ULL << GVE_FLAG_DEVICE_RUNNING)) \&\&$/    if (1 \&\&/|scenario_failed_setup_link_task
+N106 GQI-QPL rings are not sized to the registered-page budget|gve_adminq.c|s/while (gve_gqi_pair_pages(adapter) > budget) {/while (0) {/|scenario_gqi_qpl_budget
+N107 GQI-QPL queue count is not capped by the registered-page budget|gve_adminq.c|s/nq = (u32)MIN((u64)nq, fits);/(void)fits;/|scenario_gqi_qpl_budget
 "
 
 # Second pass: scenarios that exist only in the concurrency build
@@ -165,6 +171,10 @@ S3 the unlock of global_lock does not run a link event that met the lock|gve_mai
 S4 the link task does not record an event that met the lock|gve_main.c|s/^        atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY);$/        (void)0;/|scenario_link_flap_not_lost,scenario_link_event_in_reset_window,scenario_link_task_vs_reset
 S5 setup updates the link without global_lock|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    spin_lock(&adapter->global_lock);$/    (void)0;/;;/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_global_unlock(adapter);$/    (void)0;/|scenario_setup_link_event
 S6 NETIF_FLAG_UP is read with a plain load|gve_priv.h|s/return !!(__atomic_load_n(&n->flags, __ATOMIC_RELAXED) \& NETIF_FLAG_UP);/return !!(n->flags \& NETIF_FLAG_UP);/|scenario_conc_reset,scenario_conc_reset_rx,scenario_conc_reset_rx_gqi,scenario_conc_tx
+S7 setup arms the interrupts after releasing global_lock|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_turnup_irqs(adapter);$/    (void)0;/;;/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_global_unlock(adapter);$/    gve_global_unlock(adapter);\n    gve_turnup_irqs(adapter);/|scenario_setup_turnup_locked
+S8 the watchdog tick runs without global_lock|gve_main.c|/^closure_func_basic(timer_handler, void, gve_watchdog_task/,/^}/s/^    if (!spin_try(&adapter->global_lock))$/    if (0)/|scenario_watchdog_skips_when_locked
+S9 DQO queue create initialises the queue locks again|gve_dqo.c|s/^    init_closure_func(&tx->enqueue_task, thunk, gve_tx_enqueue_dqo);$/&\n    spin_lock_init(\&tx->ring_mtx);/;;s/^    init_closure_func(&rx->service, thunk, gve_rx_dqo_service);$/&\n    spin_lock_init(\&rx->service_lock);/|scenario_queue_locks_kept
+S10 GQI queue create initialises the queue locks again|gve_datapath.c|s/^    init_closure_func(&tx->enqueue_task, thunk, gve_tx_enqueue_gqi);$/&\n    spin_lock_init(\&tx->ring_mtx);/;;s/^    init_closure_func(&rx->service, thunk, gve_rx_service);$/&\n    spin_lock_init(\&rx->service_lock);/|scenario_queue_locks_kept
 "
 
 T=${MUTANT_TIMEOUT:-120}
