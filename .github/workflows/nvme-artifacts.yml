@@ -1,0 +1,66 @@
+name: NVMe hardware test artifacts
+on:
+  push:
+    branches:
+      - ci/nvme-artifacts
+  workflow_dispatch:
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: nvme-baseline-70f021e9
+            revision: 70f021e9c78bf65345dd8bdf96074f9b98835d4d
+          - label: nvme-fixed-eb8c1fbc
+            revision: eb8c1fbcbe17287acfd064efd9faa3ea2c458aa2
+    steps:
+      - name: Check out exact source revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - name: Build x86_64 kernel and mkfs
+        run: make -j"$(nproc)" kernel mkfs PLATFORM=pc
+      - name: Build static rootfs read marker
+        run: |
+          cat > nvme-rootfs-marker.c <<'EOF'
+          #include <stdio.h>
+          #include <unistd.h>
+
+          static volatile unsigned char rootfs_payload[1024 * 1024] = {1};
+
+          int main(void)
+          {
+              unsigned long sum = 0;
+              for (unsigned long i = 0; i < sizeof(rootfs_payload); i++)
+                  sum += rootfs_payload[i];
+              printf("NVME_ROOTFS_READ_COMPLETE %lu\n", sum);
+              fflush(stdout);
+              for (;;)
+                  sleep(60);
+          }
+          EOF
+          gcc -static -O0 -o nvme-rootfs-marker nvme-rootfs-marker.c
+          file nvme-rootfs-marker
+          file nvme-rootfs-marker | grep -q 'statically linked'
+      - name: Collect and checksum artifacts
+        run: |
+          set -eu
+          d=nvme-hwtest
+          mkdir -p "$d"
+          cp output/platform/pc/boot/boot.img "$d/"
+          cp output/platform/pc/bin/kernel.img "$d/"
+          cp output/tools/bin/mkfs "$d/"
+          cp nvme-rootfs-marker "$d/"
+          git rev-parse HEAD > "$d/COMMIT"
+          (cd "$d" && sha256sum boot.img kernel.img mkfs nvme-rootfs-marker > SHA256SUMS)
+          ls -lh "$d"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          path: nvme-hwtest/
+          if-no-files-found: error
