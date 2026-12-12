@@ -88,6 +88,7 @@ closure_function(1, 1, boolean, uefi_add_mem,
 }
 
 
+#if CVM_STAGE >= 2
 static void or_cbit(u64 *table, int level)
 {
     for (int i = 0; i < 512; i++) {
@@ -119,6 +120,7 @@ static void cvm_apply_cbit(void)
     ser_puts("CVM: applying c-bit mask "); ser_hex(cbit_mask); ser_puts("\n");
     or_cbit(pgdir, 4);
 }
+#endif
 
 void uefi_start_kernel(void *image_handle, efi_system_table system_table, buffer kern_elf,
                        void *kern_entry)
