@@ -624,15 +624,17 @@ boolean gve_configure_rss(gve adapter)
     u16 ksz = GVE_RSS_KEY_SIZE, lsz = GVE_RSS_INDIR_SIZE;
     u16 types = GVE_RSS_HASH_TYPES;
     boolean sep = false, nokey = false, nolut = false;
+    u32 lutmode = 0;
+    u8 alg = GVE_RSS_HASH_ALG_TOEPLITZ;
     switch (var) {
-    case 1: ksz = adapter->hw_rss_key_size; lsz = adapter->hw_rss_lut_size; break;
-    case 2: types = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4); break;
-    case 3: types = (1 << 1) | (1 << 4); break;
-    case 4: types = 0; break;
+    case 1: lsz = 256; break;
+    case 2: lsz = 64; break;
+    case 3: lutmode = 1; break;
+    case 4: lutmode = 2; break;
     case 5: nolut = true; break;
-    case 6: nokey = true; break;
-    case 7: sep = true; break;
-    case 8: sep = true; ksz = adapter->hw_rss_key_size; lsz = adapter->hw_rss_lut_size; break;
+    case 6: lutmode = 3; break;
+    case 7: lsz = 4; break;
+    case 8: alg = 0; break;
     }
     if (ksz > 512 || lsz > 512 || !ksz || !lsz) {
         ksz = GVE_RSS_KEY_SIZE;
@@ -650,12 +652,14 @@ boolean gve_configure_rss(gve adapter)
         runtime_memcpy(key + i, &r, MIN(sizeof(r), (u64)(ksz - i)));
     }
     for (int i = 0; i < lsz; i++)
-        lut[i] = htobe32(i % adapter->num_queues);
+        lut[i] = lutmode == 1 ? 0 : lutmode == 2 ? htobe32(i % 2) :
+                 lutmode == 3 ? (u32)(i % adapter->num_queues) :
+                 htobe32(i % adapter->num_queues);
 
     struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
     cmd->opcode = htobe32(GVE_ADMINQ_CONFIGURE_RSS);
     cmd->configure_rss.hash_types    = htobe16(types);
-    cmd->configure_rss.hash_alg      = GVE_RSS_HASH_ALG_TOEPLITZ;
+    cmd->configure_rss.hash_alg      = alg;
     cmd->configure_rss.hash_key_size = htobe16(nokey ? 0 : ksz);
     cmd->configure_rss.hash_lut_size = htobe16(nolut ? 0 : lsz);
     cmd->configure_rss.hash_key_addr = htobe64(nokey ? 0 : physical_from_virtual(key));
@@ -826,7 +830,8 @@ static void gve_destroy_qpl(gve adapter, void *qpl_base,
 {
     /* hwtest: teardown variants 1 and 4 defer the unregisters until all
      * queues are destroyed (Linux order) */
-    if ((adapter->hw_td_variant == 1 || adapter->hw_td_variant == 4) &&
+    if ((adapter->hw_td_variant == 1 || adapter->hw_td_variant == 4 ||
+         (adapter->hw_td_variant == 6 && adapter->hw_td_defer)) &&
         adapter->hw_def_n < 16) {
         u32 n = adapter->hw_def_n++;
         adapter->hw_def_id[n] = id;
@@ -2039,14 +2044,27 @@ void gve_teardown_queues(gve adapter)
         tuple root = get_root_tuple();
         if (root)
             get_u64(root, sym_this("gve_debug_td_cycle"), &cyc);
-        adapter->hw_td_variant = cyc ? (adapter->hw_td_seq % 5) : 0;
+        adapter->hw_td_variant = cyc ? (adapter->hw_td_seq % 7) : 0;
         adapter->hw_td_seq++;
         rprintf("GVE-HW: teardown variant %d (0 rx-then-tx interleaved, 1 tx,rx "
                 "destroy then unregister all, 2 as 0 with 30 ms delay, 3 tx "
                 "then rx interleaved, 4 rx,tx destroy then unregister all)\n",
                 adapter->hw_td_variant);
         adapter->hw_def_n = 0;
-        if (adapter->hw_td_variant == 1 || adapter->hw_td_variant == 3) {
+        if (adapter->hw_td_variant == 5) {
+            for (u32 i = nq; i-- > 0; )
+                gve_destroy_tx_queue_dqo(adapter, &adapter->tx_dqo[i], i);
+            for (u32 i = 0; i < nq; i++)
+                gve_destroy_rx_queue_dqo(adapter, &adapter->rx_dqo[i], i);
+        } else if (adapter->hw_td_variant == 6) {
+            adapter->hw_td_defer = true;
+            for (u32 i = 0; i < nq; i++)
+                gve_destroy_tx_queue_dqo(adapter, &adapter->tx_dqo[i], i);
+            adapter->hw_td_defer = false;
+            gve_hw_flush_unregisters(adapter);
+            for (u32 i = 0; i < nq; i++)
+                gve_destroy_rx_queue_dqo(adapter, &adapter->rx_dqo[i], i);
+        } else if (adapter->hw_td_variant == 1 || adapter->hw_td_variant == 3) {
             for (u32 i = 0; i < nq; i++)
                 gve_destroy_tx_queue_dqo(adapter, &adapter->tx_dqo[i], i);
             for (u32 i = 0; i < nq; i++)

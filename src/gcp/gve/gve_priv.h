@@ -947,7 +947,8 @@ typedef struct gve {
     u16 hw_rx_desc_orig;         /* hwtest: rx_desc_cnt before GQI clamp */
     u64 hw_reset_left;
     u32 hw_td_seq;               /* hwtest: teardown variant counter */
-    u32 hw_td_variant;           /* hwtest: teardown variant of this reset */
+    u32 hw_td_variant;
+    boolean hw_td_defer;           /* hwtest: teardown variant of this reset */
     u32 hw_rss_seq;              /* hwtest: RSS variant counter */
     u32 hw_def_n;                /* hwtest: deferred unregisters */
     u32 hw_def_id[16];
