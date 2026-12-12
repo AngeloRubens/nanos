@@ -1171,6 +1171,11 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
                 g_pfn_zero_pending = true;
             } else {
                 if (val != 0) {
+                    /* a fresh admin queue: the device holds no queue and no
+                     * page list of an earlier adapter */
+                    zero(g_qpl_pages, sizeof(g_qpl_pages));
+                    g_reg_pages = 0;
+                    dev_queues_reset();
                     g_pfn_zero_pending = false;
                     /* A new queue: the device restarts its event counter
                      * and reads commands from the new page.  The PFN is
