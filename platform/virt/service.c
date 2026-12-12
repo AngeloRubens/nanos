@@ -23,7 +23,7 @@
 #define SERIAL_ARM_PL011        0x03
 #define SERIAL_16550_WITH_GAS   0x12
 
-//#define INIT_DEBUG
+#define INIT_DEBUG
 #ifdef INIT_DEBUG
 #define init_debug early_debug
 #define init_debug_u64 early_debug_u64
