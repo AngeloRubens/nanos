@@ -9,7 +9,7 @@
 #define KERN_ENTRY_ADDR pointer_from_u64(0x8008)
 #define START_FUNC_ADDR pointer_from_u64(0x8010)
 
-#define START_FUNC_SIZE 0x20
+#define START_FUNC_SIZE 0x40
 
 static heap uefi_heap;
 static void *pgdir; /* page directory (PML4) */
@@ -27,7 +27,9 @@ static void rsvd_mem_add(range r)
 static void __attribute__((noinline)) start_kernel_new_stack(void)
 {
     void **pgdir_addr = PGDIR_ADDR;
+    asm volatile("mov $0x58, %%al; mov $0x3f8, %%dx; out %%al, %%dx" ::: "rax", "rdx");
     mov_to_cr("cr3", *pgdir_addr);
+    asm volatile("mov $0x59, %%al; mov $0x3f8, %%dx; out %%al, %%dx" ::: "rax", "rdx");
     void (**kern_entry_addr)(u64 rdi, u64 rsi) = KERN_ENTRY_ADDR;
     (*kern_entry_addr)(0, 0);
 }
@@ -112,5 +114,8 @@ void uefi_start_kernel(void *image_handle, efi_system_table system_table, buffer
             break;
         }
     }
+    extern void ser_puts(const char *s);
+    extern void ser_hex(u64 v);
+    ser_puts("CVM: after EBS, regions built, starting kernel entry "); ser_hex(u64_from_pointer(kern_entry)); ser_puts("\n");
     start_kernel(kern_entry);
 }

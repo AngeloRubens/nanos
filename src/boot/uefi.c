@@ -8,7 +8,7 @@
  * inserted in the memory map between a get_memory_map() call and a exit_boot_services() call. */
 #define UEFI_MEMDESC_SPARE_COUNT    8
 
-//#define UEFI_DEBUG
+#define UEFI_DEBUG
 #ifdef UEFI_DEBUG
 # define uefi_debug(x, ...) rprintf("UEFI: " x "\n", ##__VA_ARGS__)
 #else
@@ -36,8 +36,40 @@ static struct heap general;
 /* UEFI Boot Services */
 #define UBS uefi_system_table->boot_services
 
+
+static void ser_putc(char c)
+{
+    u8 st;
+    do {
+        asm volatile("inb %1, %0" : "=a"(st) : "Nd"((u16)0x3fd));
+    } while (!(st & 0x20));
+    asm volatile("outb %0, %1" : : "a"((u8)c), "Nd"((u16)0x3f8));
+}
+
+void ser_puts(const char *s)
+{
+    for (; *s; s++) {
+        if (*s == '\n')
+            ser_putc('\r');
+        ser_putc(*s);
+    }
+}
+
+void ser_hex(u64 v)
+{
+    static const char dig[] = "0123456789abcdef";
+    ser_puts("0x");
+    for (int i = 60; i >= 0; i -= 4)
+        ser_putc(dig[(v >> i) & 0xf]);
+}
+
 void console_write(const char *s, bytes count)
 {
+    for (bytes k = 0; k < count; k++) {
+        if (s[k] == '\n')
+            ser_putc('\r');
+        ser_putc(s[k]);
+    }
     u16 buf[2 * count + 1];
     int out_count = 0;
     for (int i = 0; i < count; i++, out_count++) {
@@ -148,11 +180,12 @@ closure_function(1, 1, status, uefi_kernel_complete,
                  heap, h,
                  buffer b)
 {
+    rprintf("CVM: kernel read complete\n");
     uefi_debug("kernel read complete, loaded at %p", buffer_ref(b, 0));
     void *kernel_entry = load_kernel_elf(b, bound(h));
     if (!kernel_entry)
         halt("UEFI: kernel ELF parse failed\n");
-    uefi_debug("starting kernel at %p", kernel_entry);
+    rprintf("CVM: kernel elf loaded, entry %p\n", kernel_entry);
     uefi_start_kernel(uefi_image_handle, uefi_system_table, b, kernel_entry);
     halt("UEFI: failed to start kernel\n");
     return STATUS_OK;
@@ -253,6 +286,7 @@ closure_function(3, 2, void, uefi_bootfs_complete,
                  heap, general, heap, aligned, uefi_arch_options, options,
                  filesystem fs, status s)
 {
+    rprintf("CVM: bootfs complete\n");
     if (!is_ok(s))
         halt("UEFI: failed to read boot filesystem\n");
     uefi_debug("boot filesystem opened");
@@ -281,6 +315,7 @@ heap boot_buffer_heap;
 
 efi_status efi_main(void *image_handle, efi_system_table system_table)
 {
+    ser_puts("CVM: efi_main entered\n");
     uefi_image_handle = image_handle;
     uefi_system_table = system_table;
     zero(&general, sizeof(general));
@@ -302,7 +337,9 @@ efi_status efi_main(void *image_handle, efi_system_table system_table)
     boot_buffer_heap = allocate_tagged_region(&general, tag_unknown);
     init_sg(&general);
     struct uefi_arch_options options;
+    rprintf("CVM: before arch setup\n");
     uefi_arch_setup(&general, &aligned_heap, &options);
+    rprintf("CVM: after arch setup\n");
 
     u64 handle_count;
     void **handle_buffer;
@@ -367,7 +404,9 @@ void uefi_exit_bs(uefi_mem_map map)
                    d->physical_start, d->number_of_pages * PAGESIZE, d->attribute);
     }
 #endif
+    rprintf("CVM: calling exit_boot_services key %lx\n", map_key);
     status = UBS->exit_boot_services(uefi_image_handle, map_key);
+    ser_puts("CVM: exit_boot_services status "); ser_hex(status); ser_puts("\n");
     if (status == EFI_INVALID_PARAMETER) {
         /* The memory map changed: retrieve it again. */
         map->map_size = allocated_size;
@@ -375,6 +414,7 @@ void uefi_exit_bs(uefi_mem_map map)
             &map->desc_version);
         assert(status == EFI_SUCCESS);
         status = UBS->exit_boot_services(uefi_image_handle, map_key);
+        ser_puts("CVM: retry exit_boot_services status "); ser_hex(status); ser_puts("\n");
         assert(status == EFI_SUCCESS);
     }
 }
