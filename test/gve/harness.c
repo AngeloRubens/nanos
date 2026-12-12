@@ -668,6 +668,35 @@ static u32  g_status_hits;
 static u32  g_status_skip;             /* matching commands that pass before the
                                         * refusal starts (0 = the first one) */
 static u32  g_op_count[64];
+/* Rules of a real gVNIC measured on GCE n4 / c3 (DQO-QPL) and c4: while any
+ * TX or RX queue exists the device refuses UNREGISTER_PAGE_LIST of page list
+ * 0 with FAILED_PRECONDITION, and it refuses DECONFIGURE_DEVICE_RESOURCES
+ * while any page list is registered.  g_dev_strict_teardown (default on)
+ * enables both; queue state follows CREATE/DESTROY.  g_dev_rss_c4 (default
+ * off) makes CONFIGURE_RSS answer INVALID_ARGUMENT to a table with an entry
+ * of 2 or more, as c4 does; the key alone and tables of 0/1 pass. */
+static boolean g_dev_strict_teardown = true;
+static boolean g_dev_rss_c4;
+static boolean g_txq_live[GVE_MAX_IO_QUEUES + 1], g_rxq_live[GVE_MAX_IO_QUEUES + 1];
+static void dev_queues_reset(void)
+{
+    zero(g_txq_live, sizeof(g_txq_live));
+    zero(g_rxq_live, sizeof(g_rxq_live));
+}
+static boolean dev_any_queue(void)
+{
+    for (unsigned i = 0; i < sizeof(g_txq_live) / sizeof(g_txq_live[0]); i++)
+        if (g_txq_live[i] || g_rxq_live[i])
+            return true;
+    return false;
+}
+/* Order of the commands (opcode, argument, status) while g_opseq_on. */
+#define OPSEQ_MAX 512
+static boolean g_opseq_on;
+static u32 g_opseq_n;
+static struct { u32 op; u32 arg; s32 status; } g_opseq[OPSEQ_MAX];
+static void opseq_start(void) { g_opseq_n = 0; g_opseq_on = true; }
+static void opseq_stop(void) { g_opseq_on = false; }
 static int  g_adminq_no_answer;        /* 1 = device never writes a status */
 static u32  g_rss_lut[128];           /* captured from CONFIGURE_RSS */
 static u16  g_rss_lut_size;
@@ -733,13 +762,21 @@ static void qpl_model_reset(void)
 {
     zero(g_qpl_pages, sizeof(g_qpl_pages));
     g_reg_pages = g_reg_pages_peak = 0;
+    dev_queues_reset();
+}
+static boolean dev_any_qpl(void)
+{
+    for (unsigned i = 0; i < sizeof(g_qpl_pages) / sizeof(g_qpl_pages[0]); i++)
+        if (g_qpl_pages[i])
+            return true;
+    return false;
 }
 
 /* Process one admin-queue command: build any response the driver reads back,
  * then mark it passed.  Enough commands are handled to drive the full
  * lifecycle (describe / configure-resources / create-queues / rss / page
  * lists / teardown). */
-static void adminq_process(struct gve_adminq_command *cmd)
+static void adminq_process_inner(struct gve_adminq_command *cmd)
 {
     u32 op = be32toh(cmd->opcode);
     if (op < 64)
@@ -791,6 +828,8 @@ static void adminq_process(struct gve_adminq_command *cmd)
         u32 qid = be32toh(cmd->create_tx_queue.queue_id);
         q->db_index      = htobe32(qid);
         q->counter_index = htobe32(qid);
+        if (qid < GVE_MAX_IO_QUEUES)
+            g_txq_live[qid] = true;
         break;
     }
     case GVE_ADMINQ_CREATE_RX_QUEUE: {
@@ -799,11 +838,33 @@ static void adminq_process(struct gve_adminq_command *cmd)
         u32 qid = be32toh(cmd->create_rx_queue.queue_id);
         q->db_index      = htobe32(8 + qid);
         q->counter_index = htobe32(8 + qid);
+        if (qid < GVE_MAX_IO_QUEUES)
+            g_rxq_live[qid] = true;
+        break;
+    }
+    case GVE_ADMINQ_DESTROY_TX_QUEUE: {
+        u32 qid = be32toh(cmd->destroy_tx_queue.queue_id);
+        if (qid < GVE_MAX_IO_QUEUES)
+            g_txq_live[qid] = false;
+        break;
+    }
+    case GVE_ADMINQ_DESTROY_RX_QUEUE: {
+        u32 qid = be32toh(cmd->destroy_rx_queue.queue_id);
+        if (qid < GVE_MAX_IO_QUEUES)
+            g_rxq_live[qid] = false;
         break;
     }
     case GVE_ADMINQ_CONFIGURE_RSS: {
         u32 *lut = pointer_from_u64(be64toh(cmd->configure_rss.hash_lut_addr));
         u16 n = be16toh(cmd->configure_rss.hash_lut_size);
+        if (g_dev_rss_c4 && n) {
+            for (u16 i = 0; i < n && i < 128; i++)
+                if (be32toh(lut[i]) >= 2) {
+                    cmd->status =
+                        htobe32(GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT);
+                    return;
+                }
+        }
         g_rss_lut_size = n;
         for (u16 i = 0; i < n && i < 128; i++)
             g_rss_lut[i] = be32toh(lut[i]);
@@ -831,6 +892,11 @@ static void adminq_process(struct gve_adminq_command *cmd)
     }
     case GVE_ADMINQ_UNREGISTER_PAGE_LIST: {
         u32 id = be32toh(cmd->unregister_page_list.page_list_id);
+        if (g_dev_strict_teardown && id == 0 && dev_any_queue()) {
+            cmd->status =
+                htobe32(GVE_ADMINQ_COMMAND_ERROR_FAILED_PRECONDITION);
+            return;
+        }
         g_reg_pages -= g_qpl_pages[id & 63];
         g_qpl_pages[id & 63] = 0;
         break;
@@ -849,13 +915,33 @@ static void adminq_process(struct gve_adminq_command *cmd)
         }
         break;
     }
+    case GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES:
+        if (g_dev_strict_teardown && dev_any_qpl()) {
+            cmd->status =
+                htobe32(GVE_ADMINQ_COMMAND_ERROR_FAILED_PRECONDITION);
+            return;
+        }
+        break;
     default:
-        break;   /* verify / ptype / destroy */
+        break;   /* verify / ptype */
     }
     if (op == g_adminq_fail_op)
         cmd->status = htobe32(GVE_ADMINQ_COMMAND_ERROR_ABORTED);
     else
         cmd->status = htobe32(GVE_ADMINQ_COMMAND_PASSED);
+}
+
+static void adminq_process(struct gve_adminq_command *cmd)
+{
+    adminq_process_inner(cmd);
+    if (g_opseq_on && g_opseq_n < OPSEQ_MAX) {
+        u32 op = be32toh(cmd->opcode);
+        g_opseq[g_opseq_n].op = op;
+        g_opseq[g_opseq_n].arg = op == GVE_ADMINQ_UNREGISTER_PAGE_LIST ?
+            be32toh(cmd->unregister_page_list.page_list_id) : 0;
+        g_opseq[g_opseq_n].status = (s32)be32toh(cmd->status);
+        g_opseq_n++;
+    }
 }
 
 /* ---- lifecycle link/stub glue (only the full-lifecycle scenario uses it) ---- */
@@ -1075,6 +1161,7 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
             if (val == 0) {
                 zero(g_qpl_pages, sizeof(g_qpl_pages));
                 g_reg_pages = 0;
+                dev_queues_reset();
             }
             if (val == 0 && g_pfn0_stomp)
                 stomp_live_blocks();
@@ -7435,6 +7522,238 @@ static void scenario_setup_cmd_timeout(void)
     total_processors = saved_tp;
 }
 
+/* Scenario 112: teardown order.  The real device (GCE n4 and c3, DQO-QPL)
+ * refuses UNREGISTER_PAGE_LIST of page list 0 while any queue exists, and
+ * then DECONFIGURE_DEVICE_RESOURCES while a list is registered (the device
+ * model enforces both).  Every format, 2 and 4 queue pairs: a reset and a
+ * failed setup (the last RX queue refused) must destroy every queue first,
+ * then unregister the page lists, and every UNREGISTER_PAGE_LIST and
+ * DECONFIGURE_DEVICE_RESOURCES must pass. */
+static int opseq_last(u32 a, u32 b)
+{
+    int last = -1;
+    for (u32 i = 0; i < g_opseq_n; i++)
+        if (g_opseq[i].op == a || g_opseq[i].op == b)
+            last = (int)i;
+    return last;
+}
+static int opseq_first_unreg(u32 only_id, boolean any_id)
+{
+    for (u32 i = 0; i < g_opseq_n; i++)
+        if (g_opseq[i].op == GVE_ADMINQ_UNREGISTER_PAGE_LIST &&
+            (any_id || g_opseq[i].arg == only_id))
+            return (int)i;
+    return -1;
+}
+static void opseq_check_statuses(sstring fmt, int nq, sstring what)
+{
+    u32 bad = 0, unreg = 0, deconf = 0;
+    for (u32 i = 0; i < g_opseq_n; i++) {
+        u32 op = g_opseq[i].op;
+        if (op == GVE_ADMINQ_UNREGISTER_PAGE_LIST)
+            unreg++;
+        if (op == GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES)
+            deconf++;
+        if ((op == GVE_ADMINQ_UNREGISTER_PAGE_LIST ||
+             op == GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES) &&
+            g_opseq[i].status != GVE_ADMINQ_COMMAND_PASSED) {
+            bad++;
+            rprintf("  %s nq %d %s: opcode %u (id %u) answered 0x%x\n", fmt, nq,
+                    what, op, g_opseq[i].arg, (u32)g_opseq[i].status);
+        }
+    }
+    CHECK(bad == 0, "%s nq %d %s: %u teardown commands refused by the device "
+          "(%u unregisters, %u deconfigures)", fmt, nq, what, bad, unreg,
+          deconf);
+}
+static void scenario_teardown_order(void)
+{
+    rprintf("scenario_teardown_order\n");
+    int saved_tp = total_processors;
+    static const int nqs[] = { 2, 4 };
+    for (unsigned f = 0; f < N_FORMATS; f++) {
+        sstring fmt = f == 0 ? ss("GQI-QPL") : f == 1 ? ss("GQI-RDA") :
+                      f == 2 ? ss("DQO-RDA") : ss("DQO-QPL");
+        boolean qpl = (f == 0 || f == 3);
+        for (unsigned i = 0; i < 2; i++) {
+            int nq = nqs[i];
+
+            /* a normal reset */
+            qpl_model_reset();
+            gve a = bring_up(g_reset_formats[f], nq);
+            if (!CHECK_RUNNING(a))
+                continue;
+            CHECK((int)a->num_queues == nq, "%s: %d queue pairs, got %d", fmt,
+                  nq, (int)a->num_queues);
+            opseq_start();
+            gve_trigger_reset(a);
+            opseq_stop();
+            CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+                  "%s nq %d: the reset completed", fmt, nq);
+            opseq_check_statuses(fmt, nq, ss("reset"));
+            int lastd = opseq_last(GVE_ADMINQ_DESTROY_TX_QUEUE,
+                                   GVE_ADMINQ_DESTROY_RX_QUEUE);
+            int firstu = opseq_first_unreg(0, true);
+            int unreg0 = opseq_first_unreg(0, false);
+            CHECK(lastd >= 0, "%s nq %d: the reset destroyed the queues", fmt,
+                  nq);
+            if (qpl)
+                CHECK(unreg0 >= 0 && firstu > lastd, "%s nq %d: the first "
+                      "UNREGISTER_PAGE_LIST is at %d, the last queue "
+                      "destroy at %d: queues must all go first", fmt, nq,
+                      firstu, lastd);
+            else
+                CHECK(firstu < 0, "%s nq %d: a format without page lists "
+                      "unregistered one", fmt, nq);
+            gve_teardown_queues(a);
+            gve_free_device_resources(a);
+            gve_adminq_release(a);
+
+            /* a setup that fails: the last RX queue is refused */
+            qpl_model_reset();
+            gve b = bring_up_to_cfg(g_reset_formats[f], nq);
+            nq = (int)b->num_queues;
+            g_status_op = GVE_ADMINQ_CREATE_RX_QUEUE;
+            g_status_skip = nq - 1;
+            g_status_val = GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT;
+            g_status_hits = 0;
+            opseq_start();
+            boolean ok = gve_setup_queues(b);
+            opseq_stop();
+            reset_knobs_clear();
+            CHECK(!ok && g_status_hits == 1, "%s nq %d: the setup fails after "
+                  "the refusal (ok %d, hits %u)", fmt, nq, (int)ok,
+                  g_status_hits);
+            opseq_check_statuses(fmt, nq, ss("rollback"));
+            lastd = opseq_last(GVE_ADMINQ_DESTROY_TX_QUEUE,
+                               GVE_ADMINQ_DESTROY_RX_QUEUE);
+            unreg0 = opseq_first_unreg(0, false);
+            CHECK(lastd >= 0, "%s nq %d: the rollback destroyed the queues",
+                  fmt, nq);
+            if (qpl)
+                CHECK(unreg0 > lastd, "%s nq %d: list 0 unregistered at %d, "
+                      "the last queue destroy at %d", fmt, nq, unreg0, lastd);
+            CHECK(g_reg_pages == 0, "%s nq %d: %d pages still registered after "
+                  "the rollback", fmt, nq, (int)g_reg_pages);
+            CHECK(!dev_any_queue(), "%s nq %d: a queue is left on the device",
+                  fmt, nq);
+            gve_free_device_resources(b);
+            gve_adminq_release(b);
+        }
+    }
+    total_processors = saved_tp;
+}
+
+/* Scenario 113: CONFIGURE_RSS refused by c4 (INVALID_ARGUMENT for a table
+ * naming more than two queues).  The driver retries once with the key only
+ * (lut size 0).  Not after a timeout.  With 2 queues the table is accepted
+ * and one command is sent. */
+static gve rss_adapter(u32 nq)
+{
+    gve adapter = make_adapter_common();
+    adapter->contiguous = contig_heap();
+    adapter->num_queues = nq;
+    adapter->rss_supported = true;
+    adapter->adminq = allocate(gh, PAGESIZE);
+    zero(adapter->adminq, PAGESIZE);
+    adapter->adminq_mask = PAGESIZE / sizeof(struct gve_adminq_command) - 1;
+    adapter->adminq_head = 0;
+    adapter->adminq_running = true;
+    adapter->reg_bar.vaddr = pointer_from_u64(0x1000);
+    g_reg_bar = &adapter->reg_bar;
+    g_adminq = adapter->adminq;
+    g_adminq_mask = adapter->adminq_mask;
+    g_evt_cnt = 0; g_dev_cons = 0;
+    g_rss_lut_size = 0xffff;
+    g_rss_key_size = 0;
+    return adapter;
+}
+static void scenario_rss_c4_fallback(void)
+{
+    rprintf("scenario_rss_c4_fallback\n");
+    g_dev_rss_c4 = true;
+
+    /* 4 queues: the table is refused, the key alone passes */
+    u64 live = g_contig_live;
+    gve a = rss_adapter(4);
+    boolean ok = gve_configure_rss(a);
+    CHECK(ok, "4 queues: RSS is configured through the second command");
+    CHECK(a->adminq_head == 2, "4 queues: %u CONFIGURE_RSS commands, want 2",
+          a->adminq_head);
+    CHECK(g_rss_lut_size == 0 && g_rss_key_size == GVE_RSS_KEY_SIZE,
+          "4 queues: the second command has the key (%u) and no table (%u)",
+          (u32)g_rss_key_size, (u32)g_rss_lut_size);
+    CHECK(a->adminq_running, "4 queues: the admin queue is alive");
+    CHECK(g_contig_live == live, "4 queues: %d blocks left behind",
+          (int)(g_contig_live - live));
+
+    /* 4 queues, the device also refuses the key alone: still one retry */
+    live = g_contig_live;
+    a = rss_adapter(4);
+    g_status_op = GVE_ADMINQ_CONFIGURE_RSS;
+    g_status_val = GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT;
+    g_status_hits = 0;
+    ok = gve_configure_rss(a);
+    reset_knobs_clear();
+    CHECK(!ok && g_status_hits == 2 && a->adminq_head == 2,
+          "4 queues, both refused: failure reported after exactly two "
+          "commands (ok %d, hits %u, sent %u)", (int)ok, g_status_hits,
+          a->adminq_head);
+    CHECK(a->adminq_running, "both refused: the admin queue is alive");
+    CHECK(g_contig_live == live, "both refused: %d blocks left behind",
+          (int)(g_contig_live - live));
+
+    /* 4 queues, a status that is not INVALID_ARGUMENT: no retry */
+    a = rss_adapter(4);
+    g_status_op = GVE_ADMINQ_CONFIGURE_RSS;
+    g_status_val = GVE_ADMINQ_COMMAND_ERROR_FAILED_PRECONDITION;
+    g_status_hits = 0;
+    ok = gve_configure_rss(a);
+    reset_knobs_clear();
+    CHECK(!ok && a->adminq_head == 1, "other status: one command (ok %d, "
+          "sent %u)", (int)ok, a->adminq_head);
+
+    /* 4 queues, the first command times out: one command, no retry */
+    live = g_contig_live;
+    a = rss_adapter(4);
+    g_adminq_no_answer = 1;
+    ok = gve_configure_rss(a);
+    g_adminq_no_answer = 0;
+    CHECK(!ok && a->adminq_head == 1, "timeout: one command and no retry "
+          "(ok %d, sent %u)", (int)ok, a->adminq_head);
+    CHECK(!a->adminq_running, "timeout: the admin queue is dead");
+    CHECK(g_contig_live == live, "timeout: %d blocks left behind",
+          (int)(g_contig_live - live));
+
+    /* 2 queues: entries 0 and 1 only, the device takes the table */
+    a = rss_adapter(2);
+    ok = gve_configure_rss(a);
+    CHECK(ok && a->adminq_head == 1 && g_rss_lut_size == GVE_RSS_INDIR_SIZE,
+          "2 queues: one command with the full table (ok %d, sent %u, lut "
+          "%u)", (int)ok, a->adminq_head, (u32)g_rss_lut_size);
+
+    /* the whole bring-up on 4 queues ends with the key only */
+    qpl_model_reset();
+    zero(g_op_count, sizeof(g_op_count));
+    const u16 opts[] = { GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_RSS_CONFIG };
+    u64 live0 = g_contig_live;
+    gve b = bring_up_opts(opts, 2, 4);
+    if (CHECK_RUNNING(b)) {
+        CHECK(b->num_queues == 4 && b->rss_supported, "bring-up: 4 queues");
+        CHECK(g_op_count[GVE_ADMINQ_CONFIGURE_RSS] == 2 &&
+              g_rss_lut_size == 0 && g_rss_key_size == GVE_RSS_KEY_SIZE,
+              "bring-up: RSS configured by the second command (%u commands, "
+              "lut %u, key %u)", g_op_count[GVE_ADMINQ_CONFIGURE_RSS],
+              (u32)g_rss_lut_size, (u32)g_rss_key_size);
+        gve_teardown_queues(b);
+        gve_free_device_resources(b);
+        gve_adminq_release(b);
+        CHECK(g_contig_live == live0, "bring-up: %d blocks left behind",
+              (int)(g_contig_live - live0));
+    }
+    g_dev_rss_c4 = false;
+}
+
 /* index in the event log of the first free of the block p (-1: none) */
 static int ev_first_free(void *p)
 {
@@ -8249,6 +8568,8 @@ int main(int argc, char **argv)
         S(scenario_format_queue_matrix),
         S(scenario_reset_pbufs_formats),
         S(scenario_status_unknown_bits),
+        S(scenario_teardown_order),
+        S(scenario_rss_c4_fallback),
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),
         S(scenario_conc_rx),
