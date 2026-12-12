@@ -690,6 +690,7 @@ closure_function(2, 3, void, attach_storage,
                  void *, start, status_handler, complete,
                    storage_req_handler req_handler, u64 length, int attach_id)
 {
+    rprintf("C4: attach_storage %ld ms\n", msec_from_timestamp(uptime()));
     heap h = heap_locked(init_heaps);
     heap bh = (heap)heap_linear_backed(init_heaps);
     /* Read partition table from disk, use backed heap for guaranteed alignment */
@@ -813,16 +814,20 @@ void kernel_runtime_init(kernel_heaps kh)
     status_handler complete = apply_merge(m);
 
     init_debug("detect_devices");
+    rprintf("C4: init detect_devices %ld ms\n", msec_from_timestamp(uptime()));
     detect_devices(kh, sa);
+    rprintf("C4: init detect done %ld ms\n", msec_from_timestamp(uptime()));
 
     init_debug("pci_discover (for other devices)");
     pci_discover();
     init_debug("discover done");
+    rprintf("C4: init pci_discover done %ld ms\n", msec_from_timestamp(uptime()));
     apply(complete, STATUS_OK);
 
     clock_init();
 
     init_debug("starting runloop");
+    rprintf("C4: init runloop %ld ms cpu %d\n", msec_from_timestamp(uptime()), current_cpu()->id);
     runloop();
 }
 

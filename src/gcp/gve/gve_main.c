@@ -1224,6 +1224,7 @@ closure_function(2, 1, boolean, gve_probe,
             (pci_get_device(d) != PCI_DEV_ID_GVNIC))
         return false;
     gve_debug("probing device");
+    rprintf("C4: gve_probe enter %ld ms cpu %d msix count %d\n", msec_from_timestamp(uptime()), current_cpu()->id, pci_get_msix_count(d));
     heap h = bound(general);
     /* allocate_zero: several adapter fields are only conditionally assigned
      * (format booleans in gve_describe_device, rss_supported, watchdog
@@ -1241,8 +1242,10 @@ closure_function(2, 1, boolean, gve_probe,
          * queues, interrupts, RSS, link) runs in gve_setup, applied by
          * net.c once the per-interface config tuple is available. */
         init_closure_func(&adapter->ndev.setup, netif_dev_setup, gve_setup);
+        rprintf("C4: gve_probe before netif_add %ld ms\n", msec_from_timestamp(uptime()));
         netif_add(&adapter->ndev.n, 0, 0, 0, adapter,
                   gve_if_init, ethernet_input);
+        rprintf("C4: gve_probe return true %ld ms\n", msec_from_timestamp(uptime()));
         return true;
     }
     deallocate(h, adapter, sizeof(struct gve));

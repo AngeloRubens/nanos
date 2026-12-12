@@ -108,6 +108,11 @@
 #define AMZN_BDEV_SIZE  32
 
 //#define NVME_DEBUG
+#define C4M(n) rprintf("C4: m%d %ld ms cpu %d\n", n, msec_from_timestamp(uptime()), current_cpu()->id)
+static u64 c4_aq_irq, c4_io_irq, c4_hb_n;
+static struct timer c4_hb_timer;
+static closure_struct(timer_handler, c4_hb_task) c4_hb_cl;
+static void *c4_nvme;
 #ifdef NVME_DEBUG
 #define nvme_debug(x, ...) do {rprintf("NVMe: " x "\n", ##__VA_ARGS__);} while(0)
 #else
@@ -211,6 +216,21 @@ typedef struct nvme_iocmd {
     u16 id;
     nvme_ioreq req;
 } *nvme_iocmd;
+
+closure_func_basic(timer_handler, void, c4_hb_fn, u64 expiry, u64 overruns)
+{
+    if (overruns == timer_disabled)
+        return;
+    nvme n = c4_nvme;
+    c4_hb_n++;
+    if (c4_hb_n > 25)
+        return;
+    rprintf("C4: hb %ld cpu %d aqirq %ld ioirq %ld acq head %d phase %d cqe3 0x%x asq tail %d head %d "
+            "iocq head %d phase %d csts 0x%x\n", c4_hb_n, current_cpu()->id, c4_aq_irq, c4_io_irq,
+            n->acq.head, n->acq.phase, n->acq.ring[n->acq.head].dw3, n->asq.tail, n->asq.head,
+            n->iocq.ring ? n->iocq.head : -1, n->iocq.ring ? n->iocq.phase : -1,
+            pci_bar_read_4(&n->bar, NVME_CSTS));
+}
 
 static boolean nvme_init_sq(nvme n, nvme_sq sq, int order)
 {
@@ -402,6 +422,8 @@ define_closure_function(3, 3, void, nvme_io,
 
 closure_func_basic(thunk, void, nvme_io_irq)
 {
+    c4_io_irq++;
+    C4M(21);
     nvme_debug("%s", func_ss);
     nvme n = struct_from_closure(nvme, io_irq);
     spin_lock(&n->lock);
@@ -686,6 +708,7 @@ closure_function(2, 1, void, nvme_create_iosq_resp,
     nvme n = bound(n);
     storage_attach a = bound(a);
     int sc = NVME_STATUS_CODE(cqe->dw3);
+    C4M(23);
     if (sc == NVME_SC_OK) {
         nvme_debug("I/O SQ created");
         if (n->vs >= NVME_VER(1, 1, 0))
@@ -733,6 +756,7 @@ closure_function(2, 1, void, nvme_create_iocq_resp,
 {
     nvme n = bound(n);
     int sc = NVME_STATUS_CODE(cqe->dw3);
+    C4M(22);
     if (sc == NVME_SC_OK) {
         nvme_debug("I/O CQ created");
         nvme_create_iosq(n, bound(a));
@@ -773,6 +797,8 @@ static boolean nvme_create_iocq(nvme n, storage_attach a)
 closure_func_basic(thunk, void, nvme_admin_irq)
 {
     nvme n = struct_from_closure(nvme, admin_irq);
+    c4_aq_irq++;
+    rprintf("C4: admin_irq cqe3 0x%x head %d phase %d\n", n->acq.ring[n->acq.head].dw3, n->acq.head, n->acq.phase);
     nvme_debug("%s (%F)", func_ss, n->ac_handler);
     nvme_cq acq = &n->acq;
     struct nvme_cqe *cqe = nvme_get_cqe(acq);
@@ -790,6 +816,8 @@ closure_function(3, 1, boolean, nvme_probe,
     if ((pci_get_class(d) != PCIC_STORAGE) || (pci_get_subclass(d) != PCIS_STORAGE_NVM) ||
             (pci_get_prog_if(d) != PCIPI_STORAGE_NVME))
         return false;
+    C4M(10);
+    rprintf("C4: nvme msix count %d vendor 0x%x device 0x%x\n", pci_get_msix_count(d), pci_get_vendor(d), pci_get_device(d));
     heap general = bound(general);
     nvme n = allocate(general, sizeof(*n));
     if (n == INVALID_ADDRESS)
@@ -817,6 +845,7 @@ closure_function(3, 1, boolean, nvme_probe,
         }
     }
 
+    C4M(11);
     n->vs = pci_bar_read_4(&n->bar, NVME_VS);
     u64 cap = pci_bar_read_8(&n->bar, NVME_CAP);
     n->dstrd = 4 << NVME_CAP_DSTRD(cap);
@@ -848,6 +877,7 @@ closure_function(3, 1, boolean, nvme_probe,
             goto free_cmds;
         }
     }
+    C4M(12);
     n->d = d;
     pci_enable_msix(d);
     if (pci_setup_msix(d, NVME_AQ_MSIX, init_closure_func(&n->admin_irq, thunk, nvme_admin_irq),
@@ -855,6 +885,7 @@ closure_function(3, 1, boolean, nvme_probe,
         msg_err("%s: failed to allocate MSI-X vector", func_ss);
         goto free_cmds;
     }
+    C4M(13);
     n->attach_id = -1;
     list_init(&n->pending_reqs);
     list_init(&n->free_reqs);
@@ -862,7 +893,14 @@ closure_function(3, 1, boolean, nvme_probe,
     list_init(&n->free_cmds);
     spin_lock_init(&n->lock);
     init_closure_func(&n->bh_service, thunk, nvme_bh_service);
+    C4M(14);
+    n->iocq.ring = 0;
+    c4_nvme = n;
+    init_timer(&c4_hb_timer);
+    register_timer(kernel_timers, &c4_hb_timer, CLOCK_ID_MONOTONIC, seconds(1), false, seconds(1),
+                   init_closure_func(&c4_hb_cl, timer_handler, c4_hb_fn));
     if (nvme_create_iocq(n, bound(a))) {
+        C4M(15);
         d->driver_data = n;
         return true;
     }
