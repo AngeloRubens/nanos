@@ -93,6 +93,13 @@ static boolean rtc_detect(void)
 {
     if (!rtc.probed) {
         rtc.probed = true;
+        early_debug("N4A rtc_detect base ");
+        early_debug_u64(mmio_base_addr(RTC));
+        early_debug(" ids ");
+        early_debug_u64(((u64)RTCPeriphID0 << 56) | ((u64)RTCPeriphID1 << 48) | ((u64)RTCPeriphID2 << 40) |
+                        ((u64)RTCPeriphID3 << 32) | ((u64)RTCPCellID0 << 24) | ((u64)RTCPCellID1 << 16) |
+                        ((u64)RTCPCellID2 << 8) | RTCPCellID3);
+        early_debug("\n");
         if (RTCPeriphID0 != RTCPeriphID0_val ||
             RTCPeriphID1 != RTCPeriphID1_val ||
             (RTCPeriphID2 & RTCPeriphID2_mask) != RTCPeriphID2_val ||
@@ -102,6 +109,7 @@ static boolean rtc_detect(void)
             RTCPCellID2 != RTCPCellID2_val ||
             RTCPCellID3 != RTCPCellID3_val) {
             struct efi_time tm;
+            early_debug("N4A rtc: calling efi get_time\n");
             if (boot_params.efi_rt_svc &&
                 (boot_params.efi_rt_svc->get_time(&tm, 0) == EFI_SUCCESS)) {
                 rtc_debug("using UEFI runtime services\n");
@@ -110,6 +118,7 @@ static boolean rtc_detect(void)
                 return true;
             }
         } else {
+            early_debug("N4A rtc: PL031 detected\n");
             rtc_debug("PL031 RTC detected\n");
             rtc.get_seconds = pl031_get_seconds;
             rtc.set_seconds = pl031_set_seconds;

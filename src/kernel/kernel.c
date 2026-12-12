@@ -333,10 +333,13 @@ u64 hw_get_seed(void)
     u64 seed = machine_random_seed();
     if (seed != 0)
         return seed;
+    early_debug("N4A hw_get_seed: now\n");
     seed = now(CLOCK_ID_REALTIME);
     if (seed != -1ull)
         return seed;
+    early_debug("N4A hw_get_seed: rtc\n");
     seed = rtc_gettimeofday();
+    early_debug("N4A hw_get_seed: rtc done\n");
     if (seed != 0)
         return seed;
     return rdtsc();

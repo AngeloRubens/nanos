@@ -85,7 +85,9 @@ void kaslr(void)
     range kas = kas_range();
 #ifndef NO_KASLR
     u64 ksize = pad(&END - &START, PAGESIZE);
+    early_debug("N4A kaslr: random\n");
     u64 random_offset = random_early_u64() % (range_span(kas) - ksize);
+    early_debug("N4A kaslr: random done\n");
 #else
     u64 random_offset = 0;
 #endif
