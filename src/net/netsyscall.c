@@ -81,10 +81,16 @@ enum udp_socket_state {
     UDP_SOCK_SHUTDOWN = 2,
 };
 
+/* Temporary benchmark diagnostics, never to be merged: time a connection waits to be accepted. */
+static struct {
+    u64 n, sum_ns, max_ns, last, h[9];
+} accwait;
+
 typedef struct netsock {
     struct sock sock;             /* must be first */
     process p;
     queue incoming;
+    u64 enq_ns;                   /* benchmark diagnostics */
     int napi_id;
     err_t lwip_error;             /* lwIP error code; ERR_OK if normal */
     u8 ipv6only:1;
@@ -2171,6 +2177,7 @@ static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
     tcp_recv(lw, tcp_input_lower);
     tcp_err(lw, lwip_tcp_conn_err);
     tcp_sent(lw, lwip_tcp_sent);
+    sn->enq_ns = nsec_from_timestamp(uptime());
     if (!enqueue(s->incoming, sn)) {
         msg_err("%s queue overrun", func_ss);
         err = ERR_BUF;      /* lwIP will do tcp_abort */
@@ -2294,6 +2301,32 @@ closure_function(5, 1, sysreturn, accept_bh,
             goto out;
         }
         return blockq_block_required((unix_context)ctx, bqflags);   /* block */
+    }
+    {
+        u64 now = nsec_from_timestamp(uptime());
+        u64 w = now - child->enq_ns;
+        int b = 0;
+        u64 lim = 1000000;      /* 1 ms, then x10 up to 8 s buckets: <1ms <10ms <100ms <1s <2s <4s <8s <10s else */
+        if (w >= lim) b = 1;
+        if (w >= 10 * lim) b = 2;
+        if (w >= 100 * lim) b = 3;
+        if (w >= 1000 * lim) b = 4;
+        if (w >= 2000 * lim) b = 5;
+        if (w >= 4000 * lim) b = 6;
+        if (w >= 8000 * lim) b = 7;
+        if (w >= 10000 * lim) b = 8;
+        accwait.n++;
+        accwait.sum_ns += w;
+        if (w > accwait.max_ns)
+            accwait.max_ns = w;
+        accwait.h[b]++;
+        if (now - accwait.last >= 1000000000ull) {
+            accwait.last = now;
+            rprintf("ACCWAIT n %ld sumus %ld maxus %ld qlen %d h %ld %ld %ld %ld %ld %ld %ld %ld %ld\n", accwait.n,
+                    accwait.sum_ns / 1000, accwait.max_ns / 1000, (int)queue_length(s->incoming),
+                    accwait.h[0], accwait.h[1], accwait.h[2], accwait.h[3], accwait.h[4], accwait.h[5],
+                    accwait.h[6], accwait.h[7], accwait.h[8]);
+        }
     }
 
     if (bound(addr) &&
