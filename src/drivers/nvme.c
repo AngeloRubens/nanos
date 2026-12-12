@@ -111,7 +111,6 @@
 #define C4M(n) rprintf("C4: m%d %ld ms cpu %d\n", n, msec_from_timestamp(uptime()), current_cpu()->id)
 static u64 c4_aq_irq, c4_io_irq, c4_hb_n;
 static struct timer c4_hb_timer;
-static closure_struct(timer_handler, c4_hb_task) c4_hb_cl;
 static void *c4_nvme;
 #ifdef NVME_DEBUG
 #define nvme_debug(x, ...) do {rprintf("NVMe: " x "\n", ##__VA_ARGS__);} while(0)
@@ -184,6 +183,7 @@ typedef struct nvme {
     struct nvme_sq asq; /* admin submission queue */
     struct nvme_cq acq; /* admin completion queue */
     closure_struct(thunk, admin_irq);
+    closure_struct(timer_handler, c4_hb_task);
     nvme_ac_handler ac_handler; /* admin completion handler */
     int ioq_order;     /* I/O queue size */
     struct nvme_sq iosq;    /* I/O submission queue */
@@ -898,7 +898,7 @@ closure_function(3, 1, boolean, nvme_probe,
     c4_nvme = n;
     init_timer(&c4_hb_timer);
     register_timer(kernel_timers, &c4_hb_timer, CLOCK_ID_MONOTONIC, seconds(1), false, seconds(1),
-                   init_closure_func(&c4_hb_cl, timer_handler, c4_hb_fn));
+                   init_closure_func(&n->c4_hb_task, timer_handler, c4_hb_fn));
     if (nvme_create_iocq(n, bound(a))) {
         C4M(15);
         d->driver_data = n;
