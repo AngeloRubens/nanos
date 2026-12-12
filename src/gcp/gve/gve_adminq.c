@@ -593,12 +593,17 @@ boolean gve_configure_rss(gve adapter)
         cmd->configure_rss.hash_key_size = htobe16(GVE_RSS_KEY_SIZE);
         cmd->configure_rss.hash_key_addr = htobe64(physical_from_virtual(key));
         success = gve_adminq_execute_cmd(adapter, cmd);
-        msg_err("GVE: CONFIGURE_RSS (opcode %u) with the indirection table "
-                "was refused by the device, status 0x%x; retried with the key "
-                "only: status 0x%x. %s",
-                (u32)GVE_ADMINQ_CONFIGURE_RSS, first, be32toh(cmd->status),
-                success ? ss("Flow hash key set, the indirection table is the "
-                             "device default") : ss("Nothing configured"));
+        if (success)
+            msg_err("GVE: CONFIGURE_RSS (opcode %u) with the indirection "
+                    "table was refused by the device, status 0x%x; retried "
+                    "with the key only: status 0x%x, flow hash key set, "
+                    "indirection table is the device default",
+                    (u32)GVE_ADMINQ_CONFIGURE_RSS, first, be32toh(cmd->status));
+        else
+            msg_err("GVE: CONFIGURE_RSS (opcode %u) with the indirection "
+                    "table was refused by the device, status 0x%x; retried "
+                    "with the key only: status 0x%x, nothing configured",
+                    (u32)GVE_ADMINQ_CONFIGURE_RSS, first, be32toh(cmd->status));
     }
     gve_dma_free(adapter, key, PAGESIZE);
     return success;
