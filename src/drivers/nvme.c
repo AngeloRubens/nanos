@@ -112,6 +112,8 @@
 static u64 c4_aq_irq, c4_io_irq, c4_hb_n;
 static struct timer c4_hb_timer;
 static void *c4_nvme;
+static u64 c4_sub_prp1[160], c4_sub_prp2[160];
+static u32 c4_sub_cid[160], c4_sub_nlb[160], c4_nsub, c4_done[160], c4_ndone;
 #ifdef NVME_DEBUG
 #define nvme_debug(x, ...) do {rprintf("NVMe: " x "\n", ##__VA_ARGS__);} while(0)
 #else
@@ -230,6 +232,12 @@ closure_func_basic(timer_handler, void, c4_hb_fn, u64 expiry, u64 overruns)
             n->acq.head, n->acq.phase, n->acq.ring[n->acq.head].dw3, n->asq.tail, n->asq.head,
             n->iocq.ring ? n->iocq.head : -1, n->iocq.ring ? n->iocq.phase : -1,
             pci_bar_read_4(&n->bar, NVME_CSTS));
+    if (c4_hb_n == 2) {
+        for (u32 k = 0; k < c4_nsub; k++)
+            rprintf("C4: sub %d cid %d prp1 0x%lx prp2 0x%lx nlb %d\n", k, c4_sub_cid[k], c4_sub_prp1[k], c4_sub_prp2[k], c4_sub_nlb[k]);
+        for (u32 k = 0; k < c4_ndone; k++)
+            rprintf("C4: done %d sc<<16|cid 0x%x\n", k, c4_done[k]);
+    }
     if (n->iocq.ring)
         rprintf("C4: hb io iosq tail %d head %d iocq cqe3 0x%x pend_empty %d done_empty %d free_cmds_empty %d msixctl 0x%x\n",
                 n->iosq.tail, n->iosq.head, n->iocq.ring[n->iocq.head].dw3, list_empty(&n->pending_reqs),
@@ -390,6 +398,13 @@ static void nvme_service_pending(nvme n, boolean allocate)
                    req->blocks.start, req->blocks.start + nlb, cmd->id);
         sqe->cdw10 = req->blocks.start;
         sqe->cdw12 = nlb - 1;
+        if (c4_nsub < 160) {
+            c4_sub_prp1[c4_nsub] = sqe->dptr.prp1;
+            c4_sub_prp2[c4_nsub] = sqe->dptr.prp2;
+            c4_sub_cid[c4_nsub] = cmd->id;
+            c4_sub_nlb[c4_nsub] = nlb;
+            c4_nsub++;
+        }
         cmd->req = req;
         req->pending_cmds++;
         req->blocks.start += nlb;
@@ -437,6 +452,8 @@ closure_func_basic(thunk, void, nvme_io_irq)
     while ((cqe = nvme_get_cqe(&n->iocq))) {
         n->iosq.head = NVME_SQ_HEAD(cqe->dw2);
         nvme_iocmd cmd = vector_get(n->cmds, NVME_CMD_ID(cqe->dw3));
+        if (c4_ndone < 160)
+            c4_done[c4_ndone++] = (NVME_STATUS_CODE(cqe->dw3) << 16) | NVME_CMD_ID(cqe->dw3);
         nvme_debug("  cmd ID 0x%0x complete", cmd->id);
         nvme_ioreq req = cmd->req;
         list_insert_before(list_begin(&n->free_cmds), &cmd->l);
