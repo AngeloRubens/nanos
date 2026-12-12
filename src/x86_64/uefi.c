@@ -96,7 +96,7 @@ static void or_cbit(u64 *table, int level)
         if (!(e & PAGE_PRESENT))
             continue;
         if (level > 1 && !(e & (1ull << 7))) {
-            or_cbit(pointer_from_u64(e & 0x000ffffffffff000ull), level - 1);
+            or_cbit(pointer_from_u64(e & 0x000ffffffffff000ull & ~cbit_mask), level - 1);
         }
         table[i] = e | cbit_mask;
     }
