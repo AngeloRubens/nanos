@@ -11,6 +11,11 @@
 
 typedef struct epollfd *epollfd;
 
+/* Temporary benchmark diagnostics, never to be merged. */
+static struct {
+    u64 calls, scanned, evsum, maxsum, full, dropped, ns, nsmax, last, hist[13];
+} epdiag;
+
 typedef struct epollfd {
     int fd;
     fdesc f;
@@ -395,6 +400,8 @@ static inline boolean epoll_wait_notify(epollfd efd, epoll_blocked w, u64 report
 
     spin_lock(&w->lock);
     if (!w->user_events || (w->user_events->length - w->user_events->end) <= 0) {
+        if (w->user_events)
+            epdiag.dropped++;
         spin_unlock(&w->lock);
         epoll_debug("   user_events null or full\n");
         return false;
@@ -483,16 +490,55 @@ static void check_fdesc(epollfd efd, epoll_blocked w)
     }
 }
 
+static void epdiag_report(void)
+{
+    u64 t = nsec_from_timestamp(uptime());
+    if (t - epdiag.last < 1000000000ull)
+        return;
+    epdiag.last = t;
+    rprintf("EPDIAG calls %ld scanned %ld ev %ld maxev %ld full %ld drop %ld ns %ld nsmax %ld h %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld\n",
+            epdiag.calls, epdiag.scanned, epdiag.evsum, epdiag.maxsum, epdiag.full, epdiag.dropped,
+            epdiag.ns, epdiag.nsmax, epdiag.hist[0], epdiag.hist[1], epdiag.hist[2], epdiag.hist[3],
+            epdiag.hist[4], epdiag.hist[5], epdiag.hist[6], epdiag.hist[7], epdiag.hist[8],
+            epdiag.hist[9], epdiag.hist[10], epdiag.hist[11], epdiag.hist[12]);
+}
+
 static void epoll_check_epollfds(epoll e, epoll_blocked w)
 {
+    boolean diag = e->epoll_type == EPOLL_TYPE_EPOLL;
+    u64 t0 = diag ? nsec_from_timestamp(uptime()) : 0;
+    u64 sc = 0;
     bitmap_foreach_set(e->fds, fd) {
         epollfd efd = vector_get(e->events, fd);
         if (efd->zombie)
             continue;
+        sc++;
         spin_lock(&efd->lock);
         if (efd->registered)
             check_fdesc(efd, w);
         spin_unlock(&efd->lock);
+    }
+    if (diag) {
+        u64 dt = nsec_from_timestamp(uptime()) - t0;
+        u64 n = w->user_events ? w->user_events->end / sizeof(struct epoll_event) : 0;
+        u64 mx = w->user_events ? w->user_events->length / sizeof(struct epoll_event) : 0;
+        int b = 0;
+        if (n) {
+            b = 1;
+            for (u64 v = n; v > 1 && b < 12; v >>= 1)
+                b++;
+        }
+        epdiag.calls++;
+        epdiag.scanned += sc;
+        epdiag.evsum += n;
+        epdiag.maxsum += mx;
+        if (n && n == mx)
+            epdiag.full++;
+        epdiag.ns += dt;
+        if (dt > epdiag.nsmax)
+            epdiag.nsmax = dt;
+        epdiag.hist[b]++;
+        epdiag_report();
     }
 }
 
