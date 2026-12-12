@@ -952,6 +952,8 @@ typedef struct gve {
     /* hwtest: scheduled reset hook */
     struct timer hw_reset_timer;
     closure_struct(timer_handler, hw_reset_task);
+    struct timer hw_stat_timer;
+    closure_struct(timer_handler, hw_stat_task);
     u32 hw_opt_mask;             /* hwtest: bit n set if option id n advertised */
     u16 hw_tx_pages_desc;        /* hwtest: tx_pages_per_qpl as in descriptor */
     u16 hw_rx_desc_orig;         /* hwtest: rx_desc_cnt before GQI clamp */

@@ -65,7 +65,10 @@ Log lines (serial console), all prefixed GVE-HW:
   queue pairs used and device maxima, adminq PFN written, release polls and
   microseconds, pci revid, DEVICE_STATUS before release / after rebuild,
   ADMINQ_EVT_CNT after the new registration, per-reset SUMMARY (SUCCESS or
-  FAILURE, total ms), and each forced reset with the uptime in ms.
+  FAILURE, total ms), "admin cmd FAILED opcode N status 0x.." for every
+  non-passed admin command, "queues up: tx_desc N rx_desc N", a stats line
+  every 10 s while the reset hook is active, and each forced reset with the
+  uptime in ms.
 
 Note: the ops flags above (Boot and Kernel keys, ManifestPassthrough, nic type) were not
 run from this build; check them against your ops version.  Fallback if ops

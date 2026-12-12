@@ -155,6 +155,9 @@ static boolean gve_adminq_execute_cmd(gve adapter,
     u32 status = be32toh(cmd->status);
     gve_debug("cmd %d, status %d", be32toh(cmd->opcode), status);
     rprintf("GVE-HW: admin cmd opcode %d status 0x%x\n", be32toh(cmd->opcode), status);
+    if (status != GVE_ADMINQ_COMMAND_PASSED)
+        rprintf("GVE-HW: admin cmd FAILED opcode %d status 0x%x\n",
+                be32toh(cmd->opcode), status);
     return (status == GVE_ADMINQ_COMMAND_PASSED);
 }
 
@@ -1770,6 +1773,19 @@ void gve_hw_force_format(gve adapter)
         adapter->rx_desc_cnt > adapter->rx_data_slot_cnt)
         adapter->rx_desc_cnt = adapter->rx_data_slot_cnt;
     adapter->rx_desc_cnt_dev = adapter->rx_desc_cnt;
+    if (!dqo) {
+        /* A DQO device may report 0 for the GQI-only page counts. */
+        if (!adapter->tx_pages_per_qpl && !raw) {
+            adapter->tx_pages_per_qpl = adapter->tx_desc_cnt;
+            adapter->tx_pages_per_qpl_dev = adapter->tx_pages_per_qpl;
+        }
+        if (!adapter->rx_data_slot_cnt) {
+            adapter->rx_data_slot_cnt = adapter->rx_desc_cnt;
+            adapter->rx_data_slot_cnt_dev = adapter->rx_data_slot_cnt;
+        }
+    }
+    /* gve_if_init wired netif->linkoutput for the probe-time format. */
+    gve_setup_linkoutput(adapter, &adapter->ndev.n);
     rprintf("GVE-HW: gve_debug_format: forced format (dqo %d, dqo_qpl %d, "
             "raw_addressing %d, rx_desc %d, tx_pages_per_qpl %d)\n",
             dqo, qpl, raw, adapter->rx_desc_cnt, adapter->tx_pages_per_qpl);
@@ -1903,8 +1919,11 @@ boolean gve_setup_queues(gve adapter)
         return false;
 
     for (;;) {
-        if (gve_try_setup_queues(adapter))
+        if (gve_try_setup_queues(adapter)) {
+            rprintf("GVE-HW: queues up: tx_desc %d rx_desc %d\n",
+                    adapter->tx_desc_cnt, adapter->rx_desc_cnt);
             return true;
+        }
 
         /* A device that refused a command with a status is not short of
          * memory either (gve_setup_cmd logged it): the same command would be
