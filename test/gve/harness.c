@@ -3908,7 +3908,7 @@ static void scenario_gqi_qpl_big_rings(void)
     rprintf("scenario_gqi_qpl_big_rings\n");
     int saved_tp = total_processors;
     for (int rda = 0; rda < 2; rda++) {
-        const char *fmt = rda ? "GQI-RDA" : "GQI-QPL";
+        sstring fmt = rda ? ss("GQI-RDA") : ss("GQI-QPL");
         g_desc_tx_entries = g_desc_rx_entries = 1024;
         g_desc_tx_pages = 512;
         g_desc_rx_pages = 1024;
