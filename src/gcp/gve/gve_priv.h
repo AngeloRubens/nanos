@@ -921,6 +921,7 @@ typedef struct gve {
     boolean dqo;             /* DQO format (Andromeda 2.x) overrides GQI */
     boolean dqo_qpl;         /* DQO-QPL (bounce pages) when true; DQO-RDA when false */
     boolean rss_supported;   /* device offered the RSS_CONFIG option */
+    boolean rss_fallback_logged; /* the key-only RSS fallback was reported */
 
     /* GQI queues (used when !dqo) */
     struct gve_tx_queue tx[GVE_MAX_IO_QUEUES];

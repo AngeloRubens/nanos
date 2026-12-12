@@ -23,7 +23,7 @@
  *
  * Nanos-specific simplifications vs Linux driver:
  *   - No DMA map/unmap (single address space, identity mapped).
- *   - No NAPI, no page pool, no RSS tables.
+ *   - No NAPI, no page pool; RSS is a static key and table set at init.
  *   - No scatter-gather DMA: pbuf payload is always physically contiguous.
  *   - TSO not implemented (lwIP always segments TCP at MSS).
  */
@@ -84,7 +84,12 @@ closure_func_basic(thunk, void, gve_link_task)
      * flag's read-modify-write by the architecture (arm64), so a consumed flag
      * could pair with a status read taken too early. */
     memory_barrier();
-    if (!(adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET))) {
+    /* Only a running adapter: after a failed setup the netif is down for good
+     * and a late task must not mark the link up (a send would then reach the
+     * rings that setup freed).  Setup and reset read the link themselves
+     * once they set DEVICE_RUNNING. */
+    if ((adapter->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)) &&
+        !(adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET))) {
         u32 status = pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS);
         if (status & GVE_DEVICE_STATUS_LINK_STATUS)
             netif_set_link_up(&adapter->ndev.n);
@@ -438,20 +443,14 @@ static void gve_tx_dqo_visible_retires(gve_tx_dqo_queue tx, u32 mask,
 _Static_assert(GVE_MAX_IO_QUEUES <= 32,
                "the watchdog's per-tick kicked bitmask is 32 bits wide");
 
-closure_func_basic(timer_handler, void, gve_watchdog_task,
-                   u64 expiry, u64 overruns)
+/* One watchdog pass, called with global_lock held and the adapter running:
+ * a reset (which takes the lock for its whole run) cannot free what the
+ * pass reads.  A reset the pass wants is only marked (RESETTING set, so the
+ * checks below see it) and returned: the caller queues it after the unlock,
+ * since the reset handler takes the lock itself. */
+static boolean gve_watchdog_scan(gve adapter)
 {
-    if (overruns == timer_disabled)
-        return;
-
-    gve adapter = struct_from_closure(gve, watchdog_task);
-    read_barrier();
-    if (!(adapter->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)))
-        return;
-    if (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
-                          (1ULL << GVE_FLAG_ONGOING_RESET)))
-        return;
-
+    boolean fire = false;
     timestamp deadline = milliseconds(GVE_TX_WATCHDOG_MS);
     timestamp now_ts   = now(CLOCK_ID_MONOTONIC);
     boolean   any_stuck = false;
@@ -471,7 +470,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
             read_barrier();
             if (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
                                   (1ULL << GVE_FLAG_ONGOING_RESET)))
-                return;
+                return fire;
 
             gve_tx_dqo_queue tx = &adapter->tx_dqo[ri];
             /* TX completion is polled: a queue with work in flight but no
@@ -584,7 +583,8 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                         msg_err("GVE: DQO RX queue %d: no interrupt after %d "
                                 "watchdog ticks, scheduling reset", ri,
                                 GVE_MAX_NO_INTERRUPT_ITERATIONS);
-                        gve_trigger_reset(adapter);
+                        fire |= !atomic_test_and_set_bit(&adapter->flags,
+                                         GVE_FLAG_RESETTING);
                     }
                 }
             }
@@ -600,7 +600,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
         read_barrier();
         if (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
                               (1ULL << GVE_FLAG_ONGOING_RESET)))
-            return;
+            return fire;
 
         /* Wakeup: stopped DQO TX queues with pending packets that have not
          * been restarted by new incoming traffic. All queues every tick.
@@ -644,7 +644,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
             read_barrier();
             if (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
                                   (1ULL << GVE_FLAG_ONGOING_RESET)))
-                return;
+                return fire;
 
             gve_tx_queue tx = &adapter->tx[ri];
             /* Snapshot in this order: tail first, then the device counter,
@@ -713,7 +713,8 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
                         msg_err("GVE: RX queue %d: no interrupt after %d "
                                 "watchdog ticks, scheduling reset", ri,
                                 GVE_MAX_NO_INTERRUPT_ITERATIONS);
-                        gve_trigger_reset(adapter);
+                        fire |= !atomic_test_and_set_bit(&adapter->flags,
+                                         GVE_FLAG_RESETTING);
                     }
                 }
             }
@@ -729,7 +730,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
         read_barrier();
         if (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
                               (1ULL << GVE_FLAG_ONGOING_RESET)))
-            return;
+            return fire;
 
         /* Wakeup: stopped GQI TX queues with pending packets. All queues
          * every tick.  Runqueue, not bhqueue: see the DQO loop above. */
@@ -761,8 +762,38 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
 
     if (any_stuck) {
         adapter->dev_stats.wd_expired++;
-        gve_trigger_reset(adapter);
+        fire |= !atomic_test_and_set_bit(&adapter->flags,
+                                         GVE_FLAG_RESETTING);
     }
+    return fire;
+}
+
+closure_func_basic(timer_handler, void, gve_watchdog_task,
+                   u64 expiry, u64 overruns)
+{
+    if (overruns == timer_disabled)
+        return;
+
+    gve adapter = struct_from_closure(gve, watchdog_task);
+    read_barrier();
+    if (!(adapter->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)))
+        return;
+    if (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
+                          (1ULL << GVE_FLAG_ONGOING_RESET)))
+        return;
+
+    /* A reset or a link update holds global_lock: skip this tick, the next
+     * one looks again.  The flags are read again under the lock. */
+    if (!spin_try(&adapter->global_lock))
+        return;
+    boolean fire = false;
+    if ((adapter->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)) &&
+        !(adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
+                            (1ULL << GVE_FLAG_ONGOING_RESET))))
+        fire = gve_watchdog_scan(adapter);
+    gve_global_unlock(adapter);
+    if (fire)
+        async_apply_bh((thunk)&adapter->reset_handler);
 }
 
 /* ------------------------------------------------------------------ */
@@ -855,6 +886,16 @@ static boolean gve_init(gve adapter)
     init_closure_func(&adapter->reset_handler, thunk, gve_reset);
     adapter->flags = 0;
     spin_lock_init(&adapter->global_lock);
+    /* The queue locks are initialised once, here, not by the queue create
+     * functions: a reset rebuilds the queues while a late sender or a stale
+     * service pass may still hold or wait on them, and re-initialising a lock
+     * that is taken would let two holders in. */
+    for (u32 i = 0; i < GVE_MAX_IO_QUEUES; i++) {
+        spin_lock_init(&adapter->tx[i].ring_mtx);
+        spin_lock_init(&adapter->rx[i].service_lock);
+        spin_lock_init(&adapter->tx_dqo[i].ring_mtx);
+        spin_lock_init(&adapter->rx_dqo[i].service_lock);
+    }
     if (!gve_adminq_setup(adapter)) {
         pci_bar_deinit(&adapter->db_bar);
         pci_bar_deinit(&adapter->reg_bar);
@@ -898,6 +939,17 @@ static boolean gve_init(gve adapter)
  * read, so queue-count selection and the rest of device bring-up live here
  * rather than at probe time.  Mirrors virtio_net_setup.
  */
+/* Failed setup: take NETIF_FLAG_UP away under global_lock, so that no link
+ * update (a plain read-modify-write of netif->flags on another CPU) can
+ * overwrite the clear.  A link task that runs later finds DEVICE_RUNNING
+ * clear and changes nothing. */
+static void gve_setup_netif_down(gve adapter)
+{
+    spin_lock(&adapter->global_lock);
+    gve_netif_set_up(&adapter->ndev.n, false);
+    gve_global_unlock(adapter);
+}
+
 closure_func_basic(netif_dev_setup, boolean, gve_setup,
                    tuple config)
 {
@@ -908,8 +960,9 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
     rprintf("GVE: using %d TX/RX queue pair(s)\n", adapter->num_queues);
 
     /* Worst case of setup: a timed-out command and an unacknowledged
-     * release, about 20 s.  A command that times out here leaves the memory it names with the
-     * device: gve_dma_free keeps it until the admin queue is released.  A
+     * release, about 20 s.  A command that times out here leaves the memory
+     * it names with the device: gve_dma_free keeps it until the admin queue
+     * is released.  A
      * failed setup is final (nothing retries it), so every failure path ends
      * by releasing the admin queue (err_adminq) and then frees what was
      * deferred. */
@@ -948,7 +1001,7 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
         /* gve_if_init set NETIF_FLAG_UP at netif_add, so clear it before the
          * rings go: linkoutput then returns before touching a ring (see
          * gve_free_tx_rings). */
-        gve_netif_set_up(&adapter->ndev.n, false);
+        gve_setup_netif_down(adapter);
         gve_free_tx_rings(adapter);
         goto err_intr;
     }
@@ -961,7 +1014,7 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
             /* Timed out: the admin queue is dead with the queues still on
              * it, a failed setup like any other. */
             msg_err("GVE: RSS configuration timed out");
-            gve_netif_set_up(&adapter->ndev.n, false);
+            gve_setup_netif_down(adapter);
             gve_teardown_queues(adapter);
             gve_free_tx_rings(adapter);
             goto err_intr;
@@ -995,8 +1048,11 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
         netif_set_link_up(net_if);
     else
         netif_set_link_down(net_if);
-    gve_global_unlock(adapter);
+    /* Under the lock, as the reset does: DEVICE_RUNNING is set, so a reset
+     * raised by the device can start on another CPU as soon as the lock is
+     * free, and it frees what turnup reads (irq_db_indices, the rings). */
     gve_turnup_irqs(adapter);
+    gve_global_unlock(adapter);
     if (status & GVE_DEVICE_STATUS_RESET) {
         msg_err("GVE: device requested reset during setup");
         gve_trigger_reset(adapter);

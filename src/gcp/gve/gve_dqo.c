@@ -658,13 +658,12 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
 void gve_rx_dqo_init(gve_rx_dqo_queue rx)
 {
     init_closure_func(&rx->service, thunk, gve_rx_dqo_service);
-    spin_lock_init(&rx->service_lock);
 }
 
 /* gve_tx_init_dqo: called from gve_adminq.c after a DQO TX queue is
- * allocated.  Initialises the enqueue_task closure and ring spinlock. */
+ * allocated.  Initialises the enqueue_task closure; the ring spinlock is set
+ * up once, in gve_init. */
 void gve_tx_init_dqo(gve_tx_dqo_queue tx)
 {
     init_closure_func(&tx->enqueue_task, thunk, gve_tx_enqueue_dqo);
-    spin_lock_init(&tx->ring_mtx);
 }

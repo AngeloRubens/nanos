@@ -206,8 +206,48 @@ static u32 gve_dqo_pair_pages(u32 tx_desc_cnt, u32 rx_desc_cnt)
  * working ring sizes (which the page counts follow) until one queue pair's
  * share fits, rather than finding out by a failed REGISTER_PAGE_LIST.
  */
+/* GQI-QPL: one queue pair registers tx_pages_per_qpl + rx_data_slot_cnt
+ * pages; the ring-size backoff halves the four sizes together (see
+ * gve_setup_queues). */
+static u32 gve_gqi_pair_pages(gve adapter)
+{
+    return (u32)adapter->tx_pages_per_qpl + adapter->rx_data_slot_cnt;
+}
+
+/* Pages of one GQI-QPL queue pair at the smallest rings the backoff reaches
+ * (it stops when either ring is at GVE_MIN_RING_SIZE), from the sizes the
+ * device reported. */
+static u32 gve_gqi_min_pair_pages(gve adapter)
+{
+    u32 txc = adapter->tx_desc_cnt_dev, rxc = adapter->rx_desc_cnt_dev;
+    u32 txp = adapter->tx_pages_per_qpl_dev, rxp = adapter->rx_data_slot_cnt_dev;
+    while (txc > GVE_MIN_RING_SIZE && rxc > GVE_MIN_RING_SIZE) {
+        txc /= 2; rxc /= 2; txp /= 2; rxp /= 2;
+    }
+    return txp + rxp;
+}
+
 static boolean gve_dqo_qpl_fit(gve adapter)
 {
+    if (!adapter->dqo && !adapter->raw_addressing) {
+        /* GQI-QPL: the same budget, from the same halving as the retry. */
+        if (!adapter->max_registered_pages)
+            return true;
+        u64 budget = adapter->max_registered_pages / adapter->num_queues;
+        while (gve_gqi_pair_pages(adapter) > budget) {
+            if (adapter->tx_desc_cnt <= GVE_MIN_RING_SIZE ||
+                adapter->rx_desc_cnt <= GVE_MIN_RING_SIZE) {
+                msg_err("GVE: registered-page limit cannot fit minimum GQI "
+                        "rings");
+                return false;
+            }
+            adapter->tx_desc_cnt      /= 2;
+            adapter->rx_desc_cnt      /= 2;
+            adapter->tx_pages_per_qpl /= 2;
+            adapter->rx_data_slot_cnt /= 2;
+        }
+        return true;
+    }
     if (!adapter->dqo_qpl)
         return true;
     if (adapter->max_registered_pages) {
@@ -593,17 +633,23 @@ boolean gve_configure_rss(gve adapter)
         cmd->configure_rss.hash_key_size = htobe16(GVE_RSS_KEY_SIZE);
         cmd->configure_rss.hash_key_addr = htobe64(physical_from_virtual(key));
         success = gve_adminq_execute_cmd(adapter, cmd);
-        if (success)
-            msg_err("GVE: CONFIGURE_RSS (opcode %u) with the indirection "
-                    "table was refused by the device, status 0x%x; retried "
-                    "with the key only: status 0x%x, flow hash key set, "
-                    "indirection table is the device default",
-                    (u32)GVE_ADMINQ_CONFIGURE_RSS, first, be32toh(cmd->status));
-        else
+        if (success) {
+            /* Every reset on such a device lands here: say it once. */
+            if (!adapter->rss_fallback_logged) {
+                adapter->rss_fallback_logged = true;
+                rprintf("GVE: CONFIGURE_RSS (opcode %u) with the indirection "
+                        "table was refused by the device, status 0x%x; the "
+                        "key alone was accepted, the indirection table "
+                        "is the device default\n",
+                        (u32)GVE_ADMINQ_CONFIGURE_RSS, first,
+                        be32toh(cmd->status));
+            }
+        } else {
             msg_err("GVE: CONFIGURE_RSS (opcode %u) with the indirection "
                     "table was refused by the device, status 0x%x; retried "
                     "with the key only: status 0x%x, nothing configured",
                     (u32)GVE_ADMINQ_CONFIGURE_RSS, first, be32toh(cmd->status));
+        }
     }
     gve_dma_free(adapter, key, PAGESIZE);
     return success;
@@ -737,20 +783,30 @@ static void **gve_create_qpl_chunked(gve adapter, u32 num_pages, u32 id)
 
 /* Revoke the device's access to a page list without releasing the pages.
  * Split out of gve_destroy_qpl because the RX teardown must always
- * unregister, but may have to keep the memory (see gve_destroy_rx_queue). */
-static void gve_unregister_qpl(gve adapter, u32 id)
+ * unregister, but may have to keep the memory (see gve_destroy_rx_queue).
+ * Returns whether the pages may be given back.  They may when the device
+ * unregistered the list, and when the admin queue is dead (the command timed
+ * out: gve_dma_free keeps the pages until the queue is released).  They may
+ * not when the device refused the command with a status on a live admin
+ * queue: the list is then still registered and the device may still use the
+ * pages, so the caller leaks them. */
+static boolean gve_unregister_qpl(gve adapter, u32 id)
 {
     struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
     cmd->opcode = htobe32(GVE_ADMINQ_UNREGISTER_PAGE_LIST);
     cmd->unregister_page_list.page_list_id = htobe32(id);
-    gve_adminq_execute_cmd(adapter, cmd);
+    if (gve_adminq_execute_cmd(adapter, cmd) || !adapter->adminq_running)
+        return true;
+    msg_err("GVE: page list %u: unregister refused by the device, status "
+            "0x%x; leaking its pages", id, be32toh(cmd->status));
+    return false;
 }
 
 static void gve_destroy_qpl(gve adapter, void *qpl_base,
                              u16 num_pages, u32 id)
 {
-    gve_unregister_qpl(adapter, id);
-    gve_dma_free(adapter, qpl_base, num_pages * PAGESIZE);
+    if (gve_unregister_qpl(adapter, id))
+        gve_dma_free(adapter, qpl_base, num_pages * PAGESIZE);
 }
 
 /* The device (seen on GCE n4 and, forced, c3) answers FAILED_PRECONDITION
@@ -767,7 +823,8 @@ static void gve_qpl_unregister_later(gve adapter, u32 id, void *base,
     u32 n = adapter->qpl_unreg_n;
     if (n >= sizeof(adapter->qpl_unreg) / sizeof(adapter->qpl_unreg[0])) {
         /* cannot happen: two page lists per queue at most */
-        gve_unregister_qpl(adapter, id);
+        if (!gve_unregister_qpl(adapter, id))
+            return;
         if (base)
             gve_dma_free(adapter, base, bytes);
         if (chunks)
@@ -803,7 +860,8 @@ static void gve_qpl_unregister_all(gve adapter)
         }
     }
     for (u32 i = 0; i < n; i++) {
-        gve_unregister_qpl(adapter, adapter->qpl_unreg[i].id);
+        if (!gve_unregister_qpl(adapter, adapter->qpl_unreg[i].id))
+            continue;   /* still registered: its pages are leaked */
         if (adapter->qpl_unreg[i].base)
             gve_dma_free(adapter, adapter->qpl_unreg[i].base,
                          adapter->qpl_unreg[i].bytes);
@@ -1035,10 +1093,10 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     /* The completion-descriptor ring (rx->desc, rx_desc_cnt entries) and the
      * data ring (rx->data, rx_data_slot_cnt entries) are both indexed with
      * rx->mask (= rx_desc_cnt - 1) in the hot path.  This relies on the
-     * GQI invariant rx_queue_entries == rx_pages_per_qpl: GVE reports equal
-     * values for both, so the single mask is valid for both rings.  If a
-     * device ever reported rx_data_slot_cnt < rx_desc_cnt, rx->data would be
-     * indexed out of bounds. */
+     * GQI invariant rx_queue_entries == rx_pages_per_qpl.  A device that
+     * reports rx_pages_per_qpl < rx_queue_entries is handled in
+     * gve_describe_device, which clamps rx_desc_cnt to the slot count, so
+     * the single mask is valid for both rings. */
     rx->data = allocate(adapter->contiguous,
                         adapter->rx_data_slot_cnt * sizeof(*rx->data));
     if (rx->data == INVALID_ADDRESS)
@@ -1109,9 +1167,8 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     deallocate(adapter->general, rx->pbufs,
                rx->qpl_count * sizeof(*rx->pbufs));
   err_after_qpl:
-    if (!rda)
-        gve_unregister_qpl(adapter, qpl_id);
-    gve_qpl_chunks_free(adapter, rx->qpl_chunks, num_pages);
+    if (rda || gve_unregister_qpl(adapter, qpl_id))
+        gve_qpl_chunks_free(adapter, rx->qpl_chunks, num_pages);
     rx->qpl_chunks = NULL;
     return false;
 }
@@ -1125,15 +1182,9 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
     cmd->destroy_rx_queue.queue_id = htobe32(index);
     gve_adminq_execute_cmd(adapter, cmd);
 
-    /* Deliberate: service_lock is held from here to the end of the destroy,
-     * and the QPL unregister admin commands below poll with
-     * kernel_delay.  Linux does this under the sleepable rtnl mutex; here it
-     * is a spinlock held across the polling.  A concurrent RX service pass
-     * on another CPU spins on this lock for the whole duration: normally a
-     * few ms per command, about 10 s for the first command that times out
-     * (the rest then fail at once), and that CPU's bottom-half queue is
-     * blocked meanwhile.  Accepted because this only happens in reset and
-     * teardown. */
+    /* service_lock is held from here to the end of the destroy.  No admin
+     * command runs under it: the page list is only recorded here and
+     * unregistered once every queue is destroyed (gve_qpl_unregister_all). */
     /* Exclude an RX service pass before freeing any ring or buffer memory. */
     spin_lock(&rx->service_lock);
 
@@ -1576,15 +1627,9 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
     cmd->destroy_rx_queue.queue_id = htobe32(index);
     gve_adminq_execute_cmd(adapter, cmd);
 
-    /* Deliberate: service_lock is held from here to the end of the destroy,
-     * and the QPL unregister admin commands below poll with
-     * kernel_delay.  Linux does this under the sleepable rtnl mutex; here it
-     * is a spinlock held across the polling.  A concurrent RX service pass
-     * on another CPU spins on this lock for the whole duration: normally a
-     * few ms per command, about 10 s for the first command that times out
-     * (the rest then fail at once), and that CPU's bottom-half queue is
-     * blocked meanwhile.  Accepted because this only happens in reset and
-     * teardown. */
+    /* service_lock is held from here to the end of the destroy.  No admin
+     * command runs under it: the page list is only recorded here and
+     * unregistered once every queue is destroyed (gve_qpl_unregister_all). */
     /* Exclude an RX service pass before freeing any ring or buffer memory. */
     spin_lock(&rx->service_lock);
 
@@ -1668,6 +1713,13 @@ u32 gve_calc_num_queues(gve adapter, tuple config)
     if (adapter->dqo_qpl && adapter->max_registered_pages) {
         u32 min_pair = gve_dqo_pair_pages(GVE_MIN_RING_SIZE, GVE_MIN_RING_SIZE);
         nq = (u32)MIN((u64)nq, MAX(adapter->max_registered_pages / min_pair, 1));
+    }
+    /* GQI-QPL likewise. */
+    if (!adapter->dqo && !adapter->raw_addressing &&
+        adapter->max_registered_pages) {
+        u32 min_pair = MAX(gve_gqi_min_pair_pages(adapter), 1);
+        u64 fits = MAX(adapter->max_registered_pages / min_pair, 1);
+        nq = (u32)MIN((u64)nq, fits);
     }
 
     /* CPU constraint. */
@@ -1796,9 +1848,11 @@ boolean gve_setup_queues(gve adapter)
 
 /* Free the software TX rings.  Only for a failed gve_setup, which clears
  * NETIF_FLAG_UP first (gve_if_init sets it at netif_add, before net.c calls
- * setup), so gve_linkoutput_* returns before touching a ring.  Before that
- * point lwIP does not send either: NETIF_FLAG_LINK_UP is never set by a
- * failed setup, and routing, ND6 and DHCP check it.  NOT for a failed reset,
+ * setup), so gve_linkoutput_* returns before touching a ring.  The clear is
+ * made under global_lock (gve_setup_netif_down) and the link task changes
+ * nothing while DEVICE_RUNNING is clear, which a failed setup never sets, so
+ * no link event marks the link up afterwards (the mgmt interrupt is live
+ * during setup, and a task may run late).  NOT for a failed reset,
  * where the netif is live and a sender can still be between its UP check and
  * its enqueue. */
 void gve_free_tx_rings(gve adapter)
