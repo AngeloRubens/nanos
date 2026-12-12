@@ -766,6 +766,10 @@ closure_function(2, 1, void, nvme_create_iosq_resp,
     storage_attach a = bound(a);
     int sc = NVME_STATUS_CODE(cqe->dw3);
     C4M(23);
+#ifdef C4_WARM_SQ
+    kernel_delay(milliseconds(700));
+    C4M(230);
+#endif
     if (sc == NVME_SC_OK) {
         nvme_debug("I/O SQ created");
         if (n->vs >= NVME_VER(1, 1, 0))
@@ -935,6 +939,10 @@ closure_function(3, 1, boolean, nvme_probe,
         }
     }
     C4M(12);
+#ifdef C4_WARM_RDY
+    kernel_delay(milliseconds(700));
+    C4M(120);
+#endif
     n->d = d;
     pci_enable_msix(d);
     if (pci_setup_msix(d, NVME_AQ_MSIX, init_closure_func(&n->admin_irq, thunk, nvme_admin_irq),
