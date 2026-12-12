@@ -3938,7 +3938,11 @@ static void scenario_gqi_qpl_big_rings(void)
 
         for (int round = 0; round < 2; round++) {
             gve_rx_queue rx = &a->rx[0];
-            CHECK(rx->qpl_count == 1024, "%s: RX queue has 1024 pages", fmt);
+            if (rx->qpl_count != 1024) {
+                CHECK(false, "%s: RX queue has %u pages, want 1024", fmt,
+                      rx->qpl_count);
+                break;
+            }
             gqi_rx_cursor = 0;
             gqi_dev_in_packet = false;
             int delivered0 = rx_delivered, bad = 0, n = 600;
