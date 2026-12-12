@@ -1,0 +1,14 @@
+gve_harness
+gve_harness_san
+gve_harness_tsan
+litmus_full
+litmus_nomb
+litmus_normb
+litmus_nowmb
+linkdirty_fence
+linkdirty_nofence
+closure_templates.h
+*.o
+*.gcno
+*.gcda
+*.gcov

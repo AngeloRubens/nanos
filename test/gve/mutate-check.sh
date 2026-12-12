@@ -1,0 +1,324 @@
+#!/bin/sh
+# Mutation testing for the gve harness: prove the suite is not vacuous
+# (no assertTrue(true)) by injecting realistic bugs into the DRIVER and
+# confirming the suite catches each one.
+#
+# For every mutation: apply it, force a clean rebuild of gve_harness, revert
+# the source, then run the named scenario(s) ONE AT A TIME through the
+# harness's own dispatcher (`./gve_harness <scenario>`).  A mutation is
+# CAUGHT only when one of its named scenarios fails (FAIL lines, an abort, or
+# a timeout inside that scenario).  A scenario that passes on the mutant
+# does not catch it; a mutation no named scenario catches SURVIVED.  A
+# scenario name the harness does not know, a scenario that already fails on
+# the unmutated driver, an unchanged file or a build failure is an ERROR:
+# none of them can count as coverage.
+#
+# Mutations span distinct subsystems so a survivor pinpoints which area is
+# under-checked.  Run from test/gve:  ./mutate-check.sh
+set -u
+ROOT=../..
+GVE=src/gcp/gve
+
+# Refuse to run with uncommitted driver changes (we revert via git checkout).
+if ! git -C "$ROOT" diff --quiet -- "$GVE"; then
+    echo "ERROR: $GVE has uncommitted changes; commit or stash first." >&2
+    exit 2
+fi
+# Private scratch directory: the marker files are never shared with, or
+# inherited from, another run.
+WORK=$(mktemp -d) || exit 2
+revert() { git -C "$ROOT" checkout -- "$GVE" >/dev/null 2>&1; }
+cleanup() { revert; rm -rf "$WORK"; }
+trap cleanup EXIT
+# A signal must end the run: without this the script resumed after the trap
+# and could print the OK line below with the markers already deleted.
+trap 'exit 130' INT TERM
+
+# label | file | sed expression | scenario(s), any one of which must fail
+# A mutation may have several sed expressions, separated by ";;".  Each one
+# must change the file on its own: an expression that matches nothing is an
+# ERROR (otherwise one matching expression hides a stale one).
+# (scenarios that exist only in the concurrency build, such as the concurrent
+# reset and link-task ones, are in the second list, SMP_MUTATIONS below: that
+# pass builds the ThreadSanitizer harness.  GVE_MUTATE_SMP=0 skips it.)
+MUTATIONS="
+DQO doorbell endianness (LE->BE)|gve_dqo.c|s/tx->head & tx->mask);/htobe32(tx->head \\& tx->mask));/g|scenario_doorbell_format
+ring-size canonical restore removed|gve_adminq.c|s/adapter->tx_desc_cnt      = adapter->tx_desc_cnt_dev;/adapter->tx_desc_cnt      = adapter->tx_desc_cnt;/|scenario_ring_size_restore
+report_event set on every packet|gve_dqo.c|s/>= GVE_TX_MIN_RE_INTERVAL) {/>= 0u) {/|scenario_dqo_report_event
+per-CPU TX dispatch hardcoded to queue 0|gve_dqo.c|s#current_cpu()->id % adapter->num_queues#0#|scenario_multiqueue_dispatch
+DQO completion gen-bit check inverted|gve_dqo.c|s/if (gen != tx->expected_gen)/if (gen == tx->expected_gen)/|scenario_tx_inorder
+RSS indirection table not round-robin|gve_adminq.c|s/htobe32(i % adapter->num_queues)/htobe32(0)/|scenario_multiqueue_rss
+TX cleanup budget removed|gve_dqo.c|s/int budget = GVE_TX_CLEAN_BUDGET;/int budget = 100000;/|scenario_tx_cleanup_budget
+MSI-X error path tears down unset slots|gve_main.c|s/for (u32 j = 0; j < i; j++)/for (u32 j = 0; j < nq; j++)/|scenario_setup_failpaths
+watchdog frees the pending pbuf unlocked|gve_main.c|s@/\* Do NOT release the packet or clear the tag state here:@if (tx->pending[mi]) { pbuf_free(tx->pending[mi]); tx->pending[mi] = NULL; } tx->miss_times[mi] = 0; /*@|scenario_watchdog_no_free
+RX teardown ignores buffers held by the stack|gve_adminq.c|s/held = true;/held = false;/|scenario_rx_teardown_stack_ref
+D3 RX service does not re-queue itself on an exhausted budget|gve_dqo.c|s/if (exhausted)/if (false)/|scenario_rx_budget
+N1 GQI watchdog judges descriptors the device already completed|gve_main.c|s/for (u32 s = tail + done; s != head; s++)/for (u32 s = tail; s != head; s++)/|scenario_tx_idle_no_false_reset_gqi,scenario_gqi_stopped_partial
+N2 DQO watchdog defers judging while any completion is visible|gve_main.c|s/seen\[t >> 6\] .= 1ull << (t \& 63);/{ for (u32 q = 0; q < (size >> 6); q++) seen[q] = ~0ull; }/|scenario_dqo_lost_completion_under_traffic,scenario_dqo_miss_under_traffic
+N3 DQO watchdog never judges an aged miss, whatever the ring holds|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (1 + gve_tag_seen(seen, mi))/|scenario_dqo_miss_under_traffic
+N4 DQO watchdog judges a miss whose REINJECT is already in the ring|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (0 \&\& gve_tag_seen(seen, mi))/|scenario_tx_idle_miss_reinject_dqo
+N5 GQI watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& head != tail) {/if (!tx->stuck \&\& tx->running \&\& head != tail) {/|scenario_gqi_stopped_partial
+N6 DQO watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& tx->head != tx->desc_tail) {/if (!tx->stuck \&\& tx->running \&\& tx->head != tx->desc_tail) {/|scenario_watchdog_stopped_dqo
+N7 DQO watchdog passes run after the rotated loop triggered a reset|gve_main.c|/^static boolean gve_watchdog_scan/,/^    } else {$/{/Re-check before touching any of it/,/return fire;/s/return fire;/(void)0;/}|scenario_watchdog_dqo_trigger_then_passes
+N8 GQI RX service does not re-queue itself on an exhausted budget|gve_datapath.c|s/if (exhausted)/if (false)/|scenario_rx_budget_gqi
+N10 queue count not capped by the registered-page budget|gve_adminq.c|s/nq = (u32)MIN((u64)nq, MAX(adapter->max_registered_pages \/ min_pair, 1));/(void)min_pair;/|scenario_dqo_qpl_sizing
+N11 device descriptor page not zeroed|gve_adminq.c|s/allocate_zero(adapter->contiguous, PAGESIZE);/allocate(adapter->contiguous, PAGESIZE);/|scenario_describe_zeroed
+N13 in-flight packet cap removed|gve_dqo.c|s/if (inflight >= (complq - complq \/ GVE_TX_MIN_RE_INTERVAL) \/ 2)/if (false)/|scenario_dqo_pending_cap
+N14 DQO watchdog assumes generation 1 whatever lap the head is in|gve_main.c|s/u8 gen = 1 ^ ((h \/ size) \& 1);/u8 gen = 1;/|scenario_dqo_wd_wrap_tx
+N15 RX watchdog guard assumes generation 1 whatever lap the head is in|gve_main.c|s/u8 egen = 1 ^ ((rh \/ ((u32)rx->mask + 1)) \& 1);/u8 egen = 1;/|scenario_dqo_wd_wrap_rx
+N16 DQO watchdog scan does not flip the generation at the ring wrap|gve_main.c|s/if (!((h + 1) \& mask))/if (0)/|scenario_dqo_wd_wrap_tx
+N17 DQO watchdog lets each visible entry explain one more aged tag|gve_main.c|s/seen\[t >> 6\] .= 1ull << (t \& 63);/{ u32 q; for (q = 0; q < size; q++) if (tx->tx_timestamps[q] \&\& !gve_tag_seen(seen, q)) { seen[q >> 6] ^= 1ull << (q \& 63); break; } }/|scenario_dqo_wd_duplicate_completions
+N18 setup continues when the watchdog bitmap cannot be allocated|gve_main.c|s/if (adapter->wd_seen == INVALID_ADDRESS) {/if (0) {/|scenario_setup_failpaths
+N19 DQO watchdog takes the generation from expected_gen, not from the head snapshot|gve_main.c|s/u8 gen = 1 ^ ((h \/ size) \& 1);/u8 gen = tx->expected_gen;/|scenario_dqo_wd_wrap_tx
+N20 RX watchdog guard takes the generation from expected_gen, not from the head snapshot|gve_main.c|s/u8 egen = 1 ^ ((rh \/ ((u32)rx->mask + 1)) \& 1);/u8 egen = rx->expected_gen;/|scenario_dqo_wd_wrap_rx
+N21 TX queue destroy sets the software ring to NULL|gve_adminq.c|s@/\* tx->br stays allocated@tx->br = NULL; /* tx->br stays allocated@|scenario_linkoutput_vs_teardown,scenario_linkoutput_vs_teardown_gqi
+N22 failed reset releases global_lock without the link-dirty handoff|gve_main.c|/the task does nothing while/,/}/s/gve_global_unlock(adapter);/spin_unlock(\&adapter->global_lock);/|scenario_setup_alloc_fail
+N23 failed gve_setup keeps the software TX rings|gve_main.c|s/^        gve_free_tx_rings(adapter);$/        (void)0;/|scenario_setup_failpaths
+N24 reset end does not kick queues holding packets|gve_main.c|s/if (!queue_empty(adapter->tx_dqo\[i\].br))/if (0)/;;s/} else if (!queue_empty(adapter->tx\[i\].br)) {/} else if (0) {/|scenario_r7_send_in_reset_window
+N25 admin queue page freed without waiting for ADMINQ_PFN to read 0|gve_adminq.c|s/if (be32toh(pfn) == 0) {/if (1) {/|scenario_adminq_release_stuck
+N26 probe failure path does not release the admin queue|gve_main.c|s/^    gve_dma_deferred_done(adapter, gve_adminq_release(adapter));$/    (void)0;/|scenario_cmd_failures
+N27 reset skips the release and reuses the old admin queue page|gve_main.c|s/boolean released = gve_adminq_release(adapter);/boolean released = true;/;;/^closure_func_basic(thunk, void, gve_reset)/,/^  done:/s/if (!gve_adminq_setup(adapter)) {/if (0) {/|scenario_reset_adminq_fresh
+N28 release frees the page before waiting for the read-back 0|gve_adminq.c|s/^    pci_bar_write_4(&adapter->reg_bar, GVE_REG_ADMINQ_PFN, 0);$/&\n    deallocate(adapter->contiguous, adapter->adminq, PAGESIZE);/|scenario_reset_adminq_fresh,scenario_adminq_release_stuck
+N29 new admin queue registered without resetting the command head|gve_adminq.c|s/^    adapter->adminq_head = 0;$/    (void)0;/|scenario_reset_adminq_fresh
+N30 failed reset does not release the new admin queue|gve_main.c|/^  err_release:/,/^  done:/s/gve_dma_deferred_done(adapter, gve_adminq_release(adapter));/(void)0;/|scenario_reset_adminq_failures
+N31 reset carries on after the device did not release the old queue|gve_main.c|s/boolean released = gve_adminq_release(adapter);/boolean released = (gve_adminq_release(adapter), true);/|scenario_reset_adminq_release_stuck
+N32 failed reset writes PFN 0 for the new admin queue but never frees its page|gve_main.c|/^  err_release:/,/^  done:/s/gve_dma_deferred_done(adapter, gve_adminq_release(adapter));/pci_bar_write_4(\&adapter->reg_bar, GVE_REG_ADMINQ_PFN, 0); adapter->adminq = NULL;/|scenario_reset_adminq_failures
+N33 reset teardown frees device memory although a destroy command timed out|gve_adminq.c|s/if (gve_dma_deferring(adapter)) {/if (0) {/|scenario_reset_destroy_timeout
+N34 a reset request raised during the reset is not looked at again|gve_main.c|s/^    if (pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&$/    if (0 \&\& pci_bar_read_4(\&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&/|scenario_reset_status_recheck
+N35 chained resets are not bounded tightly (limit 3 -> 50)|gve_priv.h|s/#define GVE_RESET_RECHECK_MAX   3/#define GVE_RESET_RECHECK_MAX   50/|scenario_reset_status_recheck
+N36 reset on a dead adapter goes ahead and uses the leaked admin queue|gve_main.c|/boolean dead = /{n;s/GVE_FLAG_ONGOING_RESET);/GVE_FLAG_ONGOING_RESET) \&\& 0;/}|scenario_reset_on_dead_adapter
+N37 failed admin queue allocation in gve_init leaves the register BAR mapped|gve_main.c|/if (!gve_adminq_setup(adapter)) {/,/}/{/pci_bar_deinit(&adapter->reg_bar)/d}|scenario_probe_adminq_alloc_fail
+N38 deferred device memory is leaked instead of freed after the release|gve_adminq.c|s/^        else if (released)$/        else if (0)/|scenario_reset_destroy_timeout
+N39 deferral ends after the old release, the rebuild frees at once|gve_main.c|s/^    gve_dma_deferred_done(adapter, released);$/&\n    adapter->dma_defer = false;/|scenario_reset_rebuild_timeout
+N40 queue setup retries at smaller sizes on a dead admin queue|gve_adminq.c|s/if (!adapter->adminq_running) {/if (0) {/|scenario_reset_rebuild_timeout
+N41 a reset whose RSS command timed out is reported as a success|gve_main.c|/^closure_func_basic(thunk, void, gve_reset)/,/^  done:/s/if (!adapter->adminq_running) {/if (0) {/|scenario_reset_rss_timeout
+N42 packets the device may still use are freed at once after a timed-out destroy|gve_adminq.c|s/if (gve_dma_deferring(adapter))$/if (0)/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
+N43 gve_setup does not defer frees of device memory|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/adapter->dma_defer = true;/adapter->dma_defer = false;/|scenario_setup_timeout
+N44 the failed-reset exit leaves dma_defer set|gve_main.c|/^  done:/{n;s/adapter->dma_defer = false;/(void)0;/}|scenario_reset_adminq_release_stuck
+N45 a successful reset leaves dma_defer set|gve_main.c|/Every deferral implies a dead admin queue/,/adapter->dma_defer = false;/s/adapter->dma_defer = false;/(void)0;/|scenario_reset_destroy_timeout
+N46 gve_init does not defer frees of device memory|gve_main.c|/^static boolean gve_init(gve adapter)/,/^}/s/adapter->dma_defer = true;/adapter->dma_defer = false;/|scenario_probe_timeout
+N47 a successful gve_setup leaves dma_defer set|gve_main.c|/No deferral can be pending here/,/adapter->dma_defer = false;/s/adapter->dma_defer = false;/(void)0;/|scenario_reset_destroy_timeout
+N48 deferred packets are freed at once and again at the release|gve_adminq.c|s/^    node->pbufs = true;$/    node->pbufs = true; for (u32 q = 0; q < cnt; q++) pbuf_free(arr[q]);/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
+N49 deferred packets are never freed after an acknowledged release|gve_adminq.c|s/^    if (released)$/    if (0)/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
+N50 admin command wait budget back to 64 polls (0.3 s)|gve_priv.h|s/#define GVE_ADMINQ_MAX_POLLS    2000/#define GVE_ADMINQ_MAX_POLLS    64/|scenario_adminq_wait_budget
+N51 pbuf array not given back when the deferral node cannot be allocated|gve_adminq.c|/^    if (node == INVALID_ADDRESS) {/,/^    }/s/^        deallocate(adapter->general, arr, cnt \* sizeof(\*arr));$/        (void)0;/|scenario_defer_pbufs_alloc_fail
+N52 packets are always deferred, also by a healthy reset|gve_adminq.c|s/if (gve_dma_deferring(adapter))$/if (1)/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
+N53 the management block is counted in num_irq_dbs|gve_adminq.c|s/htobe32(GVE_IRQ_DB_MGMT(nq));/htobe32(GVE_IRQ_DB_COUNT(nq));/|scenario_cfg_irq_db_count
+N54 num_irq_dbs is the MSI-X vector count minus one, not the notify blocks in use|gve_adminq.c|s/htobe32(GVE_IRQ_DB_MGMT(nq));/htobe32(pci_get_msix_count(adapter->pdev) - 1);/|scenario_cfg_irq_db_count
+N55 the GQI RX page list is one 4 MiB block again, not 2 MiB chunks|gve_priv.h|s/#define GVE_QPL_CHUNK_BYTES     (2u << 20)/#define GVE_QPL_CHUNK_BYTES     (64u << 20)/|scenario_gqi_qpl_big_rings
+N56 every RX page is looked up in the first chunk|gve_priv.h|s/return (u8 \*)rx->qpl_chunks\[idx \/ GVE_QPL_CHUNK_PAGES\] +/return (u8 *)rx->qpl_chunks[0] +/|scenario_gqi_qpl_big_rings
+N57 setup retries with halved rings after a device status error|gve_adminq.c|s/^        if (adapter->setup_dev_err)$/        if (0 \&\& adapter->setup_dev_err)/|scenario_setup_dev_status_error
+N58 the device status mark is not cleared at the start of an attempt|gve_adminq.c|s/^    adapter->setup_dev_err = false;$/    (void)0;/|scenario_setup_dev_status_error
+N59 the last RX page chunk is not given back|gve_adminq.c|/^static void gve_qpl_chunks_free/,/^}/s/c < n; c++/c + 1 < n; c++/|scenario_gqi_qpl_big_rings,scenario_setup_dev_status_error
+N60 the device status is not recorded by the setup commands|gve_adminq.c|s/^        adapter->setup_dev_err = true;$/        (void)0;/|scenario_setup_dev_status_error
+N61 GQI RX ring not clamped to the data slots the device provides|gve_adminq.c|s/if (!adapter->dqo \&\& adapter->rx_data_slot_cnt \&\&/if (0 \&\& !adapter->dqo \&\& adapter->rx_data_slot_cnt \&\&/|scenario_gqi_slot_clamp
+N62 GQI TX re-queue that finds the ring full leaks the packet|gve_datapath.c|s/^            if (!enqueue(tx->br, p)) {$/            if (enqueue(tx->br, p), 0) {/|scenario_tx_requeue_full
+N63 DQO TX re-queue that finds the ring full leaks the packet|gve_dqo.c|s/^            if (!enqueue(tx->br, p)) {$/            if (enqueue(tx->br, p), 0) {/|scenario_tx_requeue_full
+N64 GQI TX packet dropped by the re-queue is not counted|gve_datapath.c|s/^                tx->tx_stats.tx_dropped++;$/                (void)0;/|scenario_tx_requeue_full
+N65 DQO TX packet dropped by the re-queue is not counted|gve_dqo.c|s/^                tx->tx_stats.tx_dropped++;$/                (void)0;/|scenario_tx_requeue_full
+N66 DQO-QPL TX bounce area sized at half a slot per descriptor|gve_adminq.c|s/return (u16)((tx_desc_cnt \* GVE_DQO_BUF_SIZE + PAGESIZE - 1) >> PAGELOG);/return (u16)(((tx_desc_cnt * GVE_DQO_BUF_SIZE + PAGESIZE - 1) >> PAGELOG) \/ 2);/|scenario_dqo_qpl_sizing
+N67 DQO-QPL rings not halved to the registered-page limit|gve_adminq.c|s/^    if (adapter->max_registered_pages) {$/    if (0) {/|scenario_dqo_qpl_sizing
+N68 DQO-QPL setup goes on below one minimum queue pair|gve_adminq.c|/registered-page limit cannot fit minimum/,/return false;/s/return false;/break;/|scenario_dqo_qpl_sizing
+N69 DQO-QPL TX ring shrinks below the minimum with the RX ring|gve_adminq.c|s/^            if (adapter->tx_desc_cnt > GVE_MIN_RING_SIZE)$/            if (1)/|scenario_dqo_qpl_sizing
+N70 DQO-QPL TX pages not recomputed after the rings were halved|gve_adminq.c|s/^    adapter->tx_pages_per_qpl = gve_dqo_tx_qpl_pages(adapter->tx_desc_cnt);$/    (void)0;/|scenario_dqo_qpl_sizing
+N71 DQO-QPL page budget computed in 32 bits|gve_adminq.c|s/u64 budget = adapter->max_registered_pages/u32 budget = adapter->max_registered_pages/|scenario_dqo_qpl_sizing
+N72 DQO-QPL queue cap computed in 32 bits|gve_adminq.c|s/MAX(adapter->max_registered_pages \/ min_pair, 1)/MAX((u32)(adapter->max_registered_pages \/ min_pair), 1)/|scenario_dqo_qpl_sizing
+N73 MSI-X left enabled when too few vectors are available|gve_main.c|/need %d MSI-X vectors, only %d available/,/return false;/{/pci_disable_msix/d}|scenario_setup_failpaths
+N74 setup carries on when the CONFIGURE_RSS command timed out|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/if (!adapter->adminq_running) {/if (0) {/|scenario_setup_timeout
+N76 a setup command that timed out is recorded as refused by the device|gve_adminq.c|/^static boolean gve_setup_cmd/,/^}/s/if (adapter->adminq_running) {/if (1) {/|scenario_setup_cmd_timeout
+N77 a refused UNREGISTER_PAGE_LIST kills the admin queue|gve_adminq.c|/^static boolean gve_unregister_qpl/,/^}/s/^    if (gve_adminq_execute_cmd(adapter, cmd) .. !adapter->adminq_running)$/    if (!gve_adminq_execute_cmd(adapter, cmd)) adapter->adminq_running = false;\\n    if (1)/|scenario_reset_refused_teardown
+N78 a refused DECONFIGURE_DEVICE_RESOURCES kills the admin queue|gve_adminq.c|/^void gve_free_device_resources/,/^}/s/^    gve_adminq_execute_cmd(adapter, cmd);$/    if (!gve_adminq_execute_cmd(adapter, cmd)) adapter->adminq_running = false;/|scenario_reset_refused_teardown
+N79 the probe fails when VERIFY_DRIVER_COMPATIBILITY is refused|gve_main.c|/^static boolean gve_init(gve adapter)/,/^}/{/driver compatibility verification not accepted/s/.*/        goto err1;/}|scenario_refused_probe_configure
+N80 a failed gve_setup does not release the admin queue|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_dma_deferred_done(adapter, gve_adminq_release(adapter));$/    (void)0;/|scenario_refused_probe_configure
+N81 a failed queue setup does not destroy the TX queues it created|gve_adminq.c|/^  err_tx:$/,/return false;/s/j < i; j++/j + 1 < i; j++/|scenario_setup_refused_after_register
+N82 the admin queue release gives up after 7 polls|gve_adminq.c|s/#define GVE_ADMINQ_RELEASE_POLLS    500/#define GVE_ADMINQ_RELEASE_POLLS    7/|scenario_adminq_release_slow
+N83 the admin queue release polls every 1 ms instead of 20 ms|gve_adminq.c|s/#define GVE_ADMINQ_RELEASE_POLL_MS  20/#define GVE_ADMINQ_RELEASE_POLL_MS  1/|scenario_adminq_release_slow
+N84 the management block is counted in num_irq_dbs, every format and queue count|gve_adminq.c|s/htobe32(GVE_IRQ_DB_MGMT(nq));/htobe32(GVE_IRQ_DB_COUNT(nq));/|scenario_format_queue_matrix
+N85 num_irq_dbs is the MSI-X vector count minus one, every format and queue count|gve_adminq.c|s/htobe32(GVE_IRQ_DB_MGMT(nq));/htobe32(pci_get_msix_count(adapter->pdev) - 1);/|scenario_format_queue_matrix
+N86 the deferral list keeps only the last ring of packets|gve_adminq.c|s/^    node->next = adapter->dma_deferred;$/    node->next = NULL;/|scenario_reset_pbufs_formats
+N87 the management interrupt resets the device for any status bit|gve_main.c|/^closure_func_basic(thunk, void, gve_mgmt_irq)/,/^}/s/if (status \& GVE_DEVICE_STATUS_RESET) {/if (status) {/|scenario_status_unknown_bits
+N88 the link task takes the link up for any status bit|gve_main.c|/^closure_func_basic(thunk, void, gve_link_task)/,/^}/s/if (status \& GVE_DEVICE_STATUS_LINK_STATUS)/if (status)/|scenario_status_unknown_bits
+N89 the end of a reset asks for another reset for any status bit|gve_main.c|s/^    if (pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&$/    if (pci_bar_read_4(\&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&\&/|scenario_status_unknown_bits
+N90 the link read of a reset takes the link up for any status bit|gve_main.c|/^closure_func_basic(thunk, void, gve_reset)/,/^}/s/if (status \& GVE_DEVICE_STATUS_LINK_STATUS)/if (status)/|scenario_status_unknown_bits
+N91 DQO TX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_destroy_tx_queue_dqo(/,/^}/s/gve_destroy_qpl_later(/gve_destroy_qpl(/|scenario_teardown_order
+N92 DQO RX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_destroy_rx_queue_dqo(/,/^}/s/gve_destroy_qpl_later(/gve_destroy_qpl(/|scenario_teardown_order
+N93 GQI TX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_destroy_tx_queue(/,/^}/s/gve_destroy_qpl_later(/gve_destroy_qpl(/|scenario_teardown_order
+N94 GQI RX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_destroy_rx_queue(/,/^}/s/^            gve_qpl_unregister_later(adapter, nq + index, NULL, 0,$/            gve_unregister_qpl(adapter, nq + index), gve_qpl_unregister_later(adapter, nq + index, NULL, 0,/|scenario_teardown_order
+N95 DQO setup rollback does not unregister the recorded page lists|gve_adminq.c|/^static boolean gve_try_setup_queues/,/^}/s/^        gve_qpl_unregister_all(adapter);$/        (void)0;/|scenario_teardown_order
+N96 GQI setup rollback does not unregister the recorded page lists|gve_adminq.c|/^static boolean gve_try_setup_queues/,/^}/s/^    gve_qpl_unregister_all(adapter);$/    (void)0;/|scenario_teardown_order
+N97 DQO teardown does not unregister the recorded page lists|gve_adminq.c|/^void gve_teardown_queues/,/} else {/s/^        gve_qpl_unregister_all(adapter);$/        (void)0;/|scenario_teardown_order
+N98 GQI teardown does not unregister the recorded page lists|gve_adminq.c|/^void gve_teardown_queues/,/^}/{/} else {/,/^}/s/^        gve_qpl_unregister_all(adapter);$/        (void)0;/}|scenario_teardown_order
+N99 CONFIGURE_RSS is not retried with the key only|gve_adminq.c|s/if (!success \&\& adapter->adminq_running \&\& adapter->num_queues > 2 \&\&/if (0 \&\& adapter->adminq_running \&\& adapter->num_queues > 2 \&\&/|scenario_rss_c4_fallback
+N100 CONFIGURE_RSS is retried also after a timeout|gve_adminq.c|s/if (!success \&\& adapter->adminq_running \&\& adapter->num_queues > 2 \&\&/if (!success \&\& adapter->num_queues > 2 \&\&/;;s/be32toh(cmd->status) == (u32)GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT) {/1) {/|scenario_rss_c4_fallback
+N101 CONFIGURE_RSS is retried for any refusal status|gve_adminq.c|s/be32toh(cmd->status) == (u32)GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT) {/1) {/|scenario_rss_c4_fallback
+N102 CONFIGURE_RSS is retried for a table of two queues or fewer|gve_adminq.c|s/ \&\& adapter->num_queues > 2 \&\&/ \&\&/|scenario_rss_c4_fallback
+N103 the key-only RSS fallback is reported at every reset|gve_adminq.c|s/adapter->rss_fallback_logged = true;/(void)0;/|scenario_rss_c4_fallback
+N104 a refused UNREGISTER_PAGE_LIST frees the pages anyway|gve_adminq.c|/^static boolean gve_unregister_qpl/,/^}/s/^    return false;$/    return true;/|scenario_unregister_refused_leak
+N105 the link task runs on an adapter that is not running|gve_main.c|/^closure_func_basic(thunk, void, gve_link_task)/,/^}/s/^    if ((adapter->flags \& (1ULL << GVE_FLAG_DEVICE_RUNNING)) \&\&$/    if (1 \&\&/|scenario_failed_setup_link_task
+N106 GQI-QPL rings are not sized to the registered-page budget|gve_adminq.c|s/while (gve_gqi_pair_pages(adapter) > budget) {/while (0) {/|scenario_gqi_qpl_budget
+N107 GQI-QPL queue count is not capped by the registered-page budget|gve_adminq.c|s/nq = (u32)MIN((u64)nq, fits);/(void)fits;/|scenario_gqi_qpl_budget
+"
+
+# Second pass: scenarios that exist only in the concurrency build
+# (GVE_HARNESS_SMP, real spinlocks, built here with ThreadSanitizer like
+# `make tsan`).  A mutation is CAUGHT there by a failing check, or by a
+# ThreadSanitizer report (a data race the plain build cannot see).
+SMP_MUTATIONS="
+S1 DQO RX queue destroy does not hold the RX service lock|gve_adminq.c|/^static void gve_destroy_rx_queue_dqo(/,/^}/s/^    spin_lock(&rx->service_lock);$/    (void)0;/;;/^static void gve_destroy_rx_queue_dqo(/,/^}/s/^    spin_unlock(&rx->service_lock);$/    (void)0;/|scenario_conc_reset_rx
+S2 GQI RX queue destroy does not hold the RX service lock|gve_adminq.c|/^static void gve_destroy_rx_queue(/,/^}/s/^    spin_lock(&rx->service_lock);$/    (void)0;/;;/^static void gve_destroy_rx_queue(/,/^}/s/^    spin_unlock(&rx->service_lock);$/    (void)0;/|scenario_conc_reset_rx_gqi
+S3 the unlock of global_lock does not run a link event that met the lock|gve_main.c|s/^    if (atomic_test_and_clear_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY))$/    if (0)/|scenario_link_flap_not_lost,scenario_link_event_in_reset_window,scenario_link_task_vs_reset
+S4 the link task does not record an event that met the lock|gve_main.c|s/^        atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY);$/        (void)0;/|scenario_link_flap_not_lost,scenario_link_event_in_reset_window,scenario_link_task_vs_reset
+S5 setup updates the link without global_lock|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    spin_lock(&adapter->global_lock);$/    (void)0;/;;/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_global_unlock(adapter);$/    (void)0;/|scenario_setup_link_event
+S6 NETIF_FLAG_UP is read with a plain load|gve_priv.h|s/return !!(__atomic_load_n(&n->flags, __ATOMIC_RELAXED) \& NETIF_FLAG_UP);/return !!(n->flags \& NETIF_FLAG_UP);/|scenario_conc_reset,scenario_conc_reset_rx,scenario_conc_reset_rx_gqi,scenario_conc_tx
+S7 setup arms the interrupts after releasing global_lock|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_turnup_irqs(adapter);$/    (void)0;/;;/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_global_unlock(adapter);$/    gve_global_unlock(adapter);\n    gve_turnup_irqs(adapter);/|scenario_setup_turnup_locked
+S8 the watchdog tick runs without global_lock|gve_main.c|/^closure_func_basic(timer_handler, void, gve_watchdog_task/,/^}/s/^    if (!spin_try(&adapter->global_lock))$/    if (0)/|scenario_watchdog_skips_when_locked
+S9 DQO queue create initialises the queue locks again|gve_dqo.c|s/^    init_closure_func(&tx->enqueue_task, thunk, gve_tx_enqueue_dqo);$/&\n    spin_lock_init(\&tx->ring_mtx);/;;s/^    init_closure_func(&rx->service, thunk, gve_rx_dqo_service);$/&\n    spin_lock_init(\&rx->service_lock);/|scenario_queue_locks_kept
+S10 GQI queue create initialises the queue locks again|gve_datapath.c|s/^    init_closure_func(&tx->enqueue_task, thunk, gve_tx_enqueue_gqi);$/&\n    spin_lock_init(\&tx->ring_mtx);/;;s/^    init_closure_func(&rx->service, thunk, gve_rx_service);$/&\n    spin_lock_init(\&rx->service_lock);/|scenario_queue_locks_kept
+"
+
+T=${MUTANT_TIMEOUT:-120}
+
+# Settings of the current pass (set by run_pass): the make target and binary,
+# and the words that start a run of the binary.
+TARGET=gve_harness
+BIN=./gve_harness
+RUNPFX=""
+
+# run_scenario <name>: run one scenario through the dispatcher.  Sets
+#   rc, out.  rc 2 with "unknown scenario" means the harness has no such name.
+run_scenario() {
+    out=$($RUNPFX timeout -k 5 "$T" "$BIN" "$1" 2>&1); rc=$?
+}
+
+# run_pass <title> <make target> <binary> <run prefix> <mutation list>
+run_pass() {
+    title=$1; TARGET=$2; BIN=$3; RUNPFX=$4; list=$5
+
+    # Baseline: the unmutated driver must pass every named scenario (and every
+    # name must exist), otherwise a "caught" result below would prove nothing.
+    make clean >/dev/null 2>&1
+    if ! bout=$(make "$TARGET" 2>&1); then
+        echo "ERROR: baseline harness build failed ($title)" >&2
+        echo "$bout" | tail -20 >&2
+        exit 1
+    fi
+    base_bad=0
+    for sc in $(echo "$list" | awk -F'|' 'NF>=4 {print $4}' | tr ',' '\n' | sort -u); do
+        run_scenario "$sc"
+        if [ "$rc" -eq 2 ] && echo "$out" | grep -q "unknown scenario"; then
+            echo "  ERROR    baseline: harness has no scenario named $sc" >&2
+            base_bad=1
+        elif [ "$rc" -ne 0 ]; then
+            echo "  ERROR    baseline: scenario $sc fails on the unmutated driver (rc=$rc)" >&2
+            echo "$out" | grep "FAIL" | head -5 >&2
+            base_bad=1
+        fi
+    done
+    if [ "$base_bad" -ne 0 ]; then
+        echo "===== FAIL: baseline scenarios are not all runnable and green ($title) =====" >&2
+        exit 1
+    fi
+
+    echo "===== gve mutation testing: $title (each mutation MUST be caught) ====="
+    # The loop runs in the main shell (here-document, no pipe) so the INT/TERM
+    # trap above fires as soon as the foreground child ends, not after the loop.
+    while IFS='|' read -r label file sed_expr scenario; do
+        [ -z "$label" ] && continue
+        case "$label" in "#"*) continue ;; esac     # disabled / documentation line
+        target="$ROOT/$GVE/$file"
+        # Apply the expressions one at a time; every one must change the file.
+        rest="$sed_expr"
+        bad=""
+        while [ -n "$rest" ]; do
+            case "$rest" in
+            *';;'*) one=${rest%%;;*}; rest=${rest#*;;} ;;
+            *)      one=$rest; rest="" ;;
+            esac
+            if ! sed "$one" "$target" > $WORK/try; then
+                bad="sed failed on: $one"
+                break
+            fi
+            if cmp -s $WORK/try "$target"; then
+                bad="expression matches nothing in $file: $one"
+                break
+            fi
+            cp $WORK/try "$target"
+        done
+        if [ -n "$bad" ]; then
+            echo "  ERROR    $label ($bad)" >&2
+            echo ERROR >> $WORK/errors
+            revert
+            continue
+        fi
+        if ! make clean >/dev/null 2>&1; then
+            echo "  ERROR    $label (make clean failed)" >&2
+            echo ERROR >> $WORK/errors
+            revert
+            continue
+        fi
+        # A build failure is an ERROR (never coverage).
+        if ! bout=$(make "$TARGET" 2>&1); then
+            revert
+            printf "  ERROR    %-42s (build failed)\n" "$label"
+            echo "$bout" | tail -5 >&2
+            echo ERROR >> $WORK/errors
+            continue
+        fi
+        revert
+        # Ask each named scenario in turn; a scenario that fails, aborts or hangs
+        # on the mutant has caught it.
+        caught=""
+        unknown=""
+        for sc in $(echo "$scenario" | tr ',' ' '); do
+            run_scenario "$sc"
+            if [ "$rc" -eq 2 ] && echo "$out" | grep -q "unknown scenario"; then
+                unknown="$unknown $sc"
+            elif [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                caught="$sc (timed out after ${T}s: hang)"
+                break
+            elif [ "$rc" -ne 0 ]; then
+                if echo "$out" | grep -q "checks,"; then
+                    caught="$sc ($(echo "$out" | grep -c "  FAIL ") FAIL lines)"
+                    if echo "$out" | grep -q "ThreadSanitizer"; then
+                        caught="$sc (ThreadSanitizer report, $(echo "$out" | grep -c "  FAIL ") FAIL lines)"
+                    fi
+                else
+                    caught="$sc (aborted, rc=$rc)"
+                fi
+                break
+            fi
+        done
+        if [ -n "$unknown" ]; then
+            printf "  ERROR    %-42s (unknown scenario:%s)\n" "$label" "$unknown"
+            echo ERROR >> $WORK/errors
+        elif [ -n "$caught" ]; then
+            printf "  CAUGHT   %-42s by %s\n" "$label" "$caught"
+        else
+            printf "  SURVIVED %-42s  <-- VACUOUS TEST (none of: %s failed)\n" "$label" "$scenario"
+            echo "VACUOUS" > $WORK/fail
+        fi
+    done <<MUTATIONS_EOF
+$list
+MUTATIONS_EOF
+}
+
+run_pass "plain harness" gve_harness ./gve_harness "" "$MUTATIONS"
+if [ "${GVE_MUTATE_SMP:-1}" = 1 ]; then
+    run_pass "concurrency harness (ThreadSanitizer)" gve_harness_tsan \
+        ./gve_harness_tsan \
+        "setarch $(uname -m) -R env TSAN_OPTIONS=suppressions=tsan.supp" \
+        "$SMP_MUTATIONS"
+fi
+
+# survivors and errors are recorded in marker files
+if [ -f $WORK/fail ]; then
+    rm -f $WORK/fail
+    echo "===== FAIL: at least one mutation survived (a test is vacuous) ====="
+    exit 1
+fi
+if [ -f $WORK/errors ]; then
+    rm -f $WORK/errors
+    echo "===== FAIL: mutation validation or harness execution errored ====="
+    exit 1
+fi
+echo "===== OK: every mutation was caught — the suite is non-vacuous ====="
