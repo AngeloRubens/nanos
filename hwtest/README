@@ -58,6 +58,12 @@ Driver debug options (root tuple, via ManifestPassthrough; values are strings)
                             logs "format not offered by this device" and keeps
                             the default (priority DQO-RDA > DQO-QPL > GQI-RDA >
                             GQI-QPL).
+  gve_debug_force_unoffered "1": with gve_debug_format, force the requested
+                            format even if the device did not advertise it
+                            (logs "forced UNOFFERED format"); shows the
+                            device's answer (admin command status) for e.g.
+                            GQI-RDA or DQO-QPL.  Missing GQI page counts are
+                            taken from the ring sizes.  Default off.
   gve_debug_queues          cap on the number of queue pairs (never raises it)
 
 Log lines (serial console), all prefixed GVE-HW:
@@ -65,7 +71,11 @@ Log lines (serial console), all prefixed GVE-HW:
   queue pairs used and device maxima, adminq PFN written, release polls and
   microseconds, pci revid, DEVICE_STATUS before release / after rebuild,
   ADMINQ_EVT_CNT after the new registration, per-reset SUMMARY (SUCCESS or
-  FAILURE, total ms), and each forced reset with the uptime in ms.
+  FAILURE, total ms), "alloc fail: <site> size <bytes> q <index>" for every
+  failing ring/QPL allocation or create-queue admin command, "admin cmd
+  FAILED opcode N status 0x.." for every non-passed admin command, the free
+  and total bytes of the contiguous heap at the start of queue setup and at
+  each ring-size retry, and each forced reset with the uptime in ms.
 
 Note: the ops flags above (Boot and Kernel keys, ManifestPassthrough, nic type) were not
 run from this build; check them against your ops version.  Fallback if ops
