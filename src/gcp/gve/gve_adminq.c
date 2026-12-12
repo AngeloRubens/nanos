@@ -627,14 +627,14 @@ boolean gve_configure_rss(gve adapter)
     u32 lutmode = 0;
     u8 alg = GVE_RSS_HASH_ALG_TOEPLITZ;
     switch (var) {
-    case 1: lsz = 256; break;
-    case 2: lsz = 64; break;
-    case 3: lutmode = 1; break;
-    case 4: lutmode = 2; break;
+    case 1: lutmode = 11; break;   /* all 2 */
+    case 2: lutmode = 12; break;   /* all 3 */
+    case 3: lutmode = 13; break;   /* i % 3 */
+    case 4: lutmode = 14; break;   /* all 1 */
     case 5: nolut = true; break;
-    case 6: lutmode = 3; break;
-    case 7: lsz = 4; break;
-    case 8: alg = 0; break;
+    case 6: lutmode = 16; break;   /* 3 - i % 4 */
+    case 7: lutmode = 17; break;   /* 2 + i % 2 */
+    case 8: lutmode = 18; break;   /* first 4 entries 0..3, rest 0 */
     }
     if (ksz > 512 || lsz > 512 || !ksz || !lsz) {
         ksz = GVE_RSS_KEY_SIZE;
@@ -652,9 +652,11 @@ boolean gve_configure_rss(gve adapter)
         runtime_memcpy(key + i, &r, MIN(sizeof(r), (u64)(ksz - i)));
     }
     for (int i = 0; i < lsz; i++)
-        lut[i] = lutmode == 1 ? 0 : lutmode == 2 ? htobe32(i % 2) :
-                 lutmode == 3 ? (u32)(i % adapter->num_queues) :
-                 htobe32(i % adapter->num_queues);
+        lut[i] = htobe32(lutmode == 0 ? i % adapter->num_queues :
+                         lutmode == 11 ? 2 : lutmode == 12 ? 3 :
+                         lutmode == 13 ? i % 3 : lutmode == 14 ? 1 :
+                         lutmode == 16 ? 3 - i % 4 : lutmode == 17 ? 2 + i % 2 :
+                         i < 4 ? i : 0);
 
     struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
     cmd->opcode = htobe32(GVE_ADMINQ_CONFIGURE_RSS);
