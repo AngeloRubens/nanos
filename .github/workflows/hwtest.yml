@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        variant: [w, v]
+        variant: [l, s, n]
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -24,8 +24,8 @@ jobs:
             n) sed -i 's#^//\#define NVME_DEBUG#\#define NVME_DEBUG#' src/drivers/nvme.c ;;
           esac
           case "${{ matrix.variant }}" in
-            w) sed -i '1i #define C4_WARM_RDY 1' src/drivers/nvme.c ;;
-            v) sed -i '1i #define C4_WARM_SQ 1' src/drivers/nvme.c ;;
+            l) sed -i '1i #define C4_LAZYDB 1' src/drivers/nvme.c ;;
+            s) sed -i '1i #define C4_SLOWIRQ 1' src/drivers/nvme.c ;;
           esac
           grep -n "^#define INIT_DEBUG\|^#define NVME_DEBUG" src/kernel/init.c src/drivers/nvme.c || true
       - name: Build kernel

@@ -477,6 +477,9 @@ define_closure_function(3, 3, void, nvme_io,
 closure_func_basic(thunk, void, nvme_io_irq)
 {
     c4_io_irq++;
+#ifdef C4_SLOWIRQ
+    kernel_delay(milliseconds(2));
+#endif
     C4M(21);
     nvme_debug("%s", func_ss);
     nvme n = struct_from_closure(nvme, io_irq);
@@ -502,6 +505,9 @@ closure_func_basic(thunk, void, nvme_io_irq)
         if (req_complete)
             list_push_back(&n->done_reqs, &req->l);
     }
+#ifdef C4_LAZYDB
+    if (!(n->iocq.head & 0xff))
+#endif
     nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
     nvme_service_pending(n, false);
     if (done_empty && !list_empty(&n->done_reqs))
