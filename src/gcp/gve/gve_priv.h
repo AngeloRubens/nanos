@@ -946,6 +946,14 @@ typedef struct gve {
     u16 hw_tx_pages_desc;        /* hwtest: tx_pages_per_qpl as in descriptor */
     u16 hw_rx_desc_orig;         /* hwtest: rx_desc_cnt before GQI clamp */
     u64 hw_reset_left;
+    u32 hw_td_seq;               /* hwtest: teardown variant counter */
+    u32 hw_td_variant;           /* hwtest: teardown variant of this reset */
+    u32 hw_rss_seq;              /* hwtest: RSS variant counter */
+    u32 hw_def_n;                /* hwtest: deferred unregisters */
+    u32 hw_def_id[16];
+    void *hw_def_base[16];
+    u64 hw_def_size[16];
+    u32 hw_rss_key_size, hw_rss_lut_size, hw_rss_mask;
     u64 hw_reset_total;
     u32 next_monitored_tx_qid;   /* rotation cursor for watchdog TX/RX checks */
     u64 *wd_seen;                /* watchdog scratch bitmap, one bit per TX tag */

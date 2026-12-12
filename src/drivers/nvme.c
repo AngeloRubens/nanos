@@ -107,7 +107,7 @@
 #define AMZN_NVME_VID   0x1D0F
 #define AMZN_BDEV_SIZE  32
 
-//#define NVME_DEBUG
+#define NVME_DEBUG
 #ifdef NVME_DEBUG
 #define nvme_debug(x, ...) do {rprintf("NVMe: " x "\n", ##__VA_ARGS__);} while(0)
 #else

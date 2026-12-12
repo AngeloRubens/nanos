@@ -1187,6 +1187,8 @@ closure_function(2, 1, boolean, gve_probe,
         init_closure_func(&adapter->ndev.setup, netif_dev_setup, gve_setup);
         netif_add(&adapter->ndev.n, 0, 0, 0, adapter,
                   gve_if_init, ethernet_input);
+        rprintf("GVE-HW: [%ld ms] gve_probe: netif added, returning\n",
+                msec_from_timestamp(uptime()));
         return true;
     }
     deallocate(h, adapter, sizeof(struct gve));

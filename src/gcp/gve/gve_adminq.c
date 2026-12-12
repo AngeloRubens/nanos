@@ -154,12 +154,25 @@ static boolean gve_adminq_execute_cmd(gve adapter,
 {
     if (!adapter->adminq_running)
         return false;
+    u32 hw_op = be32toh(cmd->opcode);
+    u32 hw_id = be32toh(cmd->register_page_list.page_list_id);
+    u32 hw_id2 = (hw_op == GVE_ADMINQ_CREATE_TX_QUEUE) ?
+        be32toh(cmd->create_tx_queue.queue_page_list_id) :
+        (hw_op == GVE_ADMINQ_CREATE_RX_QUEUE) ?
+        be32toh(cmd->create_rx_queue.queue_page_list_id) : 0;
+    u32 hw_np = (hw_op == GVE_ADMINQ_REGISTER_PAGE_LIST) ?
+        be32toh(cmd->register_page_list.num_pages) : 0;
+    timestamp hw_t0 = uptime();
     u32 index = gve_adminq_issue_cmd(adapter);
     if (!gve_adminq_wait(adapter, index))
         return false;
     read_barrier();
     u32 status = be32toh(cmd->status);
     gve_debug("cmd %d, status %d", be32toh(cmd->opcode), status);
+    if (hw_op >= 3 && hw_op <= 8)
+        rprintf("GVE-HW: q-cmd opcode %d id %d id2 %d npages %d status 0x%x "
+                "us %ld\n", hw_op, hw_id, hw_id2, hw_np, status,
+                usec_from_timestamp(uptime() - hw_t0));
     rprintf("GVE-HW: admin cmd opcode %d status 0x%x\n", be32toh(cmd->opcode), status);
     if (status != GVE_ADMINQ_COMMAND_PASSED)
         rprintf("GVE-HW: admin cmd FAILED opcode %d status 0x%x\n",
@@ -308,7 +321,17 @@ boolean gve_describe_device(gve adapter)
             /* the option's payload must lie inside the descriptor too */
             if ((u8 *)(opt + 1) + len > desc_end)
                 break;
-            rprintf("GVE-HW: device option id 0x%x length %d\n", id, len);
+            rprintf("GVE-HW: device option id 0x%x length %d required_mask 0x%x "
+                    "payload", id, len, be32toh(opt->required_features_mask));
+            for (u16 b = 0; b < len && b < 16; b++)
+                rprintf(" %02x", ((u8 *)(opt + 1))[b]);
+            rprintf("\n");
+            if (id == GVE_DEV_OPT_ID_RSS_CONFIG && len >= 8) {
+                u8 *pl = (u8 *)(opt + 1);
+                adapter->hw_rss_mask = be32toh(*(u32 *)pl);
+                adapter->hw_rss_key_size = be16toh(*(u16 *)(pl + 4));
+                adapter->hw_rss_lut_size = be16toh(*(u16 *)(pl + 6));
+            }
             if (id < 32)
                 adapter->hw_opt_mask |= 1u << id;
             if (id == GVE_DEV_OPT_ID_DQO_RDA)
@@ -591,29 +614,64 @@ boolean gve_configure_rss(gve adapter)
     if (!adapter->rss_supported)
         return true;
 
-    /* One page holds the 40-byte key followed by the be32 LUT. */
-    u8 *key = allocate(adapter->contiguous, PAGESIZE);
+    /* hwtest: variant cycle (root tuple gve_debug_rss_cycle) */
+    u64 cyc = 0;
+    tuple root = get_root_tuple();
+    if (root)
+        get_u64(root, sym_this("gve_debug_rss_cycle"), &cyc);
+    u32 var = cyc ? (adapter->hw_rss_seq % 9) : 0;
+    adapter->hw_rss_seq++;
+    u16 ksz = GVE_RSS_KEY_SIZE, lsz = GVE_RSS_INDIR_SIZE;
+    u16 types = GVE_RSS_HASH_TYPES;
+    boolean sep = false, nokey = false, nolut = false;
+    switch (var) {
+    case 1: ksz = adapter->hw_rss_key_size; lsz = adapter->hw_rss_lut_size; break;
+    case 2: types = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4); break;
+    case 3: types = (1 << 1) | (1 << 4); break;
+    case 4: types = 0; break;
+    case 5: nolut = true; break;
+    case 6: nokey = true; break;
+    case 7: sep = true; break;
+    case 8: sep = true; ksz = adapter->hw_rss_key_size; lsz = adapter->hw_rss_lut_size; break;
+    }
+    if (ksz > 512 || lsz > 512 || !ksz || !lsz) {
+        ksz = GVE_RSS_KEY_SIZE;
+        lsz = GVE_RSS_INDIR_SIZE;
+    }
+
+    /* One page holds the key followed by the be32 LUT (sep: own pages). */
+    u8 *key = allocate_zero(adapter->contiguous, 2 * PAGESIZE);
     if (key == INVALID_ADDRESS)
         return false;
-    u32 *lut = (u32 *)(key + GVE_RSS_KEY_SIZE);
+    u32 *lut = sep ? (u32 *)(key + PAGESIZE) : (u32 *)(key + ksz);
 
-    for (int i = 0; i < GVE_RSS_KEY_SIZE; i += sizeof(u64)) {
+    for (int i = 0; i < ksz; i += sizeof(u64)) {
         u64 r = random_u64();
-        runtime_memcpy(key + i, &r, sizeof(r));
+        runtime_memcpy(key + i, &r, MIN(sizeof(r), (u64)(ksz - i)));
     }
-    for (int i = 0; i < GVE_RSS_INDIR_SIZE; i++)
+    for (int i = 0; i < lsz; i++)
         lut[i] = htobe32(i % adapter->num_queues);
 
     struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
     cmd->opcode = htobe32(GVE_ADMINQ_CONFIGURE_RSS);
-    cmd->configure_rss.hash_types    = htobe16(GVE_RSS_HASH_TYPES);
+    cmd->configure_rss.hash_types    = htobe16(types);
     cmd->configure_rss.hash_alg      = GVE_RSS_HASH_ALG_TOEPLITZ;
-    cmd->configure_rss.hash_key_size = htobe16(GVE_RSS_KEY_SIZE);
-    cmd->configure_rss.hash_lut_size = htobe16(GVE_RSS_INDIR_SIZE);
-    cmd->configure_rss.hash_key_addr = htobe64(physical_from_virtual(key));
-    cmd->configure_rss.hash_lut_addr = htobe64(physical_from_virtual(lut));
+    cmd->configure_rss.hash_key_size = htobe16(nokey ? 0 : ksz);
+    cmd->configure_rss.hash_lut_size = htobe16(nolut ? 0 : lsz);
+    cmd->configure_rss.hash_key_addr = htobe64(nokey ? 0 : physical_from_virtual(key));
+    cmd->configure_rss.hash_lut_addr = htobe64(nolut ? 0 : physical_from_virtual(lut));
+    rprintf("GVE-HW: rss: variant %d seq %d sent key %d lut %d types 0x%x alg %d "
+            "key_pa 0x%lx lut_pa 0x%lx (device option: mask 0x%x key %d lut %d, "
+            "nq %d)\n", var, adapter->hw_rss_seq - 1,
+            (int)be16toh(cmd->configure_rss.hash_key_size),
+            (int)be16toh(cmd->configure_rss.hash_lut_size), (u32)types,
+            GVE_RSS_HASH_ALG_TOEPLITZ, be64toh(cmd->configure_rss.hash_key_addr),
+            be64toh(cmd->configure_rss.hash_lut_addr), adapter->hw_rss_mask,
+            adapter->hw_rss_key_size, adapter->hw_rss_lut_size,
+            adapter->num_queues);
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
-    gve_dma_free(adapter, key, PAGESIZE);
+    rprintf("GVE-HW: rss: variant %d result %d\n", var, success);
+    gve_dma_free(adapter, key, 2 * PAGESIZE);
     return success;
 }
 
@@ -766,8 +824,36 @@ static void gve_unregister_qpl(gve adapter, u32 id)
 static void gve_destroy_qpl(gve adapter, void *qpl_base,
                              u16 num_pages, u32 id)
 {
+    /* hwtest: teardown variants 1 and 4 defer the unregisters until all
+     * queues are destroyed (Linux order) */
+    if ((adapter->hw_td_variant == 1 || adapter->hw_td_variant == 4) &&
+        adapter->hw_def_n < 16) {
+        u32 n = adapter->hw_def_n++;
+        adapter->hw_def_id[n] = id;
+        adapter->hw_def_base[n] = qpl_base;
+        adapter->hw_def_size[n] = (u64)num_pages * PAGESIZE;
+        return;
+    }
+    if (adapter->hw_td_variant == 2)
+        kernel_delay(milliseconds(30));
     gve_unregister_qpl(adapter, id);
     gve_dma_free(adapter, qpl_base, num_pages * PAGESIZE);
+}
+
+static void gve_hw_flush_unregisters(gve adapter)
+{
+    /* ascending id order */
+    for (u32 i = 1; i < adapter->hw_def_n; i++)
+        for (u32 j = i; j > 0 && adapter->hw_def_id[j - 1] > adapter->hw_def_id[j]; j--) {
+            u32 ti = adapter->hw_def_id[j]; adapter->hw_def_id[j] = adapter->hw_def_id[j - 1]; adapter->hw_def_id[j - 1] = ti;
+            void *tb = adapter->hw_def_base[j]; adapter->hw_def_base[j] = adapter->hw_def_base[j - 1]; adapter->hw_def_base[j - 1] = tb;
+            u64 ts = adapter->hw_def_size[j]; adapter->hw_def_size[j] = adapter->hw_def_size[j - 1]; adapter->hw_def_size[j - 1] = ts;
+        }
+    for (u32 i = 0; i < adapter->hw_def_n; i++) {
+        gve_unregister_qpl(adapter, adapter->hw_def_id[i]);
+        gve_dma_free(adapter, adapter->hw_def_base[i], adapter->hw_def_size[i]);
+    }
+    adapter->hw_def_n = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1949,10 +2035,30 @@ void gve_teardown_queues(gve adapter)
 {
     u32 nq = adapter->num_queues;
     if (adapter->dqo) {
-        for (u32 i = 0; i < nq; i++)
-            gve_destroy_rx_queue_dqo(adapter, &adapter->rx_dqo[i], i);
-        for (u32 i = 0; i < nq; i++)
-            gve_destroy_tx_queue_dqo(adapter, &adapter->tx_dqo[i], i);
+        u64 cyc = 0;
+        tuple root = get_root_tuple();
+        if (root)
+            get_u64(root, sym_this("gve_debug_td_cycle"), &cyc);
+        adapter->hw_td_variant = cyc ? (adapter->hw_td_seq % 5) : 0;
+        adapter->hw_td_seq++;
+        rprintf("GVE-HW: teardown variant %d (0 rx-then-tx interleaved, 1 tx,rx "
+                "destroy then unregister all, 2 as 0 with 30 ms delay, 3 tx "
+                "then rx interleaved, 4 rx,tx destroy then unregister all)\n",
+                adapter->hw_td_variant);
+        adapter->hw_def_n = 0;
+        if (adapter->hw_td_variant == 1 || adapter->hw_td_variant == 3) {
+            for (u32 i = 0; i < nq; i++)
+                gve_destroy_tx_queue_dqo(adapter, &adapter->tx_dqo[i], i);
+            for (u32 i = 0; i < nq; i++)
+                gve_destroy_rx_queue_dqo(adapter, &adapter->rx_dqo[i], i);
+        } else {
+            for (u32 i = 0; i < nq; i++)
+                gve_destroy_rx_queue_dqo(adapter, &adapter->rx_dqo[i], i);
+            for (u32 i = 0; i < nq; i++)
+                gve_destroy_tx_queue_dqo(adapter, &adapter->tx_dqo[i], i);
+        }
+        gve_hw_flush_unregisters(adapter);
+        adapter->hw_td_variant = 0;
     } else {
         for (u32 i = 0; i < nq; i++)
             gve_destroy_rx_queue(adapter, &adapter->rx[i], i);
