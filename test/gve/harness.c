@@ -618,6 +618,7 @@ static struct dqo_device the_dev;
 
 /* ---- register BAR (adminq) model, for the negotiation scenarios ---- */
 static int g_delays;                   /* kernel_delay calls */
+static u64 g_delay_units;              /* sum of the delays asked for (timestamp units) */
 /* Delayed answer: the device processes the doorbell only after this many
  * kernel_delay calls (0: at once); g_late_db is the doorbell value held. */
 static int g_answer_after;
@@ -627,6 +628,7 @@ static void dev_process_doorbell(u32 d);
 void kernel_delay(timestamp t)
 {
     g_delays++;
+    g_delay_units += t;
     if (g_late_db_valid && g_delays >= g_answer_after) {
         g_late_db_valid = false;
         dev_process_doorbell(g_late_db);
@@ -663,6 +665,8 @@ static u32  g_adminq_fail_op;          /* opcode to fail (0 = none) */
 static u32  g_status_op;
 static s32  g_status_val;
 static u32  g_status_hits;
+static u32  g_status_skip;             /* matching commands that pass before the
+                                        * refusal starts (0 = the first one) */
 static u32  g_op_count[64];
 static int  g_adminq_no_answer;        /* 1 = device never writes a status */
 static u32  g_rss_lut[128];           /* captured from CONFIGURE_RSS */
@@ -741,9 +745,13 @@ static void adminq_process(struct gve_adminq_command *cmd)
     if (op < 64)
         g_op_count[op]++;
     if (g_status_op && op == g_status_op) {
-        g_status_hits++;
-        cmd->status = htobe32((u32)g_status_val);
-        return;
+        if (g_status_skip) {
+            g_status_skip--;
+        } else {
+            g_status_hits++;
+            cmd->status = htobe32((u32)g_status_val);
+            return;
+        }
     }
     switch (op) {
     case GVE_ADMINQ_DESCRIBE_DEVICE: {
@@ -1062,6 +1070,12 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
         } else if (offset == GVE_REG_ADMINQ_PFN) {
             g_adminq_pfn_writes++;
             ev_log(EV_PFN_W, val);
+            /* Taking the admin queue back resets the device side of every
+             * registration: the page lists it still holds are gone. */
+            if (val == 0) {
+                zero(g_qpl_pages, sizeof(g_qpl_pages));
+                g_reg_pages = 0;
+            }
             if (val == 0 && g_pfn0_stomp)
                 stomp_live_blocks();
             if (val == 0 && g_pfn_hold != 0) {
@@ -4014,13 +4028,22 @@ static void scenario_setup_dev_status_error(void)
         { GVE_DEV_OPT_ID_DQO_QPL,     GVE_ADMINQ_CREATE_RX_QUEUE },
         { GVE_DEV_OPT_ID_DQO_QPL,     GVE_ADMINQ_REGISTER_PAGE_LIST },
     };
+    /* both statuses the device used on real hardware: INVALID_ARGUMENT
+     * (-9, 0xfffffff7) and FAILED_PRECONDITION (-11, 0xfffffff5) */
+    static const s32 statuses[] = {
+        GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT,
+        GVE_ADMINQ_COMMAND_ERROR_FAILED_PRECONDITION,
+    };
     int saved_tp = total_processors;
-    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
-        gve a = bring_up_to_cfg(cases[c].opt, 1);
+    for (unsigned si = 0; si < sizeof(statuses) / sizeof(statuses[0]); si++)
+    for (unsigned k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+        unsigned c = si * 100 + k;
+        qpl_model_reset();
+        gve a = bring_up_to_cfg(cases[k].opt, 1);
         u16 tx_dev = a->tx_desc_cnt_dev, rx_dev = a->rx_desc_cnt_dev;
         u64 live = g_contig_live;
-        g_status_op = cases[c].op;
-        g_status_val = GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT;
+        g_status_op = cases[k].op;
+        g_status_val = statuses[si];
         g_status_hits = 0;
         CHECK(!gve_setup_queues(a), "case %u: setup fails", c);
         g_status_op = 0;
@@ -4031,6 +4054,8 @@ static void scenario_setup_dev_status_error(void)
               (u32)a->tx_desc_cnt, (u32)a->rx_desc_cnt, (u32)tx_dev, (u32)rx_dev);
         CHECK(g_contig_live == live, "case %u: %d blocks of the contiguous heap "
               "left behind", c, (int)(g_contig_live - live));
+        CHECK(g_reg_pages == 0, "case %u: %d pages are still registered with "
+              "the device after the failed setup", c, (int)g_reg_pages);
         CHECK(a->adminq_running, "case %u: the admin queue is still usable", c);
 
         /* the next setup: one allocation fails, the retry with halved rings
@@ -5876,6 +5901,9 @@ static void g1_variant(u16 opt, boolean dqo, sstring what)
         g_dequeue_hook = NULL;
         CHECK(!tx->running && tx->tx_stats.cnt == 0,
               "%s: the write failed and the queue stopped", what);
+        CHECK(tx->tx_stats.tx_dropped == 1,
+              "%s: the packet the ring could not take back is counted in "
+              "tx_dropped (%d)", what, (int)tx->tx_stats.tx_dropped);
         tx->tags_ntu = saved;
     } else {
         gve_tx_queue tx = &a->tx[0];
@@ -5886,6 +5914,9 @@ static void g1_variant(u16 opt, boolean dqo, sstring what)
         g_dequeue_hook = NULL;
         CHECK(!tx->running && tx->tx_stats.cnt == 0,
               "%s: the write failed and the queue stopped", what);
+        CHECK(tx->tx_stats.tx_dropped == 1,
+              "%s: the packet the ring could not take back is counted in "
+              "tx_dropped (%d)", what, (int)tx->tx_stats.tx_dropped);
         tx->head = saved;
     }
 
@@ -6449,6 +6480,7 @@ static void reset_knobs_clear(void)
     g_pfn_zero_pending = false;
     g_adminq_fail_op = 0;
     g_status_op = 0;
+    g_status_skip = 0;
     g_alloc_fail_after = -1;
     g_answer_after = 0;
     g_late_db_valid = false;
@@ -7318,6 +7350,755 @@ static void scenario_probe_adminq_alloc_fail(void)
     total_processors = saved_tp;
 }
 
+/* ------------------------------------------------------------------ */
+/* Coverage scenarios: refusal statuses, release delay, format x queue  */
+/* count matrix, pbuf deferral per format, unknown status bits          */
+/* ------------------------------------------------------------------ */
+
+/* The two statuses the device used on real hardware to refuse a command:
+ * INVALID_ARGUMENT (-9, 0xfffffff7) and FAILED_PRECONDITION (-11,
+ * 0xfffffff5). */
+static const s32 g_refusals[] = {
+    GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT,
+    GVE_ADMINQ_COMMAND_ERROR_FAILED_PRECONDITION,
+};
+#define N_REFUSALS ((unsigned)(sizeof(g_refusals) / sizeof(g_refusals[0])))
+#define N_FORMATS  ((unsigned)(sizeof(g_reset_formats) / sizeof(g_reset_formats[0])))
+
+/* Scenario 102: every heap the harness uses for device memory serves no
+ * single request above 2 MiB, like the contiguous heap of the real kernel
+ * (measured on GCP).  The mutation N55 (one 4 MiB block again) relies on it:
+ * if the model accepted the request, that mutant would not fail. */
+static void scenario_contig_heap_limit(void)
+{
+    rprintf("scenario_contig_heap_limit\n");
+    heap hs[4] = { contig_heap(), fail_heap(), count_heap(), record_heap() };
+    for (int i = 0; i < 4; i++) {
+        heap h = hs[i];
+        g_contig_rejects = 0;
+        u64 a = h->alloc(h, HARNESS_CONTIG_MAX + PAGESIZE);
+        CHECK(a == INVALID_PHYSICAL, "heap %d served %d bytes in one request "
+              "(the limit is %d)", i, (int)(HARNESS_CONTIG_MAX + PAGESIZE),
+              (int)HARNESS_CONTIG_MAX);
+        CHECK(g_contig_rejects == 1, "heap %d counted %d refusals, want 1", i,
+              (int)g_contig_rejects);
+    }
+    /* 2 MiB itself is served, and the refusal count does not move */
+    heap h = contig_heap();
+    g_contig_rejects = 0;
+    u64 live = g_contig_live;
+    u64 b = h->alloc(h, HARNESS_CONTIG_MAX);
+    CHECK(b != INVALID_PHYSICAL && g_contig_rejects == 0,
+          "a request of exactly 2 MiB is served");
+    if (b != INVALID_PHYSICAL)
+        h->dealloc(h, b, HARNESS_CONTIG_MAX);
+    CHECK(g_contig_live == live, "the 2 MiB block was given back");
+}
+
+/* Scenario 103: a setup command that TIMED OUT is not a status error.  The
+ * wait clears adminq_running; gve_setup_cmd must then not record the command
+ * as refused (setup_dev_err), which would turn a dead admin queue into the
+ * "device refused it" message.  Observer: setup_dev_err, which the driver
+ * keeps for the caller of gve_setup_queues. */
+static void scenario_setup_cmd_timeout(void)
+{
+    rprintf("scenario_setup_cmd_timeout\n");
+    static const struct { u16 opt; u32 op; } cases[] = {
+        { 0 /* GQI-QPL */,        GVE_ADMINQ_REGISTER_PAGE_LIST },
+        { 0,                      GVE_ADMINQ_CREATE_TX_QUEUE },
+        { 0,                      GVE_ADMINQ_CREATE_RX_QUEUE },
+        { GVE_DEV_OPT_ID_GQI_RDA, GVE_ADMINQ_CREATE_TX_QUEUE },
+        { GVE_DEV_OPT_ID_GQI_RDA, GVE_ADMINQ_CREATE_RX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_RDA, GVE_ADMINQ_CREATE_TX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_RDA, GVE_ADMINQ_CREATE_RX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_REGISTER_PAGE_LIST },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_CREATE_TX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_CREATE_RX_QUEUE },
+    };
+    int saved_tp = total_processors;
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        gve a = bring_up_to_cfg(cases[c].opt, 1);
+        g_adminq_noanswer_op = cases[c].op;
+        boolean ok = gve_setup_queues(a);
+        g_adminq_noanswer_op = 0;
+        reset_knobs_clear();
+        CHECK(!ok, "case %u: setup fails when the command times out", c);
+        CHECK(!a->adminq_running, "case %u: the admin queue is dead", c);
+        CHECK(!a->setup_dev_err, "case %u: a command that timed out was "
+              "recorded as refused by the device", c);
+    }
+    total_processors = saved_tp;
+}
+
+/* index in the event log of the first free of the block p (-1: none) */
+static int ev_first_free(void *p)
+{
+    for (int i = 0; i < g_nev; i++)
+        if (g_ev[i].type == EV_FREE && g_ev[i].val == u64_from_pointer(p))
+            return i;
+    return -1;
+}
+
+/* Scenario 104: the device refuses a command of the reset teardown with a
+ * status (FAILED_PRECONDITION on UNREGISTER_PAGE_LIST and on
+ * DECONFIGURE_DEVICE_RESOURCES is what real hardware answered for DQO-QPL, and
+ * the reset still completed).  A refusal is an answer, not a timeout: the
+ * teardown goes on with the next command, the blocks are freed at once (not
+ * deferred), the reset completes, nothing leaks, the admin queue works and
+ * the rings keep their size.  Two queue pairs, every format. */
+static void scenario_reset_refused_teardown(void)
+{
+    rprintf("scenario_reset_refused_teardown\n");
+    static const struct { u16 opt; u32 op; } cases[] = {
+        { 0 /* GQI-QPL */,        GVE_ADMINQ_UNREGISTER_PAGE_LIST },
+        { 0,                      GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES },
+        { GVE_DEV_OPT_ID_GQI_RDA, GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES },
+        { GVE_DEV_OPT_ID_DQO_RDA, GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_UNREGISTER_PAGE_LIST },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES },
+    };
+    int saved_tp = total_processors;
+    for (unsigned si = 0; si < N_REFUSALS; si++) {
+        for (unsigned k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+            unsigned c = si * 100 + k;
+            /* outcome */
+            qpl_model_reset();
+            gve a = bring_up(cases[k].opt, 2);
+            u32 nq = a->num_queues;
+            CHECK(nq == 2, "case %u: two queue pairs (%u)", c, nq);
+            u16 tx_cnt = a->tx_desc_cnt, rx_cnt = a->rx_desc_cnt;
+            u64 live = g_contig_live, regs = g_reg_pages;
+            zero(g_op_count, sizeof(g_op_count));
+            g_status_op = cases[k].op;
+            g_status_val = g_refusals[si];
+            g_status_hits = 0;
+            gve_trigger_reset(a);
+            g_status_op = 0;
+            CHECK(g_status_hits >= 1, "case %u: the refused command was sent",
+                  c);
+            CHECK((a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)) &&
+                  !(a->flags & ((1ULL << GVE_FLAG_RESETTING) |
+                                (1ULL << GVE_FLAG_ONGOING_RESET))),
+                  "case %u: the reset completed (flags 0x%x)", c,
+                  (u32)a->flags);
+            CHECK(a->adminq_running && a->adminq != NULL,
+                  "case %u: the admin queue is usable", c);
+            CHECK(a->tx_desc_cnt == tx_cnt && a->rx_desc_cnt == rx_cnt,
+                  "case %u: the rings kept their size (TX %u RX %u, before "
+                  "%u %u)", c, (u32)a->tx_desc_cnt, (u32)a->rx_desc_cnt,
+                  (u32)tx_cnt, (u32)rx_cnt);
+            CHECK(g_op_count[GVE_ADMINQ_CREATE_TX_QUEUE] == nq &&
+                  g_op_count[GVE_ADMINQ_CREATE_RX_QUEUE] == nq,
+                  "case %u: one attempt per queue (CREATE_TX %u, CREATE_RX "
+                  "%u)", c, g_op_count[GVE_ADMINQ_CREATE_TX_QUEUE],
+                  g_op_count[GVE_ADMINQ_CREATE_RX_QUEUE]);
+            CHECK(g_op_count[GVE_ADMINQ_DESTROY_TX_QUEUE] == nq &&
+                  g_op_count[GVE_ADMINQ_DESTROY_RX_QUEUE] == nq &&
+                  g_op_count[GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES] == 1,
+                  "case %u: the teardown went on after the refusal (DESTROY_TX "
+                  "%u, DESTROY_RX %u, DECONFIGURE %u)", c,
+                  g_op_count[GVE_ADMINQ_DESTROY_TX_QUEUE],
+                  g_op_count[GVE_ADMINQ_DESTROY_RX_QUEUE],
+                  g_op_count[GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES]);
+            CHECK(g_contig_live == live, "case %u: %d blocks of the contiguous "
+                  "heap left behind", c, (int)(g_contig_live - live));
+            CHECK(g_reg_pages == regs, "case %u: %d pages registered after the "
+                  "reset, %d before", c, (int)g_reg_pages, (int)regs);
+            CHECK(!a->dma_defer && !a->dma_deferred,
+                  "case %u: deferral state left behind", c);
+
+            /* order: the blocks the teardown freed were freed at once, before
+             * the release of the admin queue, not kept for it */
+            gve b = bring_up_rec(cases[k].opt, 1);
+            void *ec = b->event_counters, *irq = b->irq_db_indices;
+            void *desc = b->dqo ? (void *)b->tx_dqo[0].desc :
+                                  (void *)b->tx[0].desc;
+            g_status_op = cases[k].op;
+            g_status_val = g_refusals[si];
+            reset_logged(b);
+            g_status_op = 0;
+            int iz = ev_first(EV_PFN_W, false, 0);
+            reset_knobs_clear();
+            CHECK(iz >= 0, "case %u: the reset released the admin queue", c);
+            int fe = ev_first_free(ec), fi = ev_first_free(irq),
+                fd = ev_first_free(desc);
+            CHECK(fe >= 0 && fe < iz && fi >= 0 && fi < iz && fd >= 0 &&
+                  fd < iz, "case %u: the device resources and the TX ring were "
+                  "freed at index %d %d %d, the release is at %d: a refusal "
+                  "was treated as a dead admin queue", c, fe, fi, fd, iz);
+            CHECK(b->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+                  "case %u: the reset with the record heap completed", c);
+        }
+    }
+    total_processors = saved_tp;
+}
+
+/* Probe up to a refusal of the command op with the given status and a
+ * PFN read-back that holds the old value for `hold` reads.  Returns whether
+ * the probe succeeded; *leak is the number of contiguous blocks it left. */
+static boolean probe_refused(u32 op, s32 status, int hold, u64 *leak)
+{
+    g_desc_nopts = 1; g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
+    g_max_tx = g_max_rx = 8; g_msix = 64; g_msix_avail = 64;
+    g_msix_setup_fail_after = -1; total_processors = 1;
+    g_adminq = NULL; g_probe = 0; g_life_netif = 0;
+    g_dead_bar = NULL; g_dead_bar_access = 0;
+    u64 live0 = g_contig_live;
+    g_status_op = op;
+    g_status_val = status;
+    g_status_hits = 0;
+    g_pfn_hold = hold;
+    g_delays = 0;
+    g_delay_units = 0;
+    init_gve((kernel_heaps)0);
+    boolean pr = apply(g_probe, (pci_dev)pointer_from_u64(0x42));
+    reset_knobs_clear();
+    *leak = g_contig_live - live0;
+    return pr;
+}
+
+/* Scenario 105: refusals before the queues exist.  DESCRIBE_DEVICE refused:
+ * the probe fails cleanly (admin queue released, nothing left).
+ * VERIFY_DRIVER_COMPATIBILITY refused: best effort, the probe and a reset go
+ * on.  CONFIGURE_DEVICE_RESOURCES refused: the setup and the reset each fail
+ * cleanly, once (no retry), and give the admin queue back. */
+static void scenario_refused_probe_configure(void)
+{
+    rprintf("scenario_refused_probe_configure\n");
+    int saved_tp = total_processors;
+    for (unsigned si = 0; si < N_REFUSALS; si++) {
+        u64 leak;
+        boolean pr = probe_refused(GVE_ADMINQ_DESCRIBE_DEVICE, g_refusals[si],
+                                   0, &leak);
+        CHECK(!pr, "status %d: the probe fails when DESCRIBE_DEVICE is "
+              "refused", (int)g_refusals[si]);
+        CHECK(g_status_hits == 1, "status %d: DESCRIBE_DEVICE sent %u times",
+              (int)g_refusals[si], g_status_hits);
+        CHECK(g_life_netif == 0, "status %d: no netif was added",
+              (int)g_refusals[si]);
+        CHECK(g_adminq_pfn_last == 0, "status %d: the admin queue was released",
+              (int)g_refusals[si]);
+        CHECK(leak == 0, "status %d: %d blocks of the contiguous heap left "
+              "behind", (int)g_refusals[si], (int)leak);
+        CHECK(g_dead_bar != NULL && g_dead_bar_access == 0,
+              "status %d: the register BAR was unmapped and not used after",
+              (int)g_refusals[si]);
+
+        pr = probe_refused(GVE_ADMINQ_VERIFY_DRIVER_COMPATIBILITY,
+                           g_refusals[si], 0, &leak);
+        CHECK(pr && g_status_hits == 1, "status %d: the probe goes on when "
+              "VERIFY_DRIVER_COMPATIBILITY is refused (hits %u)",
+              (int)g_refusals[si], g_status_hits);
+
+        for (unsigned f = 0; f < N_FORMATS; f++) {
+            /* setup */
+            u64 live0 = g_contig_live;
+            gve a = bring_up_probe_only(g_reset_formats[f], 1);
+            g_status_op = GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES;
+            g_status_val = g_refusals[si];
+            g_status_hits = 0;
+            boolean ok = apply((netif_dev_setup)&a->ndev.setup, (tuple)0);
+            reset_knobs_clear();
+            CHECK(!ok && g_status_hits == 1, "fmt %u status %d: the setup "
+                  "fails once when CONFIGURE_DEVICE_RESOURCES is refused "
+                  "(ok %d, hits %u)", f, (int)g_refusals[si], (int)ok,
+                  g_status_hits);
+            CHECK(!(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)),
+                  "fmt %u: the failed setup is not running", f);
+            CHECK(a->adminq == NULL && g_adminq_pfn_last == 0,
+                  "fmt %u status %d: the failed setup released the admin "
+                  "queue", f, (int)g_refusals[si]);
+            CHECK(!g_msix_enabled, "fmt %u: MSI-X left enabled", f);
+            CHECK(g_contig_live == live0, "fmt %u status %d: %d blocks of the "
+                  "contiguous heap left behind by the setup", f,
+                  (int)g_refusals[si], (int)(g_contig_live - live0));
+
+            /* reset */
+            live0 = g_contig_live;
+            gve b = bring_up(g_reset_formats[f], 1);
+            g_status_op = GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES;
+            g_status_val = g_refusals[si];
+            g_status_hits = 0;
+            gve_trigger_reset(b);
+            reset_knobs_clear();
+            CHECK(gve_dead(b) && g_status_hits == 1, "fmt %u status %d: the "
+                  "reset fails once when CONFIGURE_DEVICE_RESOURCES is "
+                  "refused (hits %u)", f, (int)g_refusals[si], g_status_hits);
+            CHECK(b->adminq == NULL && g_adminq_pfn_last == 0,
+                  "fmt %u: the failed reset released the new admin queue", f);
+            CHECK(!b->dma_defer && !b->dma_deferred,
+                  "fmt %u: deferral state left behind", f);
+            CHECK(g_contig_live == live0, "fmt %u status %d: %d blocks of the "
+                  "contiguous heap left behind by the reset", f,
+                  (int)g_refusals[si], (int)(g_contig_live - live0));
+
+            /* a refused VERIFY_DRIVER_COMPATIBILITY does not fail the reset */
+            gve c = bring_up(g_reset_formats[f], 1);
+            g_status_op = GVE_ADMINQ_VERIFY_DRIVER_COMPATIBILITY;
+            g_status_val = g_refusals[si];
+            g_status_hits = 0;
+            gve_trigger_reset(c);
+            reset_knobs_clear();
+            CHECK(g_status_hits == 1 &&
+                  (c->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)),
+                  "fmt %u status %d: the reset goes on when "
+                  "VERIFY_DRIVER_COMPATIBILITY is refused", f,
+                  (int)g_refusals[si]);
+        }
+    }
+    total_processors = saved_tp;
+}
+
+/* Scenario 106: a refusal after a page list was registered: the list is
+ * unregistered again (the device keeps no page of a queue that does not
+ * exist), one attempt, the rings keep their size, nothing leaks. */
+static void scenario_setup_refused_after_register(void)
+{
+    rprintf("scenario_setup_refused_after_register\n");
+    static const struct { u16 opt; u32 op; u32 skip; } cases[] = {
+        { 0 /* GQI-QPL */,        GVE_ADMINQ_CREATE_TX_QUEUE,     0 },
+        { 0,                      GVE_ADMINQ_REGISTER_PAGE_LIST,  1 },
+        { 0,                      GVE_ADMINQ_CREATE_RX_QUEUE,     0 },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_CREATE_TX_QUEUE,     0 },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_REGISTER_PAGE_LIST,  1 },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_CREATE_RX_QUEUE,     0 },
+    };
+    int saved_tp = total_processors;
+    for (unsigned si = 0; si < N_REFUSALS; si++) {
+        for (unsigned k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+            unsigned c = si * 100 + k;
+            qpl_model_reset();
+            gve a = bring_up_to_cfg(cases[k].opt, 1);
+            u16 tx_dev = a->tx_desc_cnt_dev, rx_dev = a->rx_desc_cnt_dev;
+            u64 live = g_contig_live;
+            zero(g_op_count, sizeof(g_op_count));
+            g_status_op = cases[k].op;
+            g_status_skip = cases[k].skip;
+            g_status_val = g_refusals[si];
+            g_status_hits = 0;
+            boolean ok = gve_setup_queues(a);
+            g_status_op = 0;
+            g_status_skip = 0;
+            CHECK(!ok && g_status_hits == 1, "case %u: setup fails after one "
+                  "refusal (ok %d, hits %u)", c, (int)ok, g_status_hits);
+            CHECK(g_reg_pages == 0, "case %u: %d pages are still registered "
+                  "with the device", c, (int)g_reg_pages);
+            u32 refused_reg = cases[k].op == GVE_ADMINQ_REGISTER_PAGE_LIST;
+            CHECK(g_op_count[GVE_ADMINQ_UNREGISTER_PAGE_LIST] ==
+                  g_op_count[GVE_ADMINQ_REGISTER_PAGE_LIST] - refused_reg,
+                  "case %u: %u lists registered, %u unregistered", c,
+                  g_op_count[GVE_ADMINQ_REGISTER_PAGE_LIST] - refused_reg,
+                  g_op_count[GVE_ADMINQ_UNREGISTER_PAGE_LIST]);
+            CHECK(a->tx_desc_cnt == tx_dev && a->rx_desc_cnt == rx_dev,
+                  "case %u: ring sizes untouched (TX %u RX %u)", c,
+                  (u32)a->tx_desc_cnt, (u32)a->rx_desc_cnt);
+            CHECK(g_contig_live == live, "case %u: %d blocks of the "
+                  "contiguous heap left behind", c, (int)(g_contig_live - live));
+            CHECK(a->adminq_running, "case %u: the admin queue is usable", c);
+        }
+    }
+    reset_knobs_clear();
+    total_processors = saved_tp;
+}
+
+/* Scenario 107: the admin queue release is not instant on real hardware: the
+ * PFN register kept its value for 7 polls (about 120 ms) before it read 0.
+ * The wait of 500 polls of 20 ms must cover it everywhere the driver releases:
+ * a reset (every format), the failed probe (gve_init), the failed setup
+ * (gve_setup).  A device that never lets go gets the whole wait (10 s). */
+static void scenario_adminq_release_slow(void)
+{
+    rprintf("scenario_adminq_release_slow\n");
+    int saved_tp = total_processors;
+    for (unsigned f = 0; f < N_FORMATS; f++) {
+        gve a = bring_up(g_reset_formats[f], 1);
+        g_pfn_hold = 7;
+        g_delays = 0;
+        g_delay_units = 0;
+        gve_trigger_reset(a);
+        reset_knobs_clear();
+        CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+              "fmt %u: the reset completed when the PFN read back the old "
+              "value 7 times", f);
+        CHECK(g_delays == 7, "fmt %u: the reset waited %d polls, want 7", f,
+              g_delays);
+        CHECK(g_delay_units >= milliseconds(120),
+              "fmt %u: the wait covers 120 ms (%d ms)", f,
+              (int)(g_delay_units / milliseconds(1)));
+    }
+
+    /* the device never lets go: the whole wait, then a dead adapter */
+    gve s = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    g_pfn_hold = -1;
+    g_delays = 0;
+    g_delay_units = 0;
+    gve_trigger_reset(s);
+    reset_knobs_clear();
+    CHECK(gve_dead(s), "a release the device never acknowledges leaves the "
+          "adapter dead");
+    CHECK(g_delays == 500, "the stuck release waited %d polls, want 500",
+          g_delays);
+    CHECK(g_delay_units >= milliseconds(10000), "the stuck release waited "
+          "%d ms, want at least 10000", (int)(g_delay_units / milliseconds(1)));
+
+    /* the failed probe */
+    u64 leak;
+    boolean pr = probe_refused(GVE_ADMINQ_DESCRIBE_DEVICE,
+                               GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT, 7,
+                               &leak);
+    CHECK(!pr && g_adminq_pfn_last == 0 && leak == 0,
+          "the failed probe released the admin queue after 7 held reads "
+          "(probe %d, pfn 0x%x, %d blocks left)", (int)pr, g_adminq_pfn_last,
+          (int)leak);
+    CHECK(g_delays == 7 && g_delay_units >= milliseconds(120),
+          "the failed probe waited %d polls, %d ms", g_delays,
+          (int)(g_delay_units / milliseconds(1)));
+
+    /* the failed setup */
+    gve b = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    u64 live0 = g_contig_live - 1;      /* the admin queue page */
+    g_status_op = GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES;
+    g_status_val = GVE_ADMINQ_COMMAND_ERROR_FAILED_PRECONDITION;
+    g_pfn_hold = 7;
+    g_delays = 0;
+    g_delay_units = 0;
+    boolean ok = apply((netif_dev_setup)&b->ndev.setup, (tuple)0);
+    reset_knobs_clear();
+    CHECK(!ok && b->adminq == NULL && g_adminq_pfn_last == 0 &&
+          g_contig_live == live0, "the failed setup released the admin queue "
+          "after 7 held reads (ok %d, pfn 0x%x)", (int)ok, g_adminq_pfn_last);
+    CHECK(g_delays == 7 && g_delay_units >= milliseconds(120),
+          "the failed setup waited %d polls, %d ms", g_delays,
+          (int)(g_delay_units / milliseconds(1)));
+    total_processors = saved_tp;
+}
+
+/* ---- format x queue-count matrix ---- */
+
+/* bring_up with a chosen number of MSI-X vectors */
+static gve bring_up_msix(u16 opt, int ncpu, int msix)
+{
+    g_desc_nopts = opt ? 1 : 0;
+    g_desc_opts[0] = opt;
+    g_max_tx = g_max_rx = 8;
+    g_msix = msix; g_msix_avail = msix; g_msix_setup_fail_after = -1;
+    msix_state_reset();
+    total_processors = ncpu;
+    g_adminq = NULL; g_probe = 0; g_life_netif = 0;
+    g_cfg_count = 0; g_cfg_irq_dbs = 0;
+    init_gve((kernel_heaps)0);
+    apply(g_probe, (pci_dev)pointer_from_u64(0x42));
+    gve adapter = g_life_netif->state;
+    apply((netif_dev_setup)&adapter->ndev.setup, (tuple)0);
+    return adapter;
+}
+
+/* One packet each way through every queue pair of a freshly built adapter
+ * (the rings start at 0, so the device-side cursors do too). */
+static void matrix_traffic(gve a, sstring what, int round)
+{
+    for (u32 q = 0; q < a->num_queues; q++) {
+        /* TX: the CPU number picks the queue */
+        u64 cnt0 = a->dqo ? a->tx_dqo[q].tx_stats.cnt : a->tx[q].tx_stats.cnt;
+        struct pbuf *p = make_pkt(100);
+        set_cpu(q);
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        set_cpu(0);
+        u64 cnt1 = a->dqo ? a->tx_dqo[q].tx_stats.cnt : a->tx[q].tx_stats.cnt;
+        CHECK(cnt1 == cnt0 + 1, "%s round %d queue %u: the TX packet was "
+              "accepted (count %d -> %d)", what, round, q, (int)cnt0,
+              (int)cnt1);
+        if (a->dqo) {
+            gve_tx_dqo_queue tx = &a->tx_dqo[q];
+            u16 tag = tx->desc[(tx->head - 1) & tx->mask].compl_tag;
+            the_dev.tx_compl = tx->compl;
+            the_dev.tx_compl_mask = tx->mask;
+            the_dev.tx_compl_tail = tx->compl_head;
+            the_dev.tx_compl_gen = tx->expected_gen;
+            dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+            run_cleanup(tx);
+        } else {
+            gqi_dev_tx_complete_all(a, &a->tx[q]);
+            run_tx_gqi_cleanup(&a->tx[q]);
+        }
+        CHECK(p->ref == 1, "%s round %d queue %u: the driver gave its "
+              "reference back after the completion (%d)", what, round, q,
+              p->ref);
+        pbuf_free(p);
+
+        /* RX */
+        int d0 = rx_delivered;
+        if (a->dqo) {
+            gve_rx_dqo_queue rx = &a->rx_dqo[q];
+            rx_buf_cursor[q] = rx_compl_cursor[q] = 0;
+            rx_compl_gen[q] = 1;
+            dqo_dev_rx_complete(rx, 100, true, false);
+            run_rx_service(rx);
+        } else {
+            gve_rx_queue rx = &a->rx[q];
+            gqi_rx_cursor = 0;
+            gqi_dev_in_packet = false;
+            gqi_dev_rx_complete(rx, 100, 0);
+            apply((thunk)&rx->service);
+        }
+        CHECK(rx_delivered == d0 + 1, "%s round %d queue %u: the RX packet "
+              "was delivered", what, round, q);
+    }
+}
+
+/* Scenario 108: every queue format with 1, 2 and 4 queue pairs, with the
+ * MSI-X vectors of a GCP VM (2*nq + 1: 3, 5, 9): setup, traffic in both
+ * directions on every pair, a forced reset, traffic again, then the whole
+ * teardown with nothing left behind (contiguous blocks, pbufs).  The device
+ * is asked for exactly 2*nq interrupt doorbells, at setup and after the
+ * reset.  Last, DQO-QPL with 2048-entry rings: its page lists are single
+ * blocks, so on the 2 MiB contiguous heap the rings are halved to 1024. */
+static void scenario_format_queue_matrix(void)
+{
+    rprintf("scenario_format_queue_matrix\n");
+    static const int nqs[] = { 1, 2, 4 };
+    int saved_tp = total_processors;
+    for (unsigned f = 0; f < N_FORMATS; f++) {
+        sstring fmt = f == 0 ? ss("GQI-QPL") : f == 1 ? ss("GQI-RDA") :
+                      f == 2 ? ss("DQO-RDA") : ss("DQO-QPL");
+        for (unsigned i = 0; i < sizeof(nqs) / sizeof(nqs[0]); i++) {
+            int nq = nqs[i];
+            u64 live0 = g_contig_live;
+            int pbufs0 = pbufs_live;
+            gve a = bring_up_msix(g_reset_formats[f], nq, 2 * nq + 1);
+            if (!CHECK_RUNNING(a))
+                continue;
+            CHECK((int)a->num_queues == nq, "%s: %d queue pairs, got %d", fmt,
+                  nq, (int)a->num_queues);
+            CHECK(g_cfg_count >= 1 && g_cfg_irq_dbs == (u32)(2 * nq),
+                  "%s nq %d: setup sent %d interrupt doorbells, want %d", fmt,
+                  nq, (int)g_cfg_irq_dbs, 2 * nq);
+            matrix_traffic(a, fmt, 0);
+
+            g_cfg_irq_dbs = 0;
+            gve_trigger_reset(a);
+            CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+                  "%s nq %d: the reset completed", fmt, nq);
+            CHECK((int)a->num_queues == nq, "%s nq %d: %d queue pairs after "
+                  "the reset", fmt, nq, (int)a->num_queues);
+            CHECK(g_cfg_irq_dbs == (u32)(2 * nq), "%s nq %d: the reset sent %d "
+                  "interrupt doorbells, want %d", fmt, nq, (int)g_cfg_irq_dbs,
+                  2 * nq);
+            matrix_traffic(a, fmt, 1);
+
+            /* everything back: queues, device resources, admin queue */
+            gve_teardown_queues(a);
+            gve_free_device_resources(a);
+            boolean rel = gve_adminq_release(a);
+            CHECK(rel, "%s nq %d: the admin queue was released", fmt, nq);
+            CHECK(g_contig_live == live0, "%s nq %d: %d blocks of the "
+                  "contiguous heap left behind", fmt, nq,
+                  (int)(g_contig_live - live0));
+            CHECK(pbufs_live == pbufs0, "%s nq %d: %d pbufs left behind", fmt,
+                  nq, pbufs_live - pbufs0);
+        }
+    }
+
+    /* DQO-QPL, 2048 entries: one 4 MiB block per page list does not exist on
+     * a contiguous heap that serves 2 MiB at most, so the setup halves the
+     * rings (the GQI RX list is chunked, the DQO lists are not). */
+    g_desc_tx_entries = g_desc_rx_entries = 2048;
+    g_contig_rejects = 0;
+    gve big = bring_up_msix(GVE_DEV_OPT_ID_DQO_QPL, 1, 3);
+    desc_model_reset();
+    if (CHECK_RUNNING(big)) {
+        CHECK(g_contig_rejects >= 1, "DQO-QPL 2048: the driver asked for a "
+              "block above 2 MiB and was refused (%d)", (int)g_contig_rejects);
+        CHECK(big->tx_desc_cnt == 1024 && big->rx_desc_cnt == 1024,
+              "DQO-QPL 2048: the rings were halved once, to the 2 MiB block "
+              "(TX %u RX %u)", (u32)big->tx_desc_cnt, (u32)big->rx_desc_cnt);
+        gve_teardown_queues(big);
+    }
+    total_processors = saved_tp;
+}
+
+/* Scenario 109: a timed-out destroy with packets outstanding, two queue pairs,
+ * every format.  Packets in flight on both TX queues and (DQO-RDA) the posted
+ * RX buffers belong to the device until the admin queue is released: not
+ * freed when the device never lets go, freed exactly once after the
+ * acknowledgement, freed before the release by a healthy reset.  The GQI RX
+ * queue has no pbuf to defer (its pbufs are pool entries over the page list,
+ * whose chunks go through the same deferral list: see
+ * scenario_reset_destroy_timeout).  Every deferred block of every ring is
+ * checked as in that scenario. */
+static void scenario_reset_pbufs_formats(void)
+{
+    rprintf("scenario_reset_pbufs_formats\n");
+    int saved_tp = total_processors;
+    for (unsigned f = 0; f < N_FORMATS; f++) {
+        for (int mode = 0; mode < 3; mode++) {   /* healthy, stuck, acked */
+            gve a = bring_up_rec(g_reset_formats[f], 2);
+            u32 nq = a->num_queues;
+            CHECK(nq == 2, "fmt %u: two queue pairs (%u)", f, nq);
+            struct pbuf *p[2] = { NULL, NULL };
+            int rb[2] = { 0, 0 };
+            for (u32 q = 0; q < nq && q < 2; q++) {
+                p[q] = make_pkt(100);
+                set_cpu(q);
+                a->ndev.n.linkoutput(&a->ndev.n, p[q]);
+                set_cpu(0);
+                rb[q] = p[q]->ref;
+            }
+            static struct pbuf *posted[1024];
+            int nposted = 0;
+            if (a->dqo)
+                for (u32 q = 0; q < nq; q++)
+                    for (u32 i = 0; i < a->rx_dqo[q].num_bufs && nposted < 1024;
+                         i++)
+                        if (a->rx_dqo[q].pbufs[i])
+                            posted[nposted++] = a->rx_dqo[q].pbufs[i];
+            int live = pbufs_live;
+            if (mode) {
+                g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_RX_QUEUE;
+                g_pfn_hold = mode == 1 ? -1 : 1;
+                g_pfn0_stomp = true;
+            }
+            reset_logged(a);
+            g_pfn0_stomp = false;
+            int ack = ev_first(EV_PFN_ACK, false, 0);
+            int iz = ev_first(EV_PFN_W, false, 0);
+            CHECK(g_nev < EV_MAX, "the event log did not overflow (%d)", g_nev);
+            reset_knobs_clear();
+            g_adminq_noanswer_op = 0;
+            for (u32 q = 0; q < nq; q++) {
+                int first;
+                int nfree = ev_pbuf_frees(p[q], &first);
+                if (mode == 1)
+                    CHECK(p[q]->ref == rb[q] && nfree == 0, "fmt %u queue %u: "
+                          "a packet the device may still read was freed (ref "
+                          "%d, was %d)", f, q, p[q]->ref, rb[q]);
+                else if (mode == 2)
+                    CHECK(p[q]->ref == 1 && nfree == rb[q] - 1 &&
+                          (rb[q] == 1 || (ack >= 0 && first > ack)),
+                          "fmt %u queue %u: the packet was not freed exactly "
+                          "once after the acknowledgement (ref %d, was %d, "
+                          "frees %d, first %d, ack %d)", f, q, p[q]->ref,
+                          rb[q], nfree, first, ack);
+                else
+                    CHECK(p[q]->ref == 1 && nfree == rb[q] - 1 &&
+                          (rb[q] == 1 || (first >= 0 && first < iz)),
+                          "fmt %u queue %u: a healthy reset gives the "
+                          "driver's reference back before the PFN-0 write "
+                          "(ref %d, was %d, frees %d, first %d)", f, q,
+                          p[q]->ref, rb[q], nfree, first);
+            }
+            if (a->dqo && f == 2) {
+                CHECK(nposted > 0, "fmt %u: RX buffers were posted (%d)", f,
+                      nposted);
+                int bad = 0, fr;
+                for (int i = 0; i < nposted; i++) {
+                    int n = ev_pbuf_frees(posted[i], &fr);
+                    if (mode == 1 ? n != 0 :
+                        mode == 2 ? (n != 1 || fr < ack) :
+                                    (n != 1 || fr < 0 || fr > iz))
+                        bad++;
+                }
+                CHECK(bad == 0, "fmt %u mode %d: %d of %d posted RX buffers "
+                      "were not handled as the release requires", f, mode,
+                      bad, nposted);
+            }
+            if (mode == 1)
+                CHECK(gve_dead(a) && pbufs_live >= live, "fmt %u: dead adapter, "
+                      "no packet freed (live %d, before %d)", f, pbufs_live,
+                      live);
+            else
+                CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+                      "fmt %u mode %d: the reset completed", f, mode);
+            if (mode)
+                check_deferred_blocks(a, (int)f, GVE_ADMINQ_DESTROY_RX_QUEUE,
+                                      mode == 1);
+            CHECK(!a->dma_defer && !a->dma_deferred, "deferral state clean");
+            if (mode != 1)
+                for (u32 q = 0; q < nq; q++)
+                    pbuf_free(p[q]);
+        }
+    }
+    total_processors = saved_tp;
+}
+
+/* Scenario 110: DEVICE_STATUS carries bits the driver does not know (0x4 was
+ * read on real hardware at runtime).  They are ignored everywhere the status
+ * is read: the management interrupt (no reset, no link change), the link
+ * task, the status read at the end of a reset (no chained reset), setup (no
+ * reset).  The known bits keep working next to them. */
+static int pfn_zero_writes(void)
+{
+    int n = 0;
+    for (int i = 0; i < g_nev; i++)
+        if (g_ev[i].type == EV_PFN_W && g_ev[i].val == 0)
+            n++;
+    return n;
+}
+
+static void scenario_status_unknown_bits(void)
+{
+    rprintf("scenario_status_unknown_bits\n");
+    int saved_tp = total_processors;
+    const u32 known = GVE_DEVICE_STATUS_RESET | GVE_DEVICE_STATUS_LINK_STATUS;
+    const u32 vals[] = {
+        0x4, 0x1, 0x8, 0x80000000u, htobe32(1u << 0), htobe32(1u << 3),
+        htobe32(1u << 31), ~known,
+    };
+    for (unsigned i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+        u32 v = vals[i];
+        if (v & known)
+            continue;
+        /* setup with the bits in the register */
+        g_dev_status = v;
+        g_nev = 0;
+        g_ev_on = true;
+        gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+        g_ev_on = false;
+        struct netif *nif = &a->ndev.n;
+        CHECK(pfn_zero_writes() == 0, "value 0x%x: setup reset the device "
+              "for a bit it does not know", v);
+        CHECK(!(nif->flags & NETIF_FLAG_LINK_UP), "value 0x%x: setup took the "
+              "link up for a bit it does not know", v);
+        CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING), "value 0x%x: "
+              "running", v);
+
+        /* management interrupt */
+        g_nev = 0;
+        g_ev_on = true;
+        apply((thunk)&a->mgmt_irq_handler);
+        g_ev_on = false;
+        CHECK(pfn_zero_writes() == 0, "value 0x%x: the management interrupt "
+              "reset the device", v);
+        CHECK(!(nif->flags & NETIF_FLAG_LINK_UP), "value 0x%x: link up from "
+              "an unknown bit", v);
+        g_dev_status = v | GVE_DEVICE_STATUS_LINK_STATUS;
+        apply((thunk)&a->mgmt_irq_handler);
+        CHECK(nif->flags & NETIF_FLAG_LINK_UP, "value 0x%x: the link bit "
+              "next to unknown bits brings the link up", v);
+        g_dev_status = v;
+        apply((thunk)&a->mgmt_irq_handler);
+        CHECK(!(nif->flags & NETIF_FLAG_LINK_UP), "value 0x%x: the link goes "
+              "down with the link bit clear", v);
+
+        /* the status read of a reset */
+        g_dev_status = v;
+        g_nev = 0;
+        g_ev_on = true;
+        gve_trigger_reset(a);
+        g_ev_on = false;
+        CHECK(pfn_zero_writes() == 1, "value 0x%x: %d resets, want 1 (an "
+              "unknown bit asked for another)", v, pfn_zero_writes());
+        CHECK(a->reset_recheck == 0, "value 0x%x: recheck count %d", v,
+              (int)a->reset_recheck);
+        CHECK(!(nif->flags & NETIF_FLAG_LINK_UP), "value 0x%x: the reset "
+              "took the link up for a bit it does not know", v);
+        CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING), "value 0x%x: "
+              "running after the reset", v);
+    }
+    g_dev_status = 0;
+    total_processors = saved_tp;
+}
+
 static boolean same_scenario(const char *a, const char *b)
 {
     while (*a && *a == *b) {
@@ -7449,6 +8230,15 @@ int main(int argc, char **argv)
         S(scenario_reset_status_recheck),
         S(scenario_probe_adminq_alloc_fail),
         S(scenario_watchdog_stopped_dqo),
+        S(scenario_contig_heap_limit),
+        S(scenario_setup_cmd_timeout),
+        S(scenario_reset_refused_teardown),
+        S(scenario_refused_probe_configure),
+        S(scenario_setup_refused_after_register),
+        S(scenario_adminq_release_slow),
+        S(scenario_format_queue_matrix),
+        S(scenario_reset_pbufs_formats),
+        S(scenario_status_unknown_bits),
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),
         S(scenario_conc_rx),
