@@ -141,6 +141,17 @@ N87 the management interrupt resets the device for any status bit|gve_main.c|/^c
 N88 the link task takes the link up for any status bit|gve_main.c|/^closure_func_basic(thunk, void, gve_link_task)/,/^}/s/if (status \& GVE_DEVICE_STATUS_LINK_STATUS)/if (status)/|scenario_status_unknown_bits
 N89 the end of a reset asks for another reset for any status bit|gve_main.c|s/^    if (pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&$/    if (pci_bar_read_4(\&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&\&/|scenario_status_unknown_bits
 N90 the link read of a reset takes the link up for any status bit|gve_main.c|/^closure_func_basic(thunk, void, gve_reset)/,/^}/s/if (status \& GVE_DEVICE_STATUS_LINK_STATUS)/if (status)/|scenario_status_unknown_bits
+N91 DQO TX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_destroy_tx_queue_dqo(/,/^}/s/gve_destroy_qpl_later(/gve_destroy_qpl(/|scenario_teardown_order
+N92 DQO RX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_destroy_rx_queue_dqo(/,/^}/s/gve_destroy_qpl_later(/gve_destroy_qpl(/|scenario_teardown_order
+N93 GQI TX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_destroy_tx_queue(/,/^}/s/gve_destroy_qpl_later(/gve_destroy_qpl(/|scenario_teardown_order
+N94 GQI RX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_destroy_rx_queue(/,/^}/s/^            gve_qpl_unregister_later(adapter, nq + index, NULL, 0,$/            gve_unregister_qpl(adapter, nq + index); gve_qpl_unregister_later(adapter, nq + index, NULL, 0,/|scenario_teardown_order
+N95 DQO setup rollback does not unregister the recorded page lists|gve_adminq.c|/^static boolean gve_try_setup_queues/,/^}/s/^        gve_qpl_unregister_all(adapter);$/        (void)0;/|scenario_teardown_order
+N96 GQI setup rollback does not unregister the recorded page lists|gve_adminq.c|/^static boolean gve_try_setup_queues/,/^}/s/^    gve_qpl_unregister_all(adapter);$/    (void)0;/|scenario_teardown_order
+N97 DQO teardown does not unregister the recorded page lists|gve_adminq.c|/^void gve_teardown_queues/,/} else {/s/^        gve_qpl_unregister_all(adapter);$/        (void)0;/|scenario_teardown_order
+N98 GQI teardown does not unregister the recorded page lists|gve_adminq.c|/^void gve_teardown_queues/,/^}/{/} else {/,/^}/s/^        gve_qpl_unregister_all(adapter);$/        (void)0;/}|scenario_teardown_order
+N99 CONFIGURE_RSS is not retried with the key only|gve_adminq.c|s/if (!success \&\& adapter->adminq_running \&\& adapter->num_queues > 2 \&\&/if (0 \&\& adapter->adminq_running \&\& adapter->num_queues > 2 \&\&/|scenario_rss_c4_fallback
+N100 CONFIGURE_RSS is retried also after a timeout|gve_adminq.c|s/if (!success \&\& adapter->adminq_running \&\& adapter->num_queues > 2 \&\&/if (!success \&\& adapter->num_queues > 2 \&\&/;;s/be32toh(cmd->status) == (u32)GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT) {/1) {/|scenario_rss_c4_fallback
+N101 CONFIGURE_RSS is retried for any refusal status|gve_adminq.c|s/be32toh(cmd->status) == (u32)GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT) {/1) {/|scenario_rss_c4_fallback
 "
 
 # Second pass: scenarios that exist only in the concurrency build
