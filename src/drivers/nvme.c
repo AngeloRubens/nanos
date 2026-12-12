@@ -230,6 +230,11 @@ closure_func_basic(timer_handler, void, c4_hb_fn, u64 expiry, u64 overruns)
             n->acq.head, n->acq.phase, n->acq.ring[n->acq.head].dw3, n->asq.tail, n->asq.head,
             n->iocq.ring ? n->iocq.head : -1, n->iocq.ring ? n->iocq.phase : -1,
             pci_bar_read_4(&n->bar, NVME_CSTS));
+    if (n->iocq.ring)
+        rprintf("C4: hb io iosq tail %d head %d iocq cqe3 0x%x pend_empty %d done_empty %d free_cmds_empty %d msixctl 0x%x\n",
+                n->iosq.tail, n->iosq.head, n->iocq.ring[n->iocq.head].dw3, list_empty(&n->pending_reqs),
+                list_empty(&n->done_reqs), list_empty(&n->free_cmds),
+                pci_cfgread(n->d, pci_find_cap(n->d, PCIY_MSIX) + 2, 2));
 }
 
 static boolean nvme_init_sq(nvme n, nvme_sq sq, int order)
