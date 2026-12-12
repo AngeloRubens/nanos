@@ -1,5 +1,8 @@
 name: build gVNIC HTTP payload server
 on:
+  push:
+    branches:
+      - 'gve-hwhttp'
   workflow_dispatch:
 jobs:
   build:
