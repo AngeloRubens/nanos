@@ -112,6 +112,7 @@
 static u64 c4_aq_irq, c4_io_irq, c4_hb_n;
 static struct timer c4_hb_timer;
 static void *c4_nvme;
+static u32 c4_inflight;
 static u64 c4_sub_prp1[160], c4_sub_prp2[160];
 static u32 c4_sub_cid[160], c4_sub_nlb[160], c4_nsub, c4_done[160], c4_ndone;
 #ifdef NVME_DEBUG
@@ -232,6 +233,14 @@ closure_func_basic(timer_handler, void, c4_hb_fn, u64 expiry, u64 overruns)
             n->acq.head, n->acq.phase, n->acq.ring[n->acq.head].dw3, n->asq.tail, n->asq.head,
             n->iocq.ring ? n->iocq.head : -1, n->iocq.ring ? n->iocq.phase : -1,
             pci_bar_read_4(&n->bar, NVME_CSTS));
+    if (c4_hb_n == 3 && n->iocq.ring) {
+        rprintf("C4: hb re-ring CQ doorbell head %d\n", n->iocq.head);
+        nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
+    }
+    if (c4_hb_n == 5 && n->iocq.ring) {
+        rprintf("C4: hb re-ring SQ doorbell tail %d\n", n->iosq.tail);
+        nvme_sq_doorbell(n, NVME_IOQ_IDX, &n->iosq);
+    }
     if (c4_hb_n == 2 && n->iocq.ring) {
         rprintf("C4: iocq ring phys 0x%lx iosq ring phys 0x%lx acq 0x%lx asq 0x%lx\n", physical_from_virtual(n->iocq.ring),
                 physical_from_virtual(n->iosq.ring), physical_from_virtual(n->acq.ring), physical_from_virtual(n->asq.ring));
@@ -374,6 +383,10 @@ static void nvme_service_pending(nvme n, boolean allocate)
     boolean new_reqs = false;
     list l;
     while ((l = list_get_next(&n->pending_reqs))) {
+#ifdef C4_QD16
+        if (c4_inflight >= 16)
+            break;
+#endif
         nvme_iocmd cmd = nvme_get_iocmd(n, allocate);
         if (cmd == INVALID_ADDRESS)
             break;
@@ -412,12 +425,17 @@ static void nvme_service_pending(nvme n, boolean allocate)
             c4_nsub++;
         }
         cmd->req = req;
+        c4_inflight++;
         req->pending_cmds++;
         req->blocks.start += nlb;
         new_reqs = true;
     }
-    if (new_reqs)
+    if (new_reqs) {
+#ifdef C4_DELAY
+        kernel_delay(milliseconds(3));
+#endif
         nvme_sq_doorbell(n, NVME_IOQ_IDX, &n->iosq);
+    }
 }
 
 define_closure_function(3, 3, void, nvme_io,
@@ -427,6 +445,14 @@ define_closure_function(3, 3, void, nvme_io,
     nvme n = bound(n);
     u32 namespace = bound(namespace);
     boolean write = bound(write);
+#ifdef C4_PRETOUCH
+    for (u64 o = 0; o < range_span(blocks) * SECTOR_SIZE; o += PAGESIZE) {
+        volatile u8 *tp = (volatile u8 *)buf + o;
+        *tp = *tp;
+    }
+    volatile u8 *tl = (volatile u8 *)buf + range_span(blocks) * SECTOR_SIZE - 1;
+    *tl = *tl;
+#endif
     nvme_debug("[%d] %c %R", namespace, write ? 'w' : 'r', blocks);
     nvme_ioreq req = nvme_get_ioreq(n);
     if (req == INVALID_ADDRESS) {
@@ -457,6 +483,7 @@ closure_func_basic(thunk, void, nvme_io_irq)
     struct nvme_cqe *cqe;
     while ((cqe = nvme_get_cqe(&n->iocq))) {
         n->iosq.head = NVME_SQ_HEAD(cqe->dw2);
+        c4_inflight--;
         nvme_iocmd cmd = vector_get(n->cmds, NVME_CMD_ID(cqe->dw3));
         if (c4_ndone < 160)
             c4_done[c4_ndone++] = (NVME_STATUS_CODE(cqe->dw3) << 16) | NVME_CMD_ID(cqe->dw3);
