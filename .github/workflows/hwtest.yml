@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        variant: [m, i, n, in]
+        variant: [m, x, y, i, n]
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -18,10 +18,14 @@ jobs:
       - name: Variant flags
         run: |
           case "${{ matrix.variant }}" in
-            *i*) sed -i 's#^//\#define INIT_DEBUG#\#define INIT_DEBUG#' src/kernel/init.c ;;
+            i) sed -i 's#^//\#define INIT_DEBUG#\#define INIT_DEBUG#' src/kernel/init.c ;;
           esac
           case "${{ matrix.variant }}" in
-            *n*) sed -i 's#^//\#define NVME_DEBUG#\#define NVME_DEBUG#' src/drivers/nvme.c ;;
+            n) sed -i 's#^//\#define NVME_DEBUG#\#define NVME_DEBUG#' src/drivers/nvme.c ;;
+          esac
+          case "${{ matrix.variant }}" in
+            x) sed -i '1i #define C4_NOGVE 1' src/gcp/gve/gve_main.c ;;
+            y) sed -i '1i #define C4_GVE_REL 1' src/gcp/gve/gve_main.c ;;
           esac
           grep -n "^#define INIT_DEBUG\|^#define NVME_DEBUG" src/kernel/init.c src/drivers/nvme.c || true
       - name: Build kernel

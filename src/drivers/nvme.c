@@ -232,6 +232,12 @@ closure_func_basic(timer_handler, void, c4_hb_fn, u64 expiry, u64 overruns)
             n->acq.head, n->acq.phase, n->acq.ring[n->acq.head].dw3, n->asq.tail, n->asq.head,
             n->iocq.ring ? n->iocq.head : -1, n->iocq.ring ? n->iocq.phase : -1,
             pci_bar_read_4(&n->bar, NVME_CSTS));
+    if (c4_hb_n == 2 && n->iocq.ring) {
+        rprintf("C4: iocq ring phys 0x%lx iosq ring phys 0x%lx acq 0x%lx asq 0x%lx\n", physical_from_virtual(n->iocq.ring),
+                physical_from_virtual(n->iosq.ring), physical_from_virtual(n->acq.ring), physical_from_virtual(n->asq.ring));
+        for (u32 k = 20; k < 32; k++)
+            rprintf("C4: cqe %d dw0 0x%x dw2 0x%x dw3 0x%x\n", k, n->iocq.ring[k].dw0, n->iocq.ring[k].dw2, n->iocq.ring[k].dw3);
+    }
     if (c4_hb_n == 2) {
         for (u32 k = 0; k < c4_nsub; k++)
             rprintf("C4: sub %d cid %d prp1 0x%lx prp2 0x%lx nlb %d\n", k, c4_sub_cid[k], c4_sub_prp1[k], c4_sub_prp2[k], c4_sub_nlb[k]);
