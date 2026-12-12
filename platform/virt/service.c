@@ -336,7 +336,9 @@ static void init_setup_stack(void)
     if (boot_params.mem_map.map)
         ueft_rt_init_virt();
     kaslr();
-    kaslr_fixup_rtc();  /* needed because the RTC is initialized before KASLR */
+    serial_putchar('D');
+    kaslr_fixup_rtc();
+    serial_putchar('E');  /* needed because the RTC is initialized before KASLR */
     init_debug("in init_setup_stack, calling init_kernel_heaps\n");
     init_kernel_heaps();
     init_debug("allocating stack\n");

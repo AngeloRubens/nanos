@@ -101,7 +101,23 @@ void kaslr(void)
     early_debug_u64(kern_offset);
     early_debug("\n");
 #endif
+    early_debug("N4A kaslr kas.start ");
+    early_debug_u64(kas.start);
+    early_debug(" kas.end ");
+    early_debug_u64(kas.end);
+    early_debug(" kbase ");
+    early_debug_u64(kbase);
+    early_debug(" kern_offset ");
+    early_debug_u64(kern_offset);
+    early_debug(" START ");
+    early_debug_u64(u64_from_pointer(&START));
+    early_debug(" END ");
+    early_debug_u64(u64_from_pointer(&END));
+    early_debug("\n");
     u64 kphys = physical_from_virtual(&START);
+    early_debug("N4A kphys ");
+    early_debug_u64(kphys);
+    early_debug("\n");
     pageflags flags = pageflags_memory();
     u64 text_len = &text_end - &START;
     map(kbase, kphys, text_len, pageflags_exec(flags));
@@ -114,9 +130,12 @@ void kaslr(void)
     /* the BSS may not be physically contiguous to the initialized data */
     kphys = physical_from_virtual(initdata_end);
     map(kbase + (initdata_end - &START), kphys, &END - initdata_end, pageflags_writable(flags));
+    serial_putchar('A');
     jump_to_offset(kern_offset - phys_offset);
+    serial_putchar('B');
     extern void *_DYNAMIC, *_DYNSYM;
     elf_dyn_relocate(phys_offset, kern_offset, (Elf64_Dyn *)&_DYNAMIC, (Elf64_Sym *)&_DYNSYM);
+    serial_putchar('C');
     kas_kern_offset = kern_offset;
     return_offset(kern_offset - phys_offset);
 }
