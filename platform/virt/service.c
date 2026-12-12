@@ -281,9 +281,31 @@ static void ueft_rt_init_virt(void)
         }
     }
     efi_set_virtual_address_map svam = boot_params.efi_rt_svc->set_virtual_address_map;
+    init_debug("N4A before svam, rt_svc ");
+    init_debug_u64(u64_from_pointer(boot_params.efi_rt_svc));
+    init_debug(" svam ");
+    init_debug_u64(u64_from_pointer(svam));
+    init_debug(" map ");
+    init_debug_u64(u64_from_pointer(mem_map->map));
+    init_debug("\n");
+    {
+        u64 vbar, sctlr, tcr, ttbr0, ttbr1;
+        asm volatile ("mrs %0, VBAR_EL1" : "=r"(vbar));
+        asm volatile ("mrs %0, SCTLR_EL1" : "=r"(sctlr));
+        asm volatile ("mrs %0, TCR_EL1" : "=r"(tcr));
+        asm volatile ("mrs %0, TTBR0_EL1" : "=r"(ttbr0));
+        asm volatile ("mrs %0, TTBR1_EL1" : "=r"(ttbr1));
+        init_debug("N4A vbar "); init_debug_u64(vbar);
+        init_debug(" sctlr "); init_debug_u64(sctlr);
+        init_debug(" tcr "); init_debug_u64(tcr);
+        init_debug(" ttbr0 "); init_debug_u64(ttbr0);
+        init_debug(" ttbr1 "); init_debug_u64(ttbr1);
+        init_debug("\n");
+    }
     assert(svam(mem_map->map_size, mem_map->desc_size, mem_map->desc_version, mem_map->map) ==
            EFI_SUCCESS);
 
+    init_debug("N4A after svam\n");
     /* From now on, runtime services will only use virtual addresses: unmap physical addresses. */
     for (int i = 0; i < num_desc; i++) {
         efi_memory_desc d = mem_map->map + i * mem_map->desc_size;
@@ -293,6 +315,7 @@ static void ueft_rt_init_virt(void)
         }
     }
     boot_params.efi_rt_svc = (void *)boot_params.efi_rt_svc + rt_svc_offset;
+    init_debug("N4A rt init done\n");
 }
 
 static void __attribute__((noinline)) init_service_new_stack(void)
