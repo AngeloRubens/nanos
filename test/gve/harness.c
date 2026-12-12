@@ -5412,6 +5412,11 @@ static void scenario_dqo_qpl_sizing(void)
     gve c = bring_up(GVE_DEV_OPT_ID_DQO_QPL, 1);
     desc_model_reset();
     CHECK(g_reg_pages_peak <= 100, "asymmetric rings exceeded the page limit");
+    /* only the ring that has to shrink does: TX stays at its minimum, RX is
+     * halved once (32 + 64 pages fit 100) */
+    CHECK(c->tx_desc_cnt == GVE_MIN_RING_SIZE && c->rx_desc_cnt == 128,
+          "asymmetric rings: TX %d (want %d), RX %d (want 128)",
+          (int)c->tx_desc_cnt, GVE_MIN_RING_SIZE, (int)c->rx_desc_cnt);
     if (CHECK_RUNNING(c))
         gve_teardown_queues(c);
     qpl_model_reset();
@@ -7861,11 +7866,16 @@ static void scenario_format_queue_matrix(void)
     for (unsigned f = 0; f < N_FORMATS; f++) {
         sstring fmt = f == 0 ? ss("GQI-QPL") : f == 1 ? ss("GQI-RDA") :
                       f == 2 ? ss("DQO-RDA") : ss("DQO-QPL");
-        for (unsigned i = 0; i < sizeof(nqs) / sizeof(nqs[0]); i++) {
-            int nq = nqs[i];
+        for (unsigned i = 0; i < 2 * sizeof(nqs) / sizeof(nqs[0]); i++) {
+            int nq = nqs[i % 3];
+            /* the vectors of a VM with exactly 2*nq + 1, and of a larger one
+             * (9) that offers more than the queues use */
+            int msix = i < 3 ? 2 * nq + 1 : 9;
+            if (i >= 3 && msix == 2 * nq + 1)
+                continue;
             u64 live0 = g_contig_live;
             int pbufs0 = pbufs_live;
-            gve a = bring_up_msix(g_reset_formats[f], nq, 2 * nq + 1);
+            gve a = bring_up_msix(g_reset_formats[f], nq, msix);
             if (!CHECK_RUNNING(a))
                 continue;
             CHECK((int)a->num_queues == nq, "%s: %d queue pairs, got %d", fmt,
