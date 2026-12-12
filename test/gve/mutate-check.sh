@@ -105,6 +105,12 @@ N51 pbuf array not given back when the deferral node cannot be allocated|gve_adm
 N52 packets are always deferred, also by a healthy reset|gve_adminq.c|s/if (gve_dma_deferring(adapter))$/if (1)/|scenario_reset_rx_pbufs_leak,scenario_reset_tx_pbufs_leak
 N53 the management block is counted in num_irq_dbs|gve_adminq.c|s/htobe32(GVE_IRQ_DB_MGMT(nq));/htobe32(GVE_IRQ_DB_COUNT(nq));/|scenario_cfg_irq_db_count
 N54 num_irq_dbs is the MSI-X vector count minus one, not the notify blocks in use|gve_adminq.c|s/htobe32(GVE_IRQ_DB_MGMT(nq));/htobe32(pci_get_msix_count(adapter->pdev) - 1);/|scenario_cfg_irq_db_count
+N55 the GQI RX page list is one 4 MiB block again, not 2 MiB chunks|gve_priv.h|s/#define GVE_QPL_CHUNK_BYTES     (2u << 20)/#define GVE_QPL_CHUNK_BYTES     (64u << 20)/|scenario_gqi_qpl_big_rings
+N56 every RX page is looked up in the first chunk|gve_priv.h|s/return (u8 \*)rx->qpl_chunks\[idx \/ GVE_QPL_CHUNK_PAGES\] +/return (u8 *)rx->qpl_chunks[0] +/|scenario_gqi_qpl_big_rings
+N57 setup retries with halved rings after a device status error|gve_adminq.c|s/^        if (adapter->setup_dev_err)$/        if (0 \&\& adapter->setup_dev_err)/|scenario_setup_dev_status_error
+N58 the device status mark is not cleared at the start of an attempt|gve_adminq.c|s/^    adapter->setup_dev_err = false;$/    (void)0;/|scenario_setup_dev_status_error
+N59 the last RX page chunk is not given back|gve_adminq.c|/^static void gve_qpl_chunks_free/,/^}/s/c < n; c++/c + 1 < n; c++/|scenario_gqi_qpl_big_rings,scenario_setup_dev_status_error
+N60 the device status is not recorded by the setup commands|gve_adminq.c|s/^        adapter->setup_dev_err = true;$/        (void)0;/|scenario_setup_dev_status_error
 "
 
 T=${MUTANT_TIMEOUT:-120}

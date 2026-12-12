@@ -5,9 +5,10 @@
  *     the device — no memcpy per packet.
  *     Checksums are computed in software by lwIP (no HW offload), same
  *     model as the ENA driver.
- * RX: QPL mode uses a pre-registered page pool; RDA mode uses a
- *     directly allocated contiguous buffer with physical addresses.
- *     Both modes are unified via rda_base_phys (0 for QPL).
+ * RX: QPL mode uses a pre-registered page pool; RDA mode uses directly
+ *     allocated buffers with physical addresses.  Both keep the pages in
+ *     chunks (gve_rx_page); the data ring holds an offset into the page
+ *     list in QPL mode and the physical address of the buffer in RDA mode.
  * DQO: handled separately in gve_dqo.c.
  */
 
@@ -314,7 +315,7 @@ void gve_rx_fill(gve_rx_queue rx)
     for (slot_count = 0;
          (rx->head - rx->tail < adapter->rx_desc_cnt) && rx->qpl_available;
          rx->head++, slot_count++, rx->qpl_available--) {
-        u64 offset = rx->qpl_head * PAGESIZE;
+        u64 half = 0;
         if (rx->pbufs[rx->qpl_head].ref > 1) {
             /* Buffer still held by lwIP: we cannot hand the full page
              * back to the device for a new packet.  If the ring is
@@ -327,9 +328,11 @@ void gve_rx_fill(gve_rx_queue rx)
             if (rx->tail + adapter->rx_desc_cnt - rx->head <
                     (rx->mask + 1) / 4)
                 break;
-            offset += PAGESIZE / 2;
+            half = PAGESIZE / 2;
         }
-        rx->data[rx->head & rx->mask] = htobe64(rx->rda_base_phys + offset);
+        rx->data[rx->head & rx->mask] = htobe64(rx->rda ?
+            physical_from_virtual(gve_rx_page(rx, rx->qpl_head)) + half :
+            (u64)rx->qpl_head * PAGESIZE + half);
         if (++rx->qpl_head == rx->qpl_count)
             rx->qpl_head = 0;
     }
@@ -418,9 +421,16 @@ closure_func_basic(thunk, void, gve_rx_service)
             u32 qpl_index = rx->qpl_head + rx->qpl_available;
             if (qpl_index >= rx->qpl_count)
                 qpl_index -= rx->qpl_count;
-            u64 qpl_offset = be64toh(rx->data[rx->tail & rx->mask]) -
-                             rx->rda_base_phys;
-            void *payload = rx->qpl_base + qpl_offset + pad;
+            /* The buffer is in page qpl_index (the ring is used in order);
+             * qpl_offset is its offset in the page list: the data ring entry
+             * in QPL mode, the distance from that page in RDA mode. */
+            u64 data_addr = be64toh(rx->data[rx->tail & rx->mask]);
+            u64 qpl_offset = rx->rda ?
+                (u64)qpl_index * PAGESIZE + (data_addr -
+                    physical_from_virtual(gve_rx_page(rx, qpl_index))) :
+                data_addr;
+            void *payload = (u8 *)gve_rx_page(rx, qpl_offset / PAGESIZE) +
+                            qpl_offset % PAGESIZE + pad;
             u16 frag_len = length - pad;
 
             if (first && !cont) {
