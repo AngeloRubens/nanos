@@ -220,6 +220,8 @@ typedef struct nvme_iocmd {
     nvme_ioreq req;
 } *nvme_iocmd;
 
+static inline void nvme_cq_doorbell(struct nvme *n, int q_idx, nvme_cq q);
+static inline void nvme_sq_doorbell(struct nvme *n, int q_idx, nvme_sq q);
 closure_func_basic(timer_handler, void, c4_hb_fn, u64 expiry, u64 overruns)
 {
     if (overruns == timer_disabled)
