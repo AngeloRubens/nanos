@@ -73,6 +73,7 @@ typedef struct sched_task {
     thunk t;
     bitmap affinity;
     timestamp runtime;
+    u64 enq_ns;     /* benchmark diagnostics: when the task became ready */
 } *sched_task;
 
 extern vector cpuinfos;

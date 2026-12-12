@@ -16,6 +16,12 @@ static const sstring state_strings_backing[] = {
 };
 
 const sstring * const state_strings = state_strings_backing;
+
+/* Temporary benchmark diagnostics, never to be merged: time a thread waits ready before it runs. */
+static struct {
+    u64 n, sum_ns, max_ns, last, h[8];
+} schdiag;
+
 BSS_RO_AFTER_INIT static int wakeup_vector;
 BSS_RO_AFTER_INIT int shutdown_vector;
 u32 shutting_down = 0;
@@ -272,6 +278,30 @@ NOTRACE void __attribute__((noreturn)) runloop_internal(void)
                 ci->last_timer_update = timeout;
                 set_platform_timer(timeout - here);
             }
+            if (t->enq_ns) {
+                u64 tn = nsec_from_timestamp(now(CLOCK_ID_MONOTONIC_RAW));
+                u64 w = tn - t->enq_ns;
+                t->enq_ns = 0;
+                int b = 0;     /* <100us <1ms <10ms <50ms <100ms <500ms <1s else */
+                if (w >= 100000) b = 1;
+                if (w >= 1000000) b = 2;
+                if (w >= 10000000) b = 3;
+                if (w >= 50000000) b = 4;
+                if (w >= 100000000) b = 5;
+                if (w >= 500000000) b = 6;
+                if (w >= 1000000000) b = 7;
+                schdiag.n++;
+                schdiag.sum_ns += w;
+                if (w > schdiag.max_ns)
+                    schdiag.max_ns = w;
+                schdiag.h[b]++;
+                if (self == 0 && tn - schdiag.last >= 1000000000ull) {
+                    schdiag.last = tn;
+                    rprintf("SCHDIAG n %ld sumus %ld maxus %ld h %ld %ld %ld %ld %ld %ld %ld %ld\n", schdiag.n,
+                            schdiag.sum_ns / 1000, schdiag.max_ns / 1000, schdiag.h[0], schdiag.h[1],
+                            schdiag.h[2], schdiag.h[3], schdiag.h[4], schdiag.h[5], schdiag.h[6], schdiag.h[7]);
+                }
+            }
             apply(t->t);
         }
     }
@@ -343,6 +373,8 @@ void sched_enqueue(sched_queue sq, sched_task task)
     spin_lock(&sq->lock);
     sched_debug("sq %p, enqueuing task %p, runtime %T\n", sq, task, task->runtime);
     task->runtime += sq->min_runtime;
+    if (!task->enq_ns)
+        task->enq_ns = nsec_from_timestamp(now(CLOCK_ID_MONOTONIC_RAW)) | 1;
     pqueue_insert(sq->q, task);
     spin_unlock(&sq->lock);
 }
