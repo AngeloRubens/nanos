@@ -1,0 +1,24 @@
+name: NVMe candidate software suite
+on:
+  push:
+    branches:
+      - ci/nvme-suite
+  workflow_dispatch:
+jobs:
+  test-noaccel:
+    name: Upstream no-acceleration test suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the NVMe candidate source
+        uses: actions/checkout@v4
+        with:
+          ref: eb8c1fbcbe17287acfd064efd9faa3ea2c458aa2
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ent ruby
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+      - name: Run upstream test suite without hardware acceleration
+        run: make test-noaccel
