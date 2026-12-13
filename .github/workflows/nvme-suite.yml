@@ -20,5 +20,12 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
+      - name: Install ops CLI
+        run: |
+          mkdir -p "$HOME/.ops/bin"
+          curl --fail --location --silent --show-error https://storage.googleapis.com/cli/linux/ops -o "$HOME/.ops/bin/ops"
+          chmod +x "$HOME/.ops/bin/ops"
+          echo "$HOME/.ops/bin" >> "$GITHUB_PATH"
+          "$HOME/.ops/bin/ops" version
       - name: Run upstream test suite without hardware acceleration
         run: make test-noaccel
