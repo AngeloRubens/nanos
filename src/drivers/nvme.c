@@ -183,6 +183,7 @@ typedef struct nvme {
     int ioq_order;     /* I/O queue size */
     struct nvme_sq iosq;    /* I/O submission queue */
     struct nvme_cq iocq;    /* I/O completion queue */
+    boolean defer_cq_head;
     /* Commands are submitted in waves.  After consuming a completion, wait
      * for the rest of the wave before returning CQ slots to the controller. */
     u32 io_inflight;
@@ -336,7 +337,7 @@ static nvme_iocmd nvme_get_iocmd(nvme n, boolean allocate)
 /* Called with the lock held. */
 static void nvme_service_pending(nvme n, boolean allocate)
 {
-    if (n->io_unacked)
+    if (n->defer_cq_head && n->io_unacked)
         return;
     boolean new_reqs = false;
     list l;
@@ -433,10 +434,14 @@ closure_func_basic(thunk, void, nvme_io_irq)
         if (req_complete)
             list_push_back(&n->done_reqs, &req->l);
     }
-    n->io_unacked += consumed;
-    if (n->io_unacked && !n->io_inflight) {
+    if (n->defer_cq_head) {
+        n->io_unacked += consumed;
+    }
+    if (n->defer_cq_head && n->io_unacked && !n->io_inflight) {
         nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
         n->io_unacked = 0;
+    } else if (!n->defer_cq_head) {
+        nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
     }
     nvme_service_pending(n, false);
     if (done_empty && !list_empty(&n->done_reqs))
@@ -810,6 +815,10 @@ closure_function(3, 1, boolean, nvme_probe,
         return false;
     n->general = general;
     n->contiguous = bound(contiguous);
+    n->d = d;
+    n->defer_cq_head = (pci_get_vendor(d) == 0x1ae0) && (pci_get_device(d) == 0x001f);
+    /* This GCE C4 Hyperdisk NVMe ID was observed to stall during CQ updates
+     * in a completion burst; defer acknowledgments for this device only. */
     if (!nvme_init_sq(n, &n->asq, NVME_ASQ_ORDER))
         goto free_nvme;
     if (!nvme_init_cq(n, &n->acq, NVME_ACQ_ORDER))
@@ -862,7 +871,6 @@ closure_function(3, 1, boolean, nvme_probe,
             goto free_cmds;
         }
     }
-    n->d = d;
     pci_enable_msix(d);
     if (pci_setup_msix(d, NVME_AQ_MSIX, init_closure_func(&n->admin_irq, thunk, nvme_admin_irq),
                        ss("nvme admin")) == INVALID_PHYSICAL) {
