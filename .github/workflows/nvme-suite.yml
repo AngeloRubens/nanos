@@ -13,7 +13,7 @@ jobs:
       - name: Check out the exact NVMe candidate
         uses: actions/checkout@v4
         with:
-          ref: 05e9e9e072a6a5743b27b299a944c2dfaf667eed
+          ref: 7311d6bb7c7f06c3a765d65134a9b89a07eb7ee1
       - name: Install build and QEMU tools
         run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86
       - name: Build a Nanos vsyscall root disk
@@ -123,7 +123,7 @@ jobs:
       - name: Check out the exact NVMe candidate
         uses: actions/checkout@v4
         with:
-          ref: 05e9e9e072a6a5743b27b299a944c2dfaf667eed
+          ref: 7311d6bb7c7f06c3a765d65134a9b89a07eb7ee1
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ent ruby
       - name: Set up Go
