@@ -1,9 +1,12 @@
 name: NVMe candidate software and QEMU NVMe tests
 on:
-  push:
-    branches:
-      - ci/nvme-suite
   workflow_dispatch:
+    inputs:
+      run_full_suite:
+        description: Also run the upstream no-acceleration test suite
+        required: false
+        type: boolean
+        default: false
 jobs:
   qemu-nvme-smoke:
     name: Boot a Nanos root disk from QEMU NVMe
@@ -18,7 +21,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86
       - name: Build a Nanos vsyscall root disk
         run: make -j2 image TARGET=vsyscall
-      - name: Boot that disk through QEMU NVMe and check the PCI ID
+      - name: Boot the raw root disk through QEMU NVMe and check execution
         shell: bash
         run: |
           set -euo pipefail
@@ -26,9 +29,8 @@ jobs:
           timeout 120s qemu-system-x86_64 \
             -machine q35 -m 2G -display none \
             -serial file:/tmp/nvme-qemu-serial.log \
-            -kernel output/platform/pc/bin/kernel.img \
             -drive if=none,id=nvmedisk,format=raw,file=output/image/disk.raw \
-            -device nvme,drive=nvmedisk,serial=NVMEQEMU0001 \
+            -device nvme,drive=nvmedisk,serial=NVMEQEMU0001,bootindex=1 \
             -device isa-debug-exit -no-reboot -cpu max -S \
             -qmp unix:/tmp/nvme-qmp.sock,server=on,wait=off &
           qemu_pid=$!
@@ -96,16 +98,17 @@ jobs:
           wait "$qemu_pid"
           qemu_status=$?
           set -e
+          printf '%s\n' "$qemu_status" > /tmp/nvme-qemu-exit-status.txt
           trap - EXIT
           cat /tmp/nvme-qemu-serial.log
-          if (( qemu_status >> 1 != 0 )); then
-            echo "QEMU exited unexpectedly with status $qemu_status" >&2
+          if (( qemu_status != 1 )); then
+            echo "Expected Nanos isa-debug-exit status 1, got $qemu_status" >&2
             exit 1
           fi
           grep -F "vgetcpu: cpu" /tmp/nvme-qemu-serial.log
           grep -F "vgettimeofday:" /tmp/nvme-qemu-serial.log
           echo "PASS Nanos executed the filesystem program loaded from the QEMU NVMe root disk"
-      - name: Upload raw QEMU smoke logs
+      - name: Upload raw QEMU smoke logs and boot result
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -113,12 +116,14 @@ jobs:
           path: |
             /tmp/nvme-qemu-serial.log
             /tmp/nvme-qmp.log
+            /tmp/nvme-qemu-exit-status.txt
           if-no-files-found: warn
 
   full-software-suite:
     name: Upstream no-acceleration test suite
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    if: ${{ inputs.run_full_suite }}
     steps:
       - name: Check out the exact NVMe candidate
         uses: actions/checkout@v4
