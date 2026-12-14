@@ -14,8 +14,8 @@ jobs:
         include:
           - label: nvme-baseline-70f021e9
             revision: 70f021e9c78bf65345dd8bdf96074f9b98835d4d
-          - label: nvme-fixed-05e9e9e0
-            revision: 05e9e9e072a6a5743b27b299a944c2dfaf667eed
+          - label: nvme-fixed-7311d6bb
+            revision: 7311d6bb7c7f06c3a765d65134a9b89a07eb7ee1
     steps:
       - name: Check out exact source revision
         uses: actions/checkout@v4
