@@ -337,6 +337,8 @@ static nvme_iocmd nvme_get_iocmd(nvme n, boolean allocate)
 /* Called with the lock held. */
 static void nvme_service_pending(nvme n, boolean allocate)
 {
+    /* I/O SQ/CQ have equal depth, and nvme_get_sqe reserves one SQ entry, so
+     * a submitted wave always fits in the completion queue. */
     if (n->defer_cq_head && n->io_unacked)
         return;
     boolean new_reqs = false;
@@ -817,8 +819,8 @@ closure_function(3, 1, boolean, nvme_probe,
     n->contiguous = bound(contiguous);
     n->d = d;
     n->defer_cq_head = (pci_get_vendor(d) == 0x1ae0) && (pci_get_device(d) == 0x001f);
-    /* This GCE C4 Hyperdisk NVMe ID was observed to stall during CQ updates
-     * in a completion burst; defer acknowledgments for this device only. */
+    /* GCE C4 Hyperdisk with PCI ID 1ae0:001f stalled during CQ updates in a
+     * completion burst; defer acknowledgments for this PCI ID. */
     if (!nvme_init_sq(n, &n->asq, NVME_ASQ_ORDER))
         goto free_nvme;
     if (!nvme_init_cq(n, &n->acq, NVME_ACQ_ORDER))
