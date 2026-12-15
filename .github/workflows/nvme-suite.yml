@@ -306,10 +306,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: candidate-7311
+          - label: candidate-7311-default
             ref: 7311d6bb7c7f06c3a765d65134a9b89a07eb7ee1
-          - label: baseline-70f
+            busmaster_overlay: false
+          - label: candidate-7311-busmaster-overlay
+            ref: 7311d6bb7c7f06c3a765d65134a9b89a07eb7ee1
+            busmaster_overlay: true
+          - label: baseline-70f-default
             ref: 70f021e9c78bf65345dd8bdf96074f9b98835d4d
+            busmaster_overlay: false
+          - label: baseline-70f-busmaster-overlay
+            ref: 70f021e9c78bf65345dd8bdf96074f9b98835d4d
+            busmaster_overlay: true
     steps:
       - name: Check out source revision
         uses: actions/checkout@v4
@@ -322,6 +330,19 @@ jobs:
           sed -i 's@^//#define INIT_DEBUG@#define INIT_DEBUG@' platform/pc/service.c src/kernel/init.c
           sed -i 's@^//#define UEFI_DEBUG@#define UEFI_DEBUG@' src/boot/uefi.c
           git diff -- platform/pc/service.c src/kernel/init.c src/boot/uefi.c > /tmp/diagnostic-source.diff
+      - name: Add bus-master enablement for diagnostic comparison
+        if: ${{ matrix.busmaster_overlay }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("src/drivers/nvme.c")
+          source = path.read_text()
+          needle = "    pci_enable_io_and_memory(d);\n"
+          if source.count(needle) != 1:
+              raise SystemExit("expected one nvme_probe pci_enable_io_and_memory call")
+          path.write_text(source.replace(needle, needle + "    pci_set_bus_master(d); // diagnostic-only overlay\n"))
+          PY
+          git diff -- src/drivers/nvme.c >> /tmp/diagnostic-source.diff
       - name: Build UEFI vsyscall disk and save kernel symbols
         run: |
           make -j2 image TARGET=vsyscall ENABLE_UEFI=1
@@ -386,15 +407,18 @@ jobs:
               json.dump(pci, output, indent=2)
           command("cont", "continue")
           time.sleep(20)
-          command("stop", "stop")
-          status = command("query-status", "status")
-          with open("/tmp/nvme-status.json", "w") as output:
-              json.dump(status, output, indent=2)
-          for label, hmp in (("registers", "info registers"), ("pc-instructions", "x/12i $pc"), ("cpus", "info cpus"), ("pci", "info pci")):
-              result = command("human-monitor-command", label, {"command-line": hmp})
-              with open(f"/tmp/nvme-{label}.txt", "w") as output:
-                  output.write(result)
-              print(f"\n--- {hmp} ---\n{result}")
+          try:
+              status = command("query-status", "status")
+              with open("/tmp/nvme-status.json", "w") as output:
+                  json.dump(status, output, indent=2)
+              command("stop", "stop")
+              for label, hmp in (("registers", "info registers"), ("pc-instructions", "x/12i $pc"), ("cpus", "info cpus"), ("pci", "info pci"), ("pci-command-reg", "xp/1hx 0xe0100004")):
+                  result = command("human-monitor-command", label, {"command-line": hmp})
+                  with open(f"/tmp/nvme-{label}.txt", "w") as output:
+                      output.write(result)
+                  print(f"\n--- {hmp} ---\n{result}")
+          except (OSError, EOFError, json.JSONDecodeError, socket.timeout) as error:
+              print(f"QEMU exited or closed QMP before register capture: {error}")
           stream.close()
           qmp.close()
           PY
@@ -416,6 +440,7 @@ jobs:
             /tmp/nvme-pc-instructions.txt
             /tmp/nvme-cpus.txt
             /tmp/nvme-pci.txt
+            /tmp/nvme-pci-command-reg.txt
             /tmp/nvme-status.json
             /tmp/nvme-qemu-serial.log
             /tmp/nvme-qemu-stderr.log
