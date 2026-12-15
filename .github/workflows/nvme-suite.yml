@@ -47,10 +47,14 @@ jobs:
             -machine q35 -m 2G -display none \
             -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
             -drive if=pflash,format=raw,unit=1,file=/tmp/OVMF_VARS.fd \
+            -device pcie-root-port,port=0x10,chassis=1,id=pci.1,bus=pcie.0,multifunction=on,addr=0x3 \
+            -device pcie-root-port,port=0x11,chassis=2,id=pci.2,bus=pcie.0,addr=0x3.0x1 \
+            -device pcie-root-port,port=0x12,chassis=3,id=pci.3,bus=pcie.0,addr=0x3.0x2 \
+            -device virtio-rng-pci \
             -serial file:/tmp/nvme-qemu-serial.log \
             -debugcon file:/tmp/ovmf-debug.log -global isa-debugcon.iobase=0x402 \
             -drive if=none,id=nvmedisk,format=raw,file=output/image/disk.raw \
-            -device nvme,drive=nvmedisk,serial=NVMEQEMU0001,bootindex=1 \
+            -device nvme,drive=nvmedisk,serial=NVMEQEMU0001,bus=pci.1,bootindex=1 \
             -device isa-debug-exit -no-reboot -cpu max -S \
             -qmp unix:/tmp/nvme-qmp.sock,server=on,wait=off 2>/tmp/nvme-qemu-stderr.log &
           qemu_pid=$!
@@ -202,14 +206,18 @@ jobs:
           set -euo pipefail
           cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
           rm -f /tmp/nvme-qmp.sock /tmp/nvme-qemu-serial.log /tmp/nvme-qemu-stderr.log /tmp/ovmf-debug.log
-          timeout 60s qemu-system-x86_64 \
+          timeout 120s qemu-system-x86_64 \
             -machine q35 -m 2G -display none \
             -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
             -drive if=pflash,format=raw,unit=1,file=/tmp/OVMF_VARS.fd \
+            -device pcie-root-port,port=0x10,chassis=1,id=pci.1,bus=pcie.0,multifunction=on,addr=0x3 \
+            -device pcie-root-port,port=0x11,chassis=2,id=pci.2,bus=pcie.0,addr=0x3.0x1 \
+            -device pcie-root-port,port=0x12,chassis=3,id=pci.3,bus=pcie.0,addr=0x3.0x2 \
+            -device virtio-rng-pci \
             -serial file:/tmp/nvme-qemu-serial.log \
             -debugcon file:/tmp/ovmf-debug.log -global isa-debugcon.iobase=0x402 \
             -drive if=none,id=nvmedisk,format=raw,file=output/image/disk.raw \
-            -device nvme,drive=nvmedisk,serial=NVMEQEMU0001,bootindex=1 \
+            -device nvme,drive=nvmedisk,serial=NVMEQEMU0001,bus=pci.1,bootindex=1 \
             -device isa-debug-exit -no-reboot -cpu max -S \
             -qmp unix:/tmp/nvme-qmp.sock,server=on,wait=off 2>/tmp/nvme-qemu-stderr.log &
           qemu_pid=$!
