@@ -18,21 +18,25 @@ jobs:
         with:
           ref: 7311d6bb7c7f06c3a765d65134a9b89a07eb7ee1
       - name: Install build and QEMU tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86
-      - name: Build a Nanos vsyscall root disk
-        run: make -j2 image TARGET=vsyscall
+        run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ovmf
+      - name: Build a Nanos UEFI vsyscall root disk
+        run: make -j2 image TARGET=vsyscall ENABLE_UEFI=1
       - name: Boot the raw root disk through QEMU NVMe and check execution
         shell: bash
         run: |
           set -euo pipefail
-          rm -f /tmp/nvme-qmp.sock /tmp/nvme-qemu-serial.log
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
+          rm -f /tmp/nvme-qmp.sock /tmp/nvme-qemu-serial.log /tmp/nvme-qemu-stderr.log /tmp/ovmf-debug.log
           timeout 120s qemu-system-x86_64 \
             -machine q35 -m 2G -display none \
+            -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+            -drive if=pflash,format=raw,unit=1,file=/tmp/OVMF_VARS.fd \
             -serial file:/tmp/nvme-qemu-serial.log \
+            -debugcon file:/tmp/ovmf-debug.log -global isa-debugcon.iobase=0x402 \
             -drive if=none,id=nvmedisk,format=raw,file=output/image/disk.raw \
             -device nvme,drive=nvmedisk,serial=NVMEQEMU0001,bootindex=1 \
             -device isa-debug-exit -no-reboot -cpu max -S \
-            -qmp unix:/tmp/nvme-qmp.sock,server=on,wait=off &
+            -qmp unix:/tmp/nvme-qmp.sock,server=on,wait=off 2>/tmp/nvme-qemu-stderr.log &
           qemu_pid=$!
           qemu_status=0
           cleanup() {
@@ -116,6 +120,8 @@ jobs:
           path: |
             /tmp/nvme-qemu-serial.log
             /tmp/nvme-qmp.log
+            /tmp/nvme-qemu-stderr.log
+            /tmp/ovmf-debug.log
             /tmp/nvme-qemu-exit-status.txt
           if-no-files-found: warn
 
