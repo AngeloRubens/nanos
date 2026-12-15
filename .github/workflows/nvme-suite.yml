@@ -7,6 +7,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_arm_cross_build:
+        description: Cross compile the exact candidate for ARM64
+        required: false
+        type: boolean
+        default: true
 jobs:
   qemu-nvme-smoke:
     name: Boot a Nanos root disk from QEMU NVMe
@@ -150,3 +155,18 @@ jobs:
           "$HOME/.ops/bin/ops" version
       - name: Run upstream test suite without hardware acceleration
         run: make test-noaccel
+
+  linux-arm-cross-build:
+    name: Linux ARM64 kernel cross compile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: ${{ inputs.run_arm_cross_build }}
+    steps:
+      - name: Check out the exact NVMe candidate
+        uses: actions/checkout@v4
+        with:
+          ref: 7311d6bb7c7f06c3a765d65134a9b89a07eb7ee1
+      - name: Install ARM64 cross-build tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential nasm gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+      - name: Build the ARM64 virt kernel
+        run: make -j2 kernel PLATFORM=virt
