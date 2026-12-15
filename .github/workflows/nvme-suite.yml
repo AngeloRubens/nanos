@@ -17,6 +17,11 @@ on:
         required: false
         type: boolean
         default: true
+      run_baseline:
+        description: Compare the UEFI NVMe boot against the baseline revision
+        required: false
+        type: boolean
+        default: false
 jobs:
   qemu-nvme-smoke:
     name: Boot a Nanos root disk from QEMU NVMe
@@ -176,3 +181,105 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y build-essential nasm gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
       - name: Build the ARM64 virt kernel
         run: make -j2 kernel PLATFORM=virt ARCH=aarch64
+
+  qemu-nvme-baseline:
+    name: Compare baseline UEFI boot from QEMU NVMe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: ${{ inputs.run_baseline }}
+    steps:
+      - name: Check out the baseline revision
+        uses: actions/checkout@v4
+        with:
+          ref: 70f021e9c78bf65345dd8bdf96074f9b98835d4d
+      - name: Install build and QEMU tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ovmf
+      - name: Build the baseline UEFI vsyscall root disk
+        run: make -j2 image TARGET=vsyscall ENABLE_UEFI=1
+      - name: Boot the baseline raw disk through QEMU NVMe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
+          rm -f /tmp/nvme-qmp.sock /tmp/nvme-qemu-serial.log /tmp/nvme-qemu-stderr.log /tmp/ovmf-debug.log
+          timeout 60s qemu-system-x86_64 \
+            -machine q35 -m 2G -display none \
+            -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+            -drive if=pflash,format=raw,unit=1,file=/tmp/OVMF_VARS.fd \
+            -serial file:/tmp/nvme-qemu-serial.log \
+            -debugcon file:/tmp/ovmf-debug.log -global isa-debugcon.iobase=0x402 \
+            -drive if=none,id=nvmedisk,format=raw,file=output/image/disk.raw \
+            -device nvme,drive=nvmedisk,serial=NVMEQEMU0001,bootindex=1 \
+            -device isa-debug-exit -no-reboot -cpu max -S \
+            -qmp unix:/tmp/nvme-qmp.sock,server=on,wait=off 2>/tmp/nvme-qemu-stderr.log &
+          qemu_pid=$!
+          cleanup() {
+            kill "$qemu_pid" 2>/dev/null || true
+            wait "$qemu_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          python3 - 2>&1 <<'PY' | tee /tmp/nvme-qmp.log
+          import json, socket, time
+          qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          for _ in range(100):
+              try:
+                  qmp.connect("/tmp/nvme-qmp.sock")
+                  break
+              except FileNotFoundError:
+                  time.sleep(0.1)
+          else:
+              raise SystemExit("QEMU QMP socket did not appear")
+          stream = qmp.makefile("rwb", buffering=0)
+          greeting = json.loads(stream.readline())
+          if "QMP" not in greeting:
+              raise SystemExit(f"invalid QMP greeting: {greeting}")
+          def command(name, ident):
+              stream.write((json.dumps({"execute": name, "id": ident}) + "\r\n").encode())
+              while True:
+                  response = json.loads(stream.readline())
+                  if response.get("id") == ident:
+                      if "error" in response:
+                          raise SystemExit(f"QMP {name} failed: {response['error']}")
+                      return response["return"]
+          command("qmp_capabilities", "capabilities")
+          pci = command("query-pci", "pci")
+          def walk(value):
+              if isinstance(value, dict):
+                  yield value
+                  for child in value.values():
+                      yield from walk(child)
+              elif isinstance(value, list):
+                  for child in value:
+                      yield from walk(child)
+          ids = [node.get("id") for node in walk(pci) if isinstance(node.get("id"), dict)]
+          ids = [item for item in ids if "vendor" in item and "device" in item]
+          nvme = [item for item in ids if item["vendor"] == 0x1b36 and item["device"] == 0x0010]
+          if len(nvme) != 1:
+              raise SystemExit(f"expected one QEMU NVMe PCI 1b36:0010, saw {ids}")
+          print("QEMU_NVME_PCI 1b36:0010")
+          command("cont", "continue")
+          stream.close()
+          qmp.close()
+          PY
+          set +e
+          wait "$qemu_pid"
+          qemu_status=$?
+          set -e
+          printf '%s\n' "$qemu_status" > /tmp/nvme-qemu-exit-status.txt
+          trap - EXIT
+          cat /tmp/nvme-qemu-serial.log
+          echo "Baseline QEMU status: $qemu_status"
+          grep -F "vgetcpu: cpu" /tmp/nvme-qemu-serial.log
+          grep -F "vgettimeofday:" /tmp/nvme-qemu-serial.log
+      - name: Upload baseline UEFI NVMe boot logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-nvme-baseline-uefi-logs
+          path: |
+            /tmp/nvme-qemu-serial.log
+            /tmp/nvme-qmp.log
+            /tmp/nvme-qemu-stderr.log
+            /tmp/ovmf-debug.log
+            /tmp/nvme-qemu-exit-status.txt
+          if-no-files-found: warn
