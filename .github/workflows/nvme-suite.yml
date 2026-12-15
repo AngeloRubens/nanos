@@ -22,6 +22,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_diagnostics:
+        description: Capture PCI topology and CPU state after UEFI handoff
+        required: false
+        type: boolean
+        default: false
 jobs:
   qemu-nvme-smoke:
     name: Boot a Nanos root disk from QEMU NVMe
@@ -290,4 +295,133 @@ jobs:
             /tmp/nvme-qemu-stderr.log
             /tmp/ovmf-debug.log
             /tmp/nvme-qemu-exit-status.txt
+          if-no-files-found: warn
+
+  qemu-nvme-boot-diagnostics:
+    name: Diagnose UEFI NVMe boot handoff (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: ${{ inputs.run_diagnostics }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: candidate-7311
+            ref: 7311d6bb7c7f06c3a765d65134a9b89a07eb7ee1
+          - label: baseline-70f
+            ref: 70f021e9c78bf65345dd8bdf96074f9b98835d4d
+    steps:
+      - name: Check out source revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - name: Install build and QEMU tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ovmf
+      - name: Enable temporary UEFI and kernel init diagnostics
+        run: |
+          sed -i 's@^//#define INIT_DEBUG@#define INIT_DEBUG@' platform/pc/service.c src/kernel/init.c
+          sed -i 's@^//#define UEFI_DEBUG@#define UEFI_DEBUG@' src/boot/uefi.c
+          git diff -- platform/pc/service.c src/kernel/init.c src/boot/uefi.c > /tmp/diagnostic-source.diff
+      - name: Build UEFI vsyscall disk and save kernel symbols
+        run: |
+          make -j2 image TARGET=vsyscall ENABLE_UEFI=1
+          nm -n output/platform/pc/bin/kernel.elf > /tmp/kernel-symbols.txt
+          readelf -h output/platform/pc/bin/kernel.elf > /tmp/kernel-elf-header.txt
+      - name: Capture PCI topology and CPU state after UEFI handoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
+          rm -f /tmp/nvme-qmp.sock /tmp/nvme-qemu-serial.log /tmp/nvme-qemu-stderr.log /tmp/ovmf-debug.log
+          timeout 45s qemu-system-x86_64 \
+            -machine q35 -m 2G -display none \
+            -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+            -drive if=pflash,format=raw,unit=1,file=/tmp/OVMF_VARS.fd \
+            -device pcie-root-port,port=0x10,chassis=1,id=pci.1,bus=pcie.0,multifunction=on,addr=0x3 \
+            -device pcie-root-port,port=0x11,chassis=2,id=pci.2,bus=pcie.0,addr=0x3.0x1 \
+            -device pcie-root-port,port=0x12,chassis=3,id=pci.3,bus=pcie.0,addr=0x3.0x2 \
+            -device virtio-rng-pci \
+            -serial file:/tmp/nvme-qemu-serial.log \
+            -debugcon file:/tmp/ovmf-debug.log -global isa-debugcon.iobase=0x402 \
+            -drive if=none,id=nvmedisk,format=raw,file=output/image/disk.raw \
+            -device nvme,drive=nvmedisk,serial=NVMEQEMU0001,bus=pci.1,bootindex=1 \
+            -device isa-debug-exit -no-reboot -cpu max -S \
+            -qmp unix:/tmp/nvme-qmp.sock,server=on,wait=off 2>/tmp/nvme-qemu-stderr.log &
+          qemu_pid=$!
+          cleanup() {
+            kill "$qemu_pid" 2>/dev/null || true
+            wait "$qemu_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          python3 - 2>&1 <<'PY' | tee /tmp/nvme-qmp-diagnostics.log
+          import json, socket, time
+          qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          qmp.settimeout(10)
+          for _ in range(100):
+              try:
+                  qmp.connect("/tmp/nvme-qmp.sock")
+                  break
+              except FileNotFoundError:
+                  time.sleep(0.1)
+          else:
+              raise SystemExit("QEMU QMP socket did not appear")
+          stream = qmp.makefile("rwb", buffering=0)
+          greeting = json.loads(stream.readline())
+          if "QMP" not in greeting:
+              raise SystemExit(f"invalid QMP greeting: {greeting}")
+          def command(name, ident, args=None):
+              request = {"execute": name, "id": ident}
+              if args is not None:
+                  request["arguments"] = args
+              stream.write((json.dumps(request) + "\r\n").encode())
+              while True:
+                  response = json.loads(stream.readline())
+                  if response.get("id") == ident:
+                      if "error" in response:
+                          raise SystemExit(f"QMP {name} failed: {response['error']}")
+                      return response["return"]
+          command("qmp_capabilities", "capabilities")
+          pci = command("query-pci", "pci")
+          with open("/tmp/nvme-query-pci.json", "w") as output:
+              json.dump(pci, output, indent=2)
+          command("cont", "continue")
+          time.sleep(20)
+          command("stop", "stop")
+          status = command("query-status", "status")
+          with open("/tmp/nvme-status.json", "w") as output:
+              json.dump(status, output, indent=2)
+          for label, hmp in (("registers", "info registers"), ("pc-instructions", "x/12i $pc"), ("cpus", "info cpus"), ("pci", "info pci")):
+              result = command("human-monitor-command", label, {"command-line": hmp})
+              with open(f"/tmp/nvme-{label}.txt", "w") as output:
+                  output.write(result)
+              print(f"\n--- {hmp} ---\n{result}")
+          stream.close()
+          qmp.close()
+          PY
+          qemu_status=0
+          kill "$qemu_pid" 2>/dev/null || true
+          wait "$qemu_pid" || qemu_status=$?
+          trap - EXIT
+          printf '%s\n' "$qemu_status" > /tmp/nvme-qemu-exit-status.txt
+          cat /tmp/nvme-qemu-serial.log
+      - name: Upload UEFI handoff diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nvme-uefi-diagnostics-${{ matrix.label }}
+          path: |
+            /tmp/nvme-qmp-diagnostics.log
+            /tmp/nvme-query-pci.json
+            /tmp/nvme-registers.txt
+            /tmp/nvme-pc-instructions.txt
+            /tmp/nvme-cpus.txt
+            /tmp/nvme-pci.txt
+            /tmp/nvme-status.json
+            /tmp/nvme-qemu-serial.log
+            /tmp/nvme-qemu-stderr.log
+            /tmp/ovmf-debug.log
+            /tmp/nvme-qemu-exit-status.txt
+            /tmp/kernel-symbols.txt
+            /tmp/kernel-elf-header.txt
+            /tmp/diagnostic-source.diff
           if-no-files-found: warn
