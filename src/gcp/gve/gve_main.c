@@ -1010,6 +1010,14 @@ closure_func_basic(timer_handler, void, gve_hw_stat_task,
             txb += adapter->tx[i].tx_stats.bytes;
         }
     }
+    for (u32 i = 0; i < adapter->num_queues && i < GVE_MAX_IO_QUEUES; i++) {
+        u64 qp = adapter->dqo ? adapter->rx_dqo[i].rx_stats.cnt :
+                 adapter->rx[i].rx_stats.cnt;
+        u64 qb = adapter->dqo ? adapter->rx_dqo[i].rx_stats.bytes :
+                 adapter->rx[i].rx_stats.bytes;
+        rprintf("GVE-HW: [%ld ms] rxq %d: pkts %ld bytes %ld\n",
+                msec_from_timestamp(uptime()), i, qp, qb);
+    }
     rprintf("GVE-HW: [%ld ms] stats: rx_pkts %ld rx_bytes %ld tx_pkts %ld "
             "tx_bytes %ld resets_left %ld flags 0x%lx\n",
             msec_from_timestamp(uptime()), rxp, rxb, txp, txb,
