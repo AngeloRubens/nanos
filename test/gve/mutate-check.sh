@@ -157,6 +157,7 @@ N104 a refused UNREGISTER_PAGE_LIST frees the pages anyway|gve_adminq.c|/^static
 N105 the link task runs on an adapter that is not running|gve_main.c|/^closure_func_basic(thunk, void, gve_link_task)/,/^}/s/^    if ((adapter->flags \& (1ULL << GVE_FLAG_DEVICE_RUNNING)) \&\&$/    if (1 \&\&/|scenario_failed_setup_link_task
 N106 GQI-QPL rings are not sized to the registered-page budget|gve_adminq.c|s/while (gve_gqi_pair_pages(adapter) > budget) {/while (0) {/|scenario_gqi_qpl_budget
 N107 GQI-QPL queue count is not capped by the registered-page budget|gve_adminq.c|s/nq = (u32)MIN((u64)nq, fits);/(void)fits;/|scenario_gqi_qpl_budget
+N108 the turnup does not run the GQI RX service for an interrupt taken before the netif was up|gve_main.c|s/^            async_apply((thunk)\&adapter->rx\[i\].service);$/            (void)0;/|scenario_gqi_irq_before_netif_up
 "
 
 # Second pass: scenarios that exist only in the concurrency build

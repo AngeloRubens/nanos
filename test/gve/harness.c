@@ -7988,6 +7988,96 @@ static void scenario_gqi_qpl_budget(void)
     total_processors = saved_tp;
 }
 
+/* Scenario 108 (N108): GQI RX interrupt taken in the reset rebuild, after the
+ * queue exists and before NETIF_FLAG_UP is set.  The service returns at once
+ * (netif down), reads nothing and acknowledges nothing; the device raises no
+ * further interrupt for the queue until it is acknowledged, so the
+ * completion would wait for the watchdog's reset 5 s later.  Observed on
+ * n2d-standard-4 (GQI-QPL): "no interrupt after 3 watchdog ticks" 5 s after a
+ * forced reset.  The fake device posts the completion and raises the
+ * interrupt when the driver rings the RX doorbell of the new queue (the
+ * buffers are posted), and raises none again until the interrupt is
+ * acknowledged.  The turnup at the end of the reset must run the service. */
+static gve g_wi_a;
+static int g_wi_state;           /* 0 off, 1 waiting for the RX doorbell, 2 done */
+static boolean g_wi_armed;       /* the device may raise an interrupt */
+static int g_wi_irqs, g_wi_acks;
+static boolean g_wi_up_at_irq;
+static void wi_db_hook(u64 offset, u32 val)
+{
+    gve a = g_wi_a;
+    gve_rx_queue rx = &a->rx[0];
+    if (val == GVE_IRQ_ACK) {
+        if (offset == (u64)be32toh(*rx->irq_db_index) * sizeof(u32)) {
+            g_wi_acks++;
+            g_wi_armed = true;
+        }
+        return;
+    }
+    if (g_wi_state != 1 || offset != (u64)rx->db_idx * sizeof(u32))
+        return;
+    g_wi_state = 2;
+    gqi_rx_cursor = 0;
+    gqi_dev_in_packet = false;
+    gqi_dev_rx_complete(rx, 100, 0);
+    if (g_wi_armed) {
+        g_wi_armed = false;
+        g_wi_irqs++;
+        g_wi_up_at_irq = !!(a->ndev.n.flags & NETIF_FLAG_UP);
+        apply((thunk)&rx->irq_handler);
+    }
+}
+static void scenario_gqi_irq_before_netif_up(void)
+{
+    rprintf("scenario_gqi_irq_before_netif_up\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(0, 1);                 /* GQI-QPL, 1 queue */
+    if (!CHECK_RUNNING(a))
+        return;
+    int delivered_before = rx_delivered;
+    g_wi_a = a;
+    g_wi_state = 1;
+    g_wi_armed = true;
+    g_wi_irqs = g_wi_acks = 0;
+    g_wi_up_at_irq = true;
+    g_db_hook = wi_db_hook;
+    gve_trigger_reset(a);                   /* runs the whole reset inline */
+    g_db_hook = NULL;
+    g_wi_state = 0;
+    gve_rx_queue rx = &a->rx[0];
+
+    CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+          "adapter is DEVICE_RUNNING after the reset");
+    CHECK(g_wi_irqs == 1 && !g_wi_up_at_irq,
+          "the interrupt came in the window (%d interrupts, netif up: %d)",
+          g_wi_irqs, g_wi_up_at_irq);
+    CHECK(rx->tail == 1 && rx_delivered == delivered_before + 1,
+          "the completion published in the window was never read (tail %u, "
+          "%d packets delivered)", rx->tail, rx_delivered - delivered_before);
+    CHECK(g_wi_acks >= 1 && g_wi_armed,
+          "the interrupt of queue 0 was never acknowledged: the device "
+          "raises no further interrupt for it");
+
+    /* The watchdog counts a completion waiting without an interrupt and
+     * schedules a reset after GVE_MAX_NO_INTERRUPT_ITERATIONS ticks (the
+     * first tick only consumes first_interrupt). */
+    sched_reset();
+    g_defer_bh = 1;
+    for (int t = 0; t < GVE_MAX_NO_INTERRUPT_ITERATIONS + 3; t++) {
+        a->next_monitored_tx_qid = 0;
+        apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    }
+    g_defer_bh = 0;
+    CHECK(g_deferred_bh_count == 0 &&
+          !(a->flags & (1ULL << GVE_FLAG_RESETTING)),
+          "the watchdog scheduled a reset for a queue whose completion "
+          "was waiting for an interrupt that never comes (%d scheduled)",
+          g_deferred_bh_count);
+    atomic_clear_bit(&a->flags, GVE_FLAG_RESETTING);
+    sched_reset();
+    total_processors = saved_tp;
+}
+
 /* index in the event log of the first free of the block p (-1: none) */
 static int ev_first_free(void *p)
 {
@@ -8814,6 +8904,7 @@ int main(int argc, char **argv)
         S(scenario_failed_setup_link_task),
         S(scenario_unregister_refused_leak),
         S(scenario_gqi_qpl_budget),
+        S(scenario_gqi_irq_before_netif_up),
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),
         S(scenario_conc_rx),

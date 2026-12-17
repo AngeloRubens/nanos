@@ -154,7 +154,8 @@ closure_func_basic(thunk, void, gve_rx_dqo_irq)
  * barrier).  GQI: mask the TX notify blocks on the device side — TX
  * completion is event-counter driven and their MSI-X table entries are
  * never configured (the original driver pointed TX at the configured mgmt
- * vector; the official driver configures every block).
+ * vector; the official driver configures every block), then kick the RX
+ * service once per queue for what arrived while the netif was still down.
  *
  * Called at the end of probe and at the end of a successful reset — never
  * at queue creation: a DQO interrupt taken before the netif is up would be
@@ -169,6 +170,17 @@ static void gve_turnup_irqs(gve adapter)
                             be32toh(adapter->irq_db_indices[
                                 GVE_IRQ_DB_TX(adapter->num_queues, i)].index) *
                             sizeof(u32), GVE_IRQ_MASK);
+        /* GQI RX: the queue is live from its creation, but NETIF_FLAG_UP is
+         * only set later in a reset rebuild.  An interrupt taken in between
+         * makes gve_rx_service return without reading the completions and
+         * without acknowledging the interrupt, and the device raises no
+         * further one for that queue (only the watchdog, 5 s later, resets
+         * the adapter).  The netif is up here: run the service once per
+         * queue; it reads what is there and acknowledges the interrupt.
+         * The same run as the DQO case below; it does nothing when there is
+         * nothing to read. */
+        for (u32 i = 0; i < adapter->num_queues; i++)
+            async_apply((thunk)&adapter->rx[i].service);
         return;
     }
     for (u32 i = 0; i < adapter->num_queues; i++) {
