@@ -1027,9 +1027,24 @@ closure_func_basic(timer_handler, void, gve_hw_stat_task,
                  adapter->rx[i].rx_stats.cnt;
         u64 qb = adapter->dqo ? adapter->rx_dqo[i].rx_stats.bytes :
                  adapter->rx[i].rx_stats.bytes;
+        u64 tp = adapter->dqo ? adapter->tx_dqo[i].tx_stats.cnt :
+                 adapter->tx[i].tx_stats.cnt;
+        u64 tb = adapter->dqo ? adapter->tx_dqo[i].tx_stats.bytes :
+                 adapter->tx[i].tx_stats.bytes;
         rprintf("GVE-HW: [%ld ms] rxq %d: pkts %ld bytes %ld\n",
                 msec_from_timestamp(uptime()), i, qp, qb);
+        rprintf("GVE-HW: [%ld ms] txq %d: pkts %ld bytes %ld\n",
+                msec_from_timestamp(uptime()), i, tp, tb);
     }
+    kernel_heaps kh = get_kernel_heaps();
+    rprintf("GVE-HW: [%ld ms] mem: general %ld/%ld physical %ld/%ld "
+            "virtual_huge %ld virtual_page %ld (allocated/total bytes)\n",
+            msec_from_timestamp(uptime()),
+            heap_allocated(heap_general(kh)), heap_total(heap_general(kh)),
+            heap_allocated((heap)heap_physical(kh)),
+            heap_total((heap)heap_physical(kh)),
+            heap_allocated((heap)heap_virtual_huge(kh)),
+            heap_allocated((heap)heap_virtual_page(kh)));
     rprintf("GVE-HW: [%ld ms] stats: rx_pkts %ld rx_bytes %ld tx_pkts %ld "
             "tx_bytes %ld resets_left %ld flags 0x%lx\n",
             msec_from_timestamp(uptime()), rxp, rxb, txp, txb,

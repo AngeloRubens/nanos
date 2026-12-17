@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - 'gve-hwtest'
+      - 'tp-final'
   workflow_dispatch:
 
 jobs:
@@ -32,6 +33,25 @@ jobs:
         with:
           name: nanos-hwtest-x86_64
           path: nanos-hwtest
+          if-no-files-found: error
+
+  build-server:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Build static HTTP payload server (amd64)
+        env:
+          GOARCH: amd64
+          GOOS: linux
+          CGO_ENABLED: '0'
+        run: go build -trimpath -o httpd-amd64 ./hwtest/http/server.go
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nanos-http-server-amd64
+          path: httpd-amd64
           if-no-files-found: error
 
   build-aarch64:
