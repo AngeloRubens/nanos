@@ -360,8 +360,12 @@ closure_func_basic(thunk, void, gve_rx_service)
     /* Serialize concurrent runs (IRQ handler + watchdog kicks may enqueue
      * two instances picked up by different CPUs). */
     spin_lock(&rx->service_lock);
-    if (!gve_netif_up(net_if))
+    rx->dbg_svc++;
+    if (!gve_netif_up(net_if)) {
+        rx->dbg_svc_down++;
+        rx->dbg_last_down_ms = msec_from_timestamp(uptime());
         goto out;
+    }
     boolean irq_acked = false;
   begin:
     if (!gve_netif_up(net_if))

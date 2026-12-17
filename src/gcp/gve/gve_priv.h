@@ -719,6 +719,9 @@ typedef struct gve_rx_queue {
     u32   event_counter_idx;      /* cached from q_res->counter_index at create */
     u32   db_idx;                 /* cached from q_res->db_index at create */
     u16   idx;                    /* RX queue index, for SO_INCOMING_NAPI_ID */
+    /* n2d-debug passive diagnostics, no behaviour */
+    u32   dbg_irq, dbg_irq_down, dbg_svc, dbg_svc_down, dbg_ticks, dbg_pend;
+    u64   dbg_created_ms, dbg_last_irq_ms, dbg_last_down_ms;
     struct pbuf *ctx_head;        /* in-progress multi-buffer packet (NULL = none) */
     boolean drop_pkt;             /* discard fragments until end-of-packet
                                      (official driver: ctx->drop_pkt) */

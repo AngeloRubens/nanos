@@ -129,6 +129,10 @@ closure_func_basic(thunk, void, gve_rx_irq)
     gve_debug("GQI RX irq");
     gve_rx_queue rx = struct_from_field(closure_self(),
                                         gve_rx_queue, irq_handler);
+    rx->dbg_irq++;
+    rx->dbg_last_irq_ms = msec_from_timestamp(uptime());
+    if (!gve_netif_up(&rx->adapter->ndev.n))
+        rx->dbg_irq_down++;
     rx->first_interrupt = true;
     async_apply_bh((thunk)&rx->service);
     /* interrupts remain masked until ack in gve_rx_service */
@@ -320,6 +324,19 @@ closure_func_basic(thunk, void, gve_reset)
     atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
     gve_netif_set_up(net_if, true);
     gve_turnup_irqs(adapter);
+    if (!adapter->dqo) {
+        for (u32 i = 0; i < adapter->num_queues; i++) {
+            gve_rx_queue q = &adapter->rx[i];
+            rprintf("GVE-DBG: [%ld ms] at netif-up rxq %d: hw_tail %u tail %u "
+                    "irq %u irq_down %u svc %u svc_down %u created_ms_ago %ld "
+                    "last_down_at %ld\n", msec_from_timestamp(uptime()), i,
+                    be32toh(adapter->event_counters[q->event_counter_idx]),
+                    q->tail, q->dbg_irq, q->dbg_irq_down, q->dbg_svc,
+                    q->dbg_svc_down,
+                    msec_from_timestamp(uptime()) - q->dbg_created_ms,
+                    q->dbg_last_down_ms);
+        }
+    }
     rprintf("GVE: adapter reset complete\n");
     rprintf("GVE-HW: [%ld ms] reset: DEVICE_STATUS after rebuild 0x%x\n",
             msec_from_timestamp(uptime()),
@@ -725,6 +742,27 @@ static boolean gve_watchdog_scan(gve adapter)
                 }
             }
             gve_rx_queue rx = &adapter->rx[ri];
+            {
+                u32 dh = be32toh(
+                    gve_load32(&adapter->event_counters[rx->event_counter_idx]));
+                u64 dnow = msec_from_timestamp(uptime());
+                rx->dbg_ticks++;
+                if (dh != rx->tail)
+                    rx->dbg_pend++;
+                if (dh != rx->tail || dnow - rx->dbg_created_ms < 12000)
+                    rprintf("GVE-DBG: [%ld ms] wd rxq %d: first_irq %d cnt %d "
+                            "hw_tail %u tail %u irq %u irq_down %u svc %u "
+                            "svc_down %u ticks %u pend_ticks %u since_create %ld "
+                            "since_irq %ld last_down_at %ld netif_up %d\n",
+                            dnow, ri, (int)rx->first_interrupt,
+                            (int)rx->no_interrupt_event_cnt, dh, rx->tail,
+                            rx->dbg_irq, rx->dbg_irq_down, rx->dbg_svc,
+                            rx->dbg_svc_down, rx->dbg_ticks, rx->dbg_pend,
+                            dnow - rx->dbg_created_ms,
+                            rx->dbg_last_irq_ms ? dnow - rx->dbg_last_irq_ms : -1,
+                            rx->dbg_last_down_ms,
+                            (int)gve_netif_up(&adapter->ndev.n));
+            }
             if (rx->first_interrupt) {
                 rx->first_interrupt = false;
                 rx->no_interrupt_event_cnt = 0;

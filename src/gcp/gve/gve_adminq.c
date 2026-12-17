@@ -1176,6 +1176,10 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     gve_rx_init(rx);
     rx->first_interrupt        = false;
     rx->no_interrupt_event_cnt = 0;
+    rx->dbg_irq = rx->dbg_irq_down = rx->dbg_svc = rx->dbg_svc_down = 0;
+    rx->dbg_ticks = rx->dbg_pend = 0;
+    rx->dbg_last_irq_ms = rx->dbg_last_down_ms = 0;
+    rx->dbg_created_ms = msec_from_timestamp(uptime());
     rx->empty_rx_queue         = 0;
     rx->event_counter_idx      = be32toh(rx->q_res->counter_index);
     rx->db_idx                 = be32toh(rx->q_res->db_index);
