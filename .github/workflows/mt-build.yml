@@ -1,0 +1,80 @@
+# Temporary hardware-test build of the gVNIC driver (fork only, never merged).
+name: mt master baseline build
+on:
+  push:
+    branches:
+      - 'mt-master'
+      - 'mt-nvme'
+      - 'mt-isb'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - name: Build kernel and tools (x86_64)
+        run: make -j$(nproc) kernel mkfs PLATFORM=pc
+      - name: Collect
+        run: |
+          set -e
+          d=nanos-hwtest
+          mkdir -p $d/klibs
+          cp output/platform/pc/boot/boot.img $d/
+          cp output/platform/pc/bin/kernel.img $d/
+          cp output/tools/bin/mkfs $d/
+          [ -f output/tools/bin/dump ] && cp output/tools/bin/dump $d/ || true
+          cp hwtest/README $d/README
+          git rev-parse HEAD > $d/COMMIT
+          ls -l $d
+          (cd $d && sha256sum boot.img kernel.img mkfs > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nanos-hwtest-x86_64
+          path: nanos-hwtest
+          if-no-files-found: error
+
+  build-aarch64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu file
+      - name: Build kernel, UEFI loader and tools (aarch64)
+        run: |
+          make -j$(nproc) kernel PLATFORM=virt ARCH=aarch64
+          make -j$(nproc) tools
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Build static HTTP payload server (arm64)
+        env:
+          GOARCH: arm64
+          GOOS: linux
+          CGO_ENABLED: '0'
+        run: |
+          go build -trimpath -o httpd ./hwtest/http/server.go
+          file httpd
+          file httpd | grep -q 'ELF 64-bit.*ARM aarch64.*statically linked'
+      - name: Collect
+        run: |
+          set -e
+          d=nanos-hwtest
+          mkdir -p $d
+          ls -l output/platform/virt/boot output/platform/virt/bin
+          cp output/platform/virt/boot/bootaa64.efi $d/
+          [ -f output/platform/virt/boot-stub.img ] && cp output/platform/virt/boot-stub.img $d/boot.img || true
+          cp output/platform/virt/bin/kernel.img $d/
+          cp output/tools/bin/mkfs $d/
+          cp httpd $d/httpd
+          cp hwtest/README $d/README
+          git rev-parse HEAD > $d/COMMIT
+          ls -l $d
+          (cd $d && sha256sum $(ls bootaa64.efi boot.img kernel.img mkfs httpd 2>/dev/null) > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nanos-hwtest-aarch64
+          path: nanos-hwtest
+          if-no-files-found: error
