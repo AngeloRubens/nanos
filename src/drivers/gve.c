@@ -34,6 +34,8 @@
 #define GVE_DEVICE_STATUS_LINK_STATUS   htobe32(U32_FROM_BIT(2))
 #define GVE_DEVICE_STATUS_REPORT_STATS  htobe32(U32_FROM_BIT(3))
 
+#define ivd(x, ...) rprintf("GVE-IVD: " x "\n", ##__VA_ARGS__)
+
 enum gve_adminq_opcode {
     GVE_ADMINQ_DESCRIBE_DEVICE = 1,
     GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES,
@@ -321,11 +323,14 @@ static boolean gve_adminq_execute_cmd(gve adapter, struct gve_adminq_command *cm
     u32 index = gve_adminq_issue_cmd(adapter);
     if (!gve_adminq_wait(adapter, index)) {
         msg_err("%s: command %d timed out", func_ss, be32toh(cmd->opcode));
+        ivd("CMD TIMEOUT opcode=%d index=%d", be32toh(cmd->opcode), index);
         return false;
     }
     read_barrier();
     u32 status = be32toh(cmd->status);
     gve_debug("cmd %d, status %d", be32toh(cmd->opcode), status);
+    if (status != GVE_ADMINQ_COMMAND_PASSED)
+        ivd("CMD FAILED opcode=%d status=%d index=%d", be32toh(cmd->opcode), (s32)status, index);
     return (status == GVE_ADMINQ_COMMAND_PASSED);
 }
 
@@ -349,6 +354,11 @@ static boolean gve_describe_device(gve adapter)
         adapter->rx_desc_cnt = be16toh(desc->rx_queue_entries);
         adapter->tx_pages_per_qpl = be16toh(desc->tx_pages_per_qpl);
         adapter->rx_data_slot_cnt = be16toh(desc->rx_pages_per_qpl);
+        ivd("DESC max_reg_pages=%d tx_entries=%d rx_entries=%d def_queues=%d mtu=%d counters=%d tx_pages_qpl=%d rx_pages_qpl=%d num_opts=%d total_len=%d",
+            (int)be64toh(desc->max_registered_pages), adapter->tx_desc_cnt, adapter->rx_desc_cnt,
+            be16toh(desc->default_num_queues), adapter->mtu, adapter->num_event_counters,
+            adapter->tx_pages_per_qpl, adapter->rx_data_slot_cnt,
+            be16toh(desc->num_device_options), be16toh(desc->total_length));
         gve_debug("MAC %02x:%02x:%02x:%02x:%02x:%02x, MTU %d, TX descriptors %d, RX descriptors %d",
                   mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], adapter->mtu,
                   adapter->tx_desc_cnt, adapter->rx_desc_cnt);
@@ -378,6 +388,9 @@ static boolean gve_cfg_device_resources(gve adapter)
     cmd->cfg_dev_resources.irq_db_stride = htobe32(sizeof(*adapter->irq_db_indices));
     cmd->cfg_dev_resources.ntfy_blk_msix_base_idx = htobe32(0); /* management vector is last */
     cmd->cfg_dev_resources.queue_format = GVE_GQI_QPL_FORMAT;
+    ivd("CFG_DEV_RES num_counters=%d num_irq_dbs=%d irq_db_stride=%d ntfy_base=%d format=%d evt_size=%d irq_db_size=%d",
+        adapter->num_event_counters, 2, (int)sizeof(*adapter->irq_db_indices), 0,
+        GVE_GQI_QPL_FORMAT, (int)evt_cnt_size, (int)irq_db_size);
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
     if (success)
         return success;
@@ -620,8 +633,10 @@ static void gve_deinit_interrupts(gve adapter)
 static void *gve_create_qpl(gve adapter, u16 num_pages, u32 id)
 {
     void *qpl_base = allocate(adapter->contiguous, num_pages * PAGESIZE);
-    if (qpl_base == INVALID_ADDRESS)
+    if (qpl_base == INVALID_ADDRESS) {
+        ivd("ALLOC FAILED qpl id=%d bytes=%d", id, (int)num_pages * PAGESIZE);
         return qpl_base;
+    }
     u64 *page_list = allocate(adapter->contiguous, num_pages * sizeof(*page_list));
     if (page_list == INVALID_ADDRESS)
         goto error;
@@ -635,6 +650,7 @@ static void *gve_create_qpl(gve adapter, u16 num_pages, u32 id)
     cmd->register_page_list.page_list_id = htobe32(id);
     cmd->register_page_list.num_pages = htobe32(num_pages);
     cmd->register_page_list.page_address_list_addr = htobe64(physical_from_virtual(page_list));
+    ivd("REG_PAGE_LIST id=%d num_pages=%d bytes=%d", id, num_pages, (int)num_pages * PAGESIZE);
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
     deallocate(adapter->contiguous, page_list, num_pages * sizeof(*page_list));
     if (success)
@@ -661,8 +677,10 @@ static boolean gve_create_tx_queue(gve adapter, gve_tx_queue tx, u32 index)
     if (tx->qpl_base == INVALID_ADDRESS)
         return false;
     tx->desc = allocate(adapter->contiguous, adapter->tx_desc_cnt * sizeof(*tx->desc));
-    if (tx->desc == INVALID_ADDRESS)
+    if (tx->desc == INVALID_ADDRESS) {
+        ivd("ALLOC FAILED tx desc");
         goto err1;
+    }
     tx->qpl_allocated = allocate(adapter->general,
                                  adapter->tx_desc_cnt * sizeof(*tx->qpl_allocated));
     if (tx->qpl_allocated == INVALID_ADDRESS)
@@ -677,6 +695,8 @@ static boolean gve_create_tx_queue(gve adapter, gve_tx_queue tx, u32 index)
     cmd->create_tx_queue.tx_ring_addr = htobe64(physical_from_virtual(tx->desc));
     cmd->create_tx_queue.queue_page_list_id = htobe32(id);
     cmd->create_tx_queue.ntfy_id = htobe32(id);
+    ivd("CREATE_TX queue_id=%d qpl_id=%d ntfy_id=%d tx_ring_size=%d tx_comp_ring_size=%d desc_cnt=%d",
+        index, id, id, 0, 0, adapter->tx_desc_cnt);
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
     if (!success)
         goto err4;
@@ -723,11 +743,15 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx, u32 index)
     if (rx->pbufs == INVALID_ADDRESS)
         goto err1;
     rx->desc = allocate(adapter->contiguous, adapter->rx_desc_cnt * sizeof(*rx->desc));
-    if (rx->desc == INVALID_ADDRESS)
+    if (rx->desc == INVALID_ADDRESS) {
+        ivd("ALLOC FAILED rx desc");
         goto err2;
+    }
     rx->data = allocate(adapter->contiguous, adapter->rx_data_slot_cnt * sizeof(*rx->data));
-    if (rx->data == INVALID_ADDRESS)
+    if (rx->data == INVALID_ADDRESS) {
+        ivd("ALLOC FAILED rx data");
         goto err3;
+    }
     rx->q_res = allocate(adapter->contiguous, sizeof(*rx->q_res));
     if (rx->q_res == INVALID_ADDRESS)
         goto err4;
@@ -740,6 +764,8 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx, u32 index)
     cmd->create_rx_queue.rx_data_ring_addr = htobe64(physical_from_virtual(rx->data));
     cmd->create_rx_queue.queue_page_list_id = htobe32(id);
     cmd->create_rx_queue.packet_buffer_size = htobe16(PAGESIZE / 2);
+    ivd("CREATE_RX queue_id=%d index=%d ntfy_id=%d qpl_id=%d rx_ring_size=%d rx_buff_ring_size=%d pkt_buf_size=%d desc_cnt=%d data_slots=%d",
+        index, index, id, id, 0, 0, PAGESIZE / 2, adapter->rx_desc_cnt, adapter->rx_data_slot_cnt);
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
     if (!success)
         goto err5;
@@ -775,9 +801,12 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx, u32 index)
 
 static boolean gve_setup_queues(gve adapter)
 {
-    if (!gve_create_tx_queue(adapter, &adapter->tx, 0))
+    if (!gve_create_tx_queue(adapter, &adapter->tx, 0)) {
+        ivd("create_tx_queue failed");
         return false;
+    }
     if (!gve_create_rx_queue(adapter, &adapter->rx, 0)) {
+        ivd("create_rx_queue failed");
         gve_destroy_tx_queue(adapter, &adapter->tx, 0);
         return false;
     }
