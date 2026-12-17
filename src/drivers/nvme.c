@@ -821,6 +821,8 @@ closure_function(3, 1, boolean, nvme_probe,
     n->defer_cq_head = (pci_get_vendor(d) == 0x1ae0) && (pci_get_device(d) == 0x001f);
     /* GCE C4 Hyperdisk with PCI ID 1ae0:001f stalled during CQ updates in a
      * completion burst; defer acknowledgments for this PCI ID. */
+    rprintf("NVME-HW: pci %04x:%04x defer_cq_head %d\n", pci_get_vendor(d),
+            pci_get_device(d), n->defer_cq_head);
     if (!nvme_init_sq(n, &n->asq, NVME_ASQ_ORDER))
         goto free_nvme;
     if (!nvme_init_cq(n, &n->acq, NVME_ACQ_ORDER))
