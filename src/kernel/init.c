@@ -10,7 +10,7 @@
 #include <elf64.h>
 #include <serial.h>
 
-//#define INIT_DEBUG
+#define INIT_DEBUG
 #ifdef INIT_DEBUG
 #define init_debug(x, ...) do {rprintf("INIT: " x "\n", ##__VA_ARGS__);} while(0)
 #else

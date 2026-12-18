@@ -1,0 +1,41 @@
+name: nq diagnostic NVMe boot
+on:
+  push:
+    branches:
+      - nq-diag
+  workflow_dispatch:
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ovmf bc
+      - name: Build BIOS and UEFI vsyscall images
+        run: |
+          make -j2 image TARGET=vsyscall IMAGE=output/image/bios.raw
+          make -j2 image TARGET=vsyscall ENABLE_UEFI=1 IMAGE=output/image/uefi.raw
+          ls -l output/image
+          qemu-system-x86_64 --version | head -1
+      - name: Boot legs
+        run: |
+          .github/nq/run-qemu.sh uefi-scsi uefi scsi output/image/uefi.raw 60
+          .github/nq/run-qemu.sh bios-scsi bios scsi output/image/bios.raw 60
+          .github/nq/run-qemu.sh uefi-nvme uefi nvme output/image/uefi.raw 60
+          .github/nq/run-qemu.sh bios-nvme bios nvme output/image/bios.raw 60
+          .github/nq/run-qemu.sh uefi-nvme-direct uefi nvme-direct output/image/uefi.raw 60
+          .github/nq/run-qemu.sh bios-nvme-direct bios nvme-direct output/image/bios.raw 60
+      - name: Show logs
+        if: always()
+        run: |
+          for f in /tmp/nq/*.cmdline; do cat $f; done
+          for l in uefi-scsi bios-scsi uefi-nvme bios-nvme uefi-nvme-direct bios-nvme-direct; do
+            echo "=================== $l (exit $(cat /tmp/nq/$l.status))"
+            grep -v '^UEFI:' /tmp/nq/$l.serial | head -150
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nq-diag-logs
+          path: /tmp/nq

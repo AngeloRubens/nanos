@@ -108,6 +108,11 @@
 #define AMZN_BDEV_SIZE  32
 
 //#define NVME_DEBUG
+#define NVQ(x, ...) do {rprintf("NVQ: " x "\n", ##__VA_ARGS__);} while(0)
+static int nvq_admin_irqs, nvq_io_irqs, nvq_io_cmds, nvq_io_done;
+static struct timer nvq_timer;
+static closure_struct_type(timer_handler) nvq_tick_c;
+static void *nvq_n;
 #ifdef NVME_DEBUG
 #define nvme_debug(x, ...) do {rprintf("NVMe: " x "\n", ##__VA_ARGS__);} while(0)
 #else
@@ -365,6 +370,10 @@ static void nvme_service_pending(nvme n, boolean allocate)
                    req->blocks.start, req->blocks.start + nlb, cmd->id);
         sqe->cdw10 = req->blocks.start;
         sqe->cdw12 = nlb - 1;
+        nvq_io_cmds++;
+        if (nvq_io_cmds <= 12)
+            NVQ("io cmd #%d %c ns %d lba %lx nlb %ld prp1 %lx prp2 %lx", nvq_io_cmds,
+                req->write ? 'w' : 'r', req->namespace, req->blocks.start, nlb, sqe->dptr.prp1, sqe->dptr.prp2);
         cmd->req = req;
         req->pending_cmds++;
         req->blocks.start += nlb;
@@ -404,6 +413,7 @@ closure_func_basic(thunk, void, nvme_io_irq)
 {
     nvme_debug("%s", func_ss);
     nvme n = struct_from_closure(nvme, io_irq);
+    nvq_io_irqs++;
     spin_lock(&n->lock);
     boolean done_empty = list_empty(&n->done_reqs);
     struct nvme_cqe *cqe;
@@ -414,6 +424,9 @@ closure_func_basic(thunk, void, nvme_io_irq)
         nvme_ioreq req = cmd->req;
         list_insert_before(list_begin(&n->free_cmds), &cmd->l);
         int sc = NVME_STATUS_CODE(cqe->dw3);
+        nvq_io_done++;
+        if (nvq_io_done <= 12)
+            NVQ("io cqe #%d cid %d sc %x", nvq_io_done, NVME_CMD_ID(cqe->dw3), sc);
         u64 remaining = range_span(req->blocks);
         if ((sc != NVME_SC_OK) && (remaining != 0))
             list_delete(&req->l);   /* remove from pending list */
@@ -455,6 +468,7 @@ closure_function(4, 0, void, nvme_ns_attach,
     nvme n = bound(n);
     u32 ns_id = bound(ns_id);
     u64 disk_size = bound(disk_size);
+    NVQ("storage attach callback ns %d size %lx", ns_id, disk_size);
     apply(bound(a),
           storage_init_req_handler(&n->req_handler, init_closure(&n->r, nvme_io, n, ns_id, false),
                                    init_closure(&n->w, nvme_io, n, ns_id, true)),
@@ -481,6 +495,7 @@ static void nvme_ns_resp_parse(nvme n, u32 ns_id, void *ns_resp,
         }
         return;
     }
+    NVQ("identify ns %d: nsze %lx flbas %x", ns_id, *(u64 *)ns_resp, *(u8 *)(ns_resp + 26));
     u64 nsze = *(u64 *)ns_resp;                 /* namespace size */
     if (nsze == 0)
         return;
@@ -492,6 +507,7 @@ static void nvme_ns_resp_parse(nvme n, u32 ns_id, void *ns_resp,
         return;
     }
     u64 disk_size = nsze * lbads;
+    NVQ("ns %d lbads %d disk_size %lx: attaching", ns_id, lbads, disk_size);
     thunk ns_attach = closure(n->general, nvme_ns_attach, n, ns_id, disk_size, a);
     if (ns_attach == INVALID_ADDRESS)
         msg_err("%s: failed to allocate NS attach closure", func_ss);
@@ -773,14 +789,35 @@ static boolean nvme_create_iocq(nvme n, storage_attach a)
 closure_func_basic(thunk, void, nvme_admin_irq)
 {
     nvme n = struct_from_closure(nvme, admin_irq);
-    nvme_debug("%s (%F)", func_ss, n->ac_handler);
+    nvq_admin_irqs++;
     nvme_cq acq = &n->acq;
+    NVQ("admin irq #%d head %d ph %d dw3 %x", nvq_admin_irqs, acq->head, acq->phase, acq->ring[acq->head].dw3);
     struct nvme_cqe *cqe = nvme_get_cqe(acq);
     if (cqe) {
+        NVQ("admin cqe cid %d sc %x dw0 %x sqhead %d", NVME_CMD_ID(cqe->dw3), NVME_STATUS_CODE(cqe->dw3), cqe->dw0, NVME_SQ_HEAD(cqe->dw2));
         n->asq.head = NVME_SQ_HEAD(cqe->dw2);
         apply(n->ac_handler, cqe);
         nvme_cq_doorbell(n, NVME_AQ_IDX, acq);
     }
+}
+
+closure_func_basic(timer_handler, void, nvq_tick, u64 expiry, u64 overruns)
+{
+    nvme n = nvq_n;
+    static int ticks;
+    if (++ticks > 12) {
+        remove_timer(kernel_timers, &nvq_timer, 0);
+        return;
+    }
+    u32 cmd = pci_cfgread(n->d, PCIR_COMMAND, 2);
+    NVQ("tick %d: pcicmd %x csts %x aq irqs %d io irqs %d io cmds %d io done %d asq h/t %d/%d acq head %d ph %d acq[0].dw3 %x acq[1].dw3 %x iocq[0].dw3 %x",
+        ticks, cmd, pci_bar_read_4(&n->bar, NVME_CSTS), nvq_admin_irqs, nvq_io_irqs, nvq_io_cmds,
+        nvq_io_done, n->asq.head, n->asq.tail, n->acq.head, n->acq.phase, n->acq.ring[0].dw3,
+        n->acq.ring[1].dw3, n->iocq.ring ? n->iocq.ring[0].dw3 : 0);
+    u64 t = pci_msix_table_addr(n->d);
+    for (int i = 0; i < 2; i++)
+        NVQ("  msix slot %d: addr %x data %x ctl %x", i, mmio_read_32(t + 16 * i),
+            mmio_read_32(t + 16 * i + 8), mmio_read_32(t + 16 * i + 12));
 }
 
 closure_function(3, 1, boolean, nvme_probe,
@@ -824,6 +861,9 @@ closure_function(3, 1, boolean, nvme_probe,
     n->ioq_order = find_order(mqes);
     if (mqes != U64_FROM_BIT(n->ioq_order))
         n->ioq_order--;
+    NVQ("pci %02x:%02x.%x vid %04x did %04x cmd %04x cap %lx vs %x dstrd %d mqes %d ioq_order %d",
+        d->bus, d->slot, d->function, pci_get_vendor(d), pci_get_device(d),
+        pci_cfgread(d, PCIR_COMMAND, 2), cap, n->vs, n->dstrd, mqes, n->ioq_order);
     nvme_debug("new controller (version %d.%d.%d), MQES %d, I/O queue order %d",
                NVME_VS_MJR(n->vs), NVME_VS_MNR(n->vs), NVME_VS_TER(n->vs), mqes, n->ioq_order);
     n->cmds = allocate_vector(general, NVME_CID_MAX + 1);
@@ -849,12 +889,16 @@ closure_function(3, 1, boolean, nvme_probe,
         }
     }
     n->d = d;
-    pci_enable_msix(d);
+    NVQ("controller ready: csts %x cc %x aqa %x", pci_bar_read_4(&n->bar, NVME_CSTS),
+        pci_bar_read_4(&n->bar, NVME_CC), pci_bar_read_4(&n->bar, NVME_AQA));
+    int nvq_ents = pci_enable_msix(d);
+    NVQ("msix entries %d (cap count %d)", nvq_ents, pci_get_msix_count(d));
     if (pci_setup_msix(d, NVME_AQ_MSIX, init_closure_func(&n->admin_irq, thunk, nvme_admin_irq),
                        ss("nvme admin")) == INVALID_PHYSICAL) {
         msg_err("%s: failed to allocate MSI-X vector", func_ss);
         goto free_cmds;
     }
+    NVQ("admin msix vector ok");
     n->attach_id = -1;
     list_init(&n->pending_reqs);
     list_init(&n->free_reqs);
@@ -862,7 +906,12 @@ closure_function(3, 1, boolean, nvme_probe,
     list_init(&n->free_cmds);
     spin_lock_init(&n->lock);
     init_closure_func(&n->bh_service, thunk, nvme_bh_service);
+    nvq_n = n;
+    init_timer(&nvq_timer);
+    register_timer(kernel_timers, &nvq_timer, CLOCK_ID_MONOTONIC, seconds(1), false, seconds(1),
+                   init_closure_func(&nvq_tick_c, timer_handler, nvq_tick));
     if (nvme_create_iocq(n, bound(a))) {
+        NVQ("probe done, io cq create submitted");
         d->driver_data = n;
         return true;
     }
