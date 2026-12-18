@@ -835,6 +835,16 @@ closure_function(3, 1, boolean, nvme_probe,
                     NVME_AQA_ASQS(U64_FROM_BIT(NVME_ASQ_ORDER)));
     pci_bar_write_8(&n->bar, NVME_ASQ, physical_from_virtual(n->asq.ring));
     pci_bar_write_8(&n->bar, NVME_ACQ, physical_from_virtual(n->acq.ring));
+
+    /* MSI-X must be enabled before the controller is: QEMU's NVMe model only
+     * claims the admin CQ vector at CC.EN if MSI-X is already enabled, and
+     * silently drops interrupts for a vector that was never claimed. Enabling
+     * it later leaves every admin completion without an interrupt. */
+    n->d = d;
+    if (!pci_enable_msix(d)) {
+        msg_err("%s: MSI-X not supported", func_ss);
+        goto free_cmds;
+    }
     pci_bar_write_4(&n->bar, NVME_CC, NVME_CC_IOCQES(find_order(sizeof(struct nvme_cqe)))
                     | NVME_CC_IOSQES(find_order(sizeof(struct nvme_sqe))) | NVME_CC_EN);
     retries = 0;
@@ -845,15 +855,13 @@ closure_function(3, 1, boolean, nvme_probe,
             kernel_delay(milliseconds(1 << retries));
         } else {
             msg_err("%s: failed to enable controller", func_ss);
-            goto free_cmds;
+            goto disable_msix;
         }
     }
-    n->d = d;
-    pci_enable_msix(d);
     if (pci_setup_msix(d, NVME_AQ_MSIX, init_closure_func(&n->admin_irq, thunk, nvme_admin_irq),
                        ss("nvme admin")) == INVALID_PHYSICAL) {
         msg_err("%s: failed to allocate MSI-X vector", func_ss);
-        goto free_cmds;
+        goto disable_msix;
     }
     n->attach_id = -1;
     list_init(&n->pending_reqs);
@@ -866,6 +874,8 @@ closure_function(3, 1, boolean, nvme_probe,
         d->driver_data = n;
         return true;
     }
+  disable_msix:
+    pci_disable_msix(d);
   free_cmds:
     deallocate_vector(n->cmds);
   deinit_acq:
