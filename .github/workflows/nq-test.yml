@@ -71,3 +71,48 @@ jobs:
             /tmp/nq/*.cmdline
             /tmp/nq/*.stderr
             /tmp/nq/build.log
+  ab:
+    name: interleaved comparison on one runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: nq
+      - uses: actions/checkout@v4
+        with:
+          ref: nq-fix
+          path: src-base
+      - uses: actions/checkout@v4
+        with:
+          ref: nq-fix-cand
+          path: src-cand
+      - uses: actions/checkout@v4
+        with:
+          ref: nq-fix-cand
+          path: src-forced
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ovmf bc
+      - name: Force the deferred CQ acknowledgement path in src-forced
+        run: |
+          sed -i 's/(pci_get_vendor(d) == 0x1ae0) \&\& (pci_get_device(d) == 0x001f)/(pci_get_vendor(d) == 0x1b36) \&\& (pci_get_device(d) == 0x0010)/' src-forced/src/drivers/nvme.c
+          grep -n "defer_cq_head =" src-forced/src/drivers/nvme.c
+          for d in src-base src-cand src-forced; do git -C $d log --oneline -1; done
+      - name: Run interleaved comparison
+        run: |
+          qemu-system-x86_64 --version | head -1
+          nq/.github/nq/ab.sh 10 nq base=src-base cand=src-cand forced=src-forced
+      - name: Summary
+        if: always()
+        run: cat /tmp/nq/summary.txt | cut -c1-300; cat /tmp/nq/*.kernel.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nq-ab
+          path: |
+            /tmp/nq/summary.txt
+            /tmp/nq/*.serial
+            /tmp/nq/*.status
+            /tmp/nq/*.seconds
+            /tmp/nq/*.cmdline
+            /tmp/nq/*.kernel.sha256
