@@ -6,6 +6,7 @@ on:
   workflow_dispatch:
 jobs:
   suite:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60

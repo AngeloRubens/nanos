@@ -5,6 +5,7 @@
 # Repeat 1 also corrupts one byte of the written file between the boots (the verify boot must then fail).
 set -u
 reps=$1; nq=$(realpath "$2"); shift 2
+specs=(); for spec in "$@"; do specs+=("${spec%%=*}=$(realpath "${spec#*=}")"); done
 out=/tmp/nq; mkdir -p $out
 cd "$nq/.github/nq" && gcc -O2 -o $out/gen nvqtest.c && gcc -O2 -static -o $out/nvqtest nvqtest.c || exit 1
 $out/gen gen $out/big.bin 8388608 1 > $out/big.hash || exit 1
@@ -20,7 +21,7 @@ cat > $out/nvq.manifest <<EOM
 )
 EOM
 names=()
-for spec in "$@"; do
+for spec in "${specs[@]}"; do
   name=${spec%%=*}; src=$(realpath "${spec#*=}"); names+=($name)
   ( cd "$src" && make -j2 image TARGET=vsyscall ENABLE_UEFI=1 IMAGE=$out/dummy-$name.raw > $out/build-$name.log 2>&1 || { tail -30 $out/build-$name.log; exit 1; }
     mk=output/tools/bin/mkfs; kimg=output/platform/pc/bin/kernel.img
