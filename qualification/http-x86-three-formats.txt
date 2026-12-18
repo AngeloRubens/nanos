@@ -1,0 +1,58 @@
+Real HTTP payload and reset test results
+
+Tested kernel artifact
+
+- nanos-hwtest x86_64 from fork Actions run 48989841512.
+- COMMIT: 7bd529f385c737496eb13d14fba66d1d7dfce1c8 (gve-hwfinal; production
+  driver based on gve-fixes 1fce30cc, with temporary hardware logging and the
+  scheduled reset hook).
+- Static HTTP server artifact from fork Actions run 49031601601. It serves an
+  8 MiB deterministic payload and pins SHA-256
+  22f8ee665812708352f0e5c1f7a8204cbb5c052545902c253b991683fade83f3.
+- The host client checked the payload length and digest for every completed
+  response. The evidence checker correlated each request interval against
+  Cloud Logging reset firing and completion timestamps.
+
+Results
+
+| Machine | Format | Queue pairs | Successful responses | Payload verified | Reset results |
+|---|---|---:|---:|---:|---|
+| N2, n2-standard-2 | GQI-QPL | 1 | 16 / 16 | 128 MiB | 3 / 3 SUCCESS |
+| C3, c3-standard-4 | DQO-RDA | 4 | 16 / 16 | 128 MiB | 3 / 3 SUCCESS |
+| N4, n4-standard-2 | DQO-QPL | 2 | 16 / 16 | 128 MiB | 3 / 3 SUCCESS |
+
+Each run performed two parallel transfers before the reset sequence, ten paced
+transfers during it, and four parallel transfers afterward. The recorded request
+intervals from both workers overlap every reset firing through its successful
+completion. All 48 completed responses matched the expected 8 MiB length and
+SHA-256; no corruption or interruption occurred. Total verified payload was
+384 MiB. These runs validate real TCP payload delivery and short reset-under-load
+recovery on the three listed configurations.
+
+Evidence is in logs/http/{gqi-final1,dqorda-final2,dqoqpl-final1}/. Each folder
+contains the host download log, serial Cloud Logging JSON, machine metadata when
+it was captured, and the check-evidence.py result. The DQO-RDA instance was
+deleted before its complete instance description was saved; its machine type,
+four queues, format, server readiness and all reset events are confirmed by the
+GCP create output and serial Cloud Logging. No complete instance JSON is claimed
+for that run.
+
+The final tests used one short-lived Spot VM per configuration. Each payload
+egress was limited to 128 MiB per format, 384 MiB total. Estimated compute and
+payload-egress cost is below EUR 1, within the agreed EUR 5 cap; this is a
+resource-based estimate, not a finalized billing report. All HTTP instances,
+disks, images, firewall rule and the HTTP test bucket have been deleted. GCP
+inventory confirmed no remaining resources with the nv-http prefix and no HTTP
+test bucket/rule.
+
+Not established: RSS distribution across queues, a throughput benchmark, a long
+soak, GQI-RDA (not offered by these device families), and HTTP behavior on C4.
+The first experimental GQI attempt had a 15-second client timeout and one
+response stopped at 5.86 MiB; a later exploratory attempt had a 25-second cap and
+one response stopped at 7.17 MiB. Those are retained under logs/http/attempts/;
+they are excluded from the final 48-response result. A separate DQO-RDA setup
+attempt timed out because the temporary firewall allowlist had the previous host
+egress IP; the allowlist was corrected before the successful final run. The
+DQO-RDA Admin Activity insert record is saved as a metadata fragment in
+logs/http/dqorda-final2/insert-audit.json; the full instance description was not
+captured before the VM was deleted.

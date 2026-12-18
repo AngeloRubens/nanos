@@ -1,0 +1,76 @@
+Real HTTP payload and reset test on GCE Arm (aarch64)
+
+Tested kernel
+- Branch ar-final of the fork AngeloRubens/nanos, commit 8e2ccdabd3066e2a2b47c1c220627d78402685f0.
+  It is gve-hwfinal-arm 6bb7a8d6 (gve-fixes 1fce30cc, passive GVE-HW logging,
+  scheduled reset hook, aarch64 ISB fix) plus one commit that changes only
+  .github/workflows/hwtest.yml and adds hwtest/http/server.go. No kernel source
+  differs from 6bb7a8d6. (The x86 HTTP runs used 7bd529f3, the base of 6bb7a8d6.)
+- Build: fork Actions run 50108412174 (hwtest build, job build-aarch64), cross
+  compiled in CI, artifact nanos-hwtest-aarch64 (kernel.img, bootaa64.efi, httpd).
+  https://github.com/AngeloRubens/nanos/actions/runs/50108412174
+- Server: the same server.go as the x86 test (8 MiB deterministic payload,
+  SHA-256 22f8ee66...83f3), built in the same CI job with GOARCH=arm64 CGO_ENABLED=0,
+  static ELF checked by file(1).
+- Client: the same scripts/http/downloads.sh and check-evidence.py as x86, run
+  from the workstation: 2 clients, 2 requests before, 10 during (512 KiB/s each),
+  4 after; resets armed after 120 s, 3 resets, interval 20 s. The checker requires
+  both clients to overlap every reset and all 16 SHA-256 to match.
+- Images created with ops (kernel path containing "arm", bootaa64.efi in
+  ~/.ops/0.1.55-arm, Flavor t2a-standard-2, GVNIC feature present on the image).
+  One image (ar-http) was used for all three families.
+
+Results (all in us-central1-a, Spot, max-run-duration 6m, one VM at a time)
+
+| Family | Machine | Format | Queue pairs | Downloads OK of 16 | Resets | Checker |
+|---|---|---|---:|---|---|---|
+| T2A boot 1 | t2a-standard-2 | GQI-QPL | 1 (device max 1 on 2 vCPU) | 16 | 3/3 SUCCESS, 33-34 ms | pass |
+| T2A boot 2 | t2a-standard-2 | GQI-QPL | 1 | 16 | 3/3 SUCCESS, 36 ms | pass |
+| C4A boot 1 | c4a-standard-4 | DQO-RDA | 4 | 16 | 3/3 SUCCESS, 336-340 ms | pass |
+| C4A boot 2 | c4a-standard-4 | DQO-RDA | 4 | 16 | 3/3 SUCCESS, 340-349 ms | pass |
+| N4A boot 1 | n4a-standard-2 | DQO-QPL | 2 | 16 | 3/3 SUCCESS, 301-305 ms | pass |
+
+Every boot: 16 of 16 responses with correct length and SHA-256 (128 MiB verified),
+no interrupted request, no corrupt response, no "admin cmd FAILED". Downloads
+continued through every reset and after the third; the during-phase requests of
+both clients overlapped each reset (checker result). Total verified payload
+640 MiB over five boots. N4A booted with the aarch64 ISB fix in the kernel.
+
+Raw logs: logs/ar/<vm>/ (host download log, serial Cloud Logging JSON, direct
+serial output, instance JSON, create log, evidence.json). The runner script
+and image config are in logs/ar/run.sh and logs/ar/cfg.json.
+
+Failed first attempt, disclosed: the first T2A VM (also named ar-t2a-1) was
+probed with an HTTP health check that answered too early; the client's first
+HEAD request timed out after 10 s and the client exited with "FAIL payload HEAD"
+after about 10 s. The VM was deleted. The cause was not investigated further:
+in that boot the guest counters (rx_pkts 10 to 15 in 40 s) show that almost no
+client traffic reached the guest, so the client was started before the path was
+usable. The harness was changed to wait for a successful HEAD /payload and then
+15 s more, and the same VM name was reused for the repeat (its Cloud Logging
+JSON therefore holds both boots; attempts are separated by timestamp; the first
+client log is logs/ar/ar-t2a-1/attempt1-downloads.log). This counts as one of
+the three T2A VM creations. Other families: one failure-free creation per run.
+
+Not covered
+- Only one queue on T2A (the device reports max 1), so no multi-queue GQI on Arm.
+- RSS distribution across queues, throughput benchmark, long soak: not measured.
+  On C4A and N4A the payload stream is a few TCP connections; per-queue counters
+  are not logged by the hwtest driver.
+- GQI-RDA is not offered on any family. C4A GQI-QPL (also offered) and N4A GQI-QPL
+  were not forced; C4A and N4A used the default format chosen by the driver
+  (DQO-RDA and DQO-QPL).
+- Only the smallest sizes (t2a-standard-2, c4a-standard-4, n4a-standard-2) and
+  one zone were run; the clients are a workstation outside GCP over the internet.
+- N4A was run once, as requested; C4A and T2A twice.
+
+Cost (resource-based estimate, not a billing report): six Spot VM creations of at
+most 6 minutes each (about 5 to 6 minutes of runtime), the larger being
+c4a-standard-4; 10 GB boot disks (hyperdisk-balanced on C4A and N4A); about
+0.8 GiB of payload egress. Estimated total below EUR 0.5, well under the 1.5 EUR
+stop level and the EUR 5 cap. Earlier usage is not included.
+
+Cleanup: the VMs (auto-deleted boot disks), image ar-http, firewall rule
+ar-http-8080 and bucket ar-nanos-gve-test-img were deleted; inventory in logs/ar/inventory.txt
+(instances 0, disks 0; the remaining images, firewall rule xg-http and bucket
+xg-nanos-img belong to another agent).

@@ -1,0 +1,134 @@
+gVNIC driver on GCE x86: download throughput and soak with periodic resets
+
+Date: 2026-12-17. Project nanos-gve-test, zone us-central1-a, default VPC. All resources prefixed tp-, Spot, deleted
+after each run (final inventory: logs/tp/final-inventory.txt, no instances, disks, images or buckets). Builds ran only
+in GitHub Actions on the fork AngeloRubens/nanos.
+
+LIMITS (read first)
+- These numbers describe this one small test: one boot per machine type for throughput, one soak per machine type, one
+  client VM (e2-standard-4), a deterministic payload, a Go net/http server running as the nanos program. They are NOT a
+  benchmark and say nothing about other drivers or about what the NIC can do with a better client.
+- With 4 and 16 connections the client was near its own limit (CPU 88-99% with SHA-256 checking, 58-90% without), and
+  the best figure (9.25 Gbit/s, N2, no hashing, 16 connections) is near what I believe is the e2-standard-4 network cap.
+  So for 4 and 16 connections read the result as "at least this fast", not "the guest tops out here". I did not look
+  up the VM network caps in this session. From memory, unverified: 10 Gbit/s for e2-standard-4, n2-standard-4 and
+  n4-standard-4, a higher default for c3-standard-4. Check before quoting.
+- Guest CPU use is not visible (nanos prints none). Only client CPU (from /proc/stat) was recorded.
+- One 30 s window per cell, no repetition, no confidence interval. Differences of a few percent between machine types
+  are not meaningful. A first c3 run (logs/tp/tput-c3-first-hash-only, hash pass only) gave 507/974/962 MB/s for
+  1/4/16 connections, i.e. within 2% of the run in the table.
+- The soak ran once per machine type. 20 and 10 minutes with a reset per minute is evidence, not proof.
+
+KERNEL AND SERVER
+- Fork branch tp-final (worktree /home/lop/nanos-tp), head f961b9ec = xg-final bb69b95d (gve-hwfinal 7bd529f3 + the NVMe
+  candidate + per-queue RX counters + NVME-HW id line) + cherry-pick of gve-fixes b59434c4 (GQI RX service at turnup, the
+  N2D fix; clean, no conflict, harness test included) + one commit of mine that adds only logging and the server:
+  per-queue TX counters and kernel heap numbers (general, physical, virtual huge/page allocated) in the 10 s GVE-HW
+  stats line, hwtest/http/server.go with /big, and a build-server job in hwtest.yml. No driver logic was changed.
+  The commit was not run through the gve harness suite (logging only).
+- CI run 50158244561: kernel build and server build succeeded. kernel.img/boot.img/mkfs verified against the run's
+  SHA256SUMS; the artifact COMMIT file reads f961b9ec.
+- Server: /payload = 8 MiB block (SHA-256 22f8ee66...83f3, also checked at startup). /big?n=K = the same block K times
+  without extra memory. Throughput used /big?n=8 = 64 MiB, SHA-256
+  b7711243470ce80808037902d1096cc3c92f6ec9bd93a297cdae36d12473e286,
+  computed independently with Python on the workstation.
+  The server prints "HTTP-STAT requests=.. bytes_out=.. write_errors=.." every 10 s.
+- Images (ops image create from the CI artifacts): tp-tput-uefi (c3, n4; Uefi + ConfidentialVM key as in the earlier x86
+  runs, boot disk pd-balanced on c3 and hyperdisk-balanced on n4), tp-tput-bios (n2, pd-balanced), tp-soak-uefi,
+  tp-soak-bios. Throughput images arm the reset hook at 100000 s only to get the stats lines (no reset happens).
+  No queue cap. Negotiated: c3 DQO-RDA 4 queues; n4 DQO-QPL (flags dqo 1, dqo_qpl 1) 4 queues; n2 GQI-QPL 2 queues
+  (device max 2 of 4 vCPUs); n2d GQI-QPL 2 queues.
+- Client: tp-client, e2-standard-4 Spot, Ubuntu 24.04, curl 8.5.0, same zone, test VM reached by its internal address
+  (test VMs had no external address). Every download is piped into sha256sum and compared with the pinned digest.
+  A download started before the 30 s deadline is finished and counted. "aggregate" = verified bytes of all downloads /
+  time from first start to last end of the phase. The second pass ("nohash") only writes to /dev/null and checks size and
+  HTTP status: it is NOT a SHA check; it only shows what the client hashing costs.
+
+TASK 1: THROUGHPUT, 30 s per cell (MB/s = 10^6 bytes/s; every counted download SHA-256 verified in the first pass)
+machine, format, queues        conns  files ok/started  aggregate MB/s (Gbit/s)  client CPU | nohash MB/s (Gbit/s)  client CPU
+c3-standard-4 DQO-RDA 4 q        1      225/225         509.5 (4.08)             40%    |    590.2 (4.72)            21%
+                                 4      446/446         992.8 (7.94)             92%    |   1068.7 (8.55)            70%
+                                16      454/454         977.1 (7.82)             97%    |   1069.0 (8.55)            81%
+n4-standard-4 DQO-QPL 4 q        1      241/241         538.6 (4.31)             42%    |    627.8 (5.02)            22%
+                                 4      428/428         955.3 (7.64)             91%    |   1003.2 (8.03)            70%
+                                16      440/440         947.2 (7.58)             97%    |   1022.5 (8.18)            82%
+n2-standard-4 GQI-QPL 2 q        1      230/230         516.7 (4.13)             40%    |    566.2 (4.53)            18%
+                                 4      422/422         943.8 (7.55)             88%    |    895.6 (7.16)            58%
+                                16      452/452         1001.9 (8.01)            99%    |   1156.2 (9.25)            90%
+All 3 x 3 x 2 phases: 0 bad downloads (no corrupt, no interrupted, no wrong size), 0 "admin cmd FAILED", 0 watchdog
+lines, server write_errors=0 in every run. The 1-connection rows are lower than the others mostly because a single TCP
+flow (and the per-file process start of curl + sha256sum) is the limit, not necessarily the driver.
+Raw: logs/tp/tput-{c3,n4,n2}/ (client/tput.log, client/tput-nohash.log, serial-port.txt, serial-cloud.json);
+summaries: python3 scripts/http/tp-summarize.py tput|tput-nohash RUNDIR.
+
+Per-queue counters (last 10 s stats line of each run; cumulative over the VM life, both passes; no reset happened)
+- c3 (4 queues): RX packets 25/25/25/25 %, TX packets 25/26/25/25 %, TX 165.7 GB total.
+- n4 (4 queues): RX packets 25/28/24/24 %, TX packets 26/24/25/25 %, TX 161.3 GB.
+- n2 (2 queues): RX packets 49/51 %, TX packets 50/50 %, TX 158.6 GB.
+RX is mostly ACKs (0.3 GB), TX is the payload. Traffic is spread evenly because many connections were used; with 1
+connection only one queue per direction carries it (the counters mix all phases, so that is not visible here).
+Heap: the mem line was stable during throughput runs (general allocated about 3.9 -> 4.5 MB; physical about 106 ->
+113 MB, c3); see soak for the growth check.
+
+TASK 2: SOAK, 4 parallel connections, 8 MiB /payload downloads, SHA-256 checked every file, reset every 60 s
+(existing hook of xg-final: gve_debug_reset_after=60, count, interval=60; no hook change was needed)
+
+                                        c3-standard-4 (DQO-RDA, 4 q)   n2d-standard-4 (GQI-QPL, 2 q)
+traffic duration                        1200 s (20 min)                600 s (10 min)
+resets scheduled / SUCCESS / FAILURE    19 / 19 / 0                    9 / 9 / 0
+  reset duration (driver "total")       476-517 ms                     204-235 ms
+files downloaded OK (SHA-256 right)     76944 (645.5 GB)               23899 (200.5 GB)
+files corrupt (wrong size or digest)    0                              0
+files interrupted (curl exit 18)        5                              2
+server write_errors (console)           5                              2
+"no interrupt after 3 watchdog ticks"   0                              0
+"admin cmd FAILED"                      0                              0
+driver-triggered resets besides hook    0                              0
+client throughput, first minute         543 MB/s (s 5-65)              348 MB/s (s 5-65)
+client throughput, after last reset     541 MB/s (last 60 s, last reset   348 MB/s (s 540-600; last reset
+                                         at 1142 s of uptime)           at 541 s of uptime)
+per-minute client series (MB/s)         537 554 555 553 546 535 538 546 542 538 533 530 528 531 530 530 532 531 528 541
+                                         (n2d) 341 325 336 326 336 333 339 328 329 348
+Interruptions: every interrupted download ended within about a second of a scheduled reset (timestamps of the client log
+against the console times of the resets; c3: 4 different resets, #1, #7, #15, #16, i.e. 15 of 19 resets had none; n2d: 2
+different resets, #6 and #7). Each interrupted file is a partial transfer (curl exit 18 = server closed early) and is not
+counted as OK; the client then immediately started a new download, which succeeded. Not diagnosed why the server side
+sees a write error at some resets and not at others (connection state lost across the queue rebuild is my guess,
+untested). Earlier runs (results-x86-gaps.txt) also allowed such interruptions at resets.
+The throughput after the last reset equals the first minute within 1% on c3 (541 vs 543) and within the noise on n2d
+(348 vs 348); the whole c3 series stays between 528 and 555 MB/s (a slow drift of about 5% from minute 10 on, not
+investigated; the last minute is back at 541). 8 MiB files give about 540 MB/s on c3 because per-file curl and
+sha256sum start-up on the 4-core client dominates; the 64 MiB files of task 1 gave 990 MB/s. The soak does not measure
+peak rate.
+N2D: the earlier "RX queue 0: no interrupt after 3 watchdog ticks" event (seen in 3 of 3 N2D boots before the fix) did not
+appear in this 10 minute soak with 9 resets (0 lines). One run, so evidence not proof.
+
+Kernel memory (GVE-HW mem line every 10 s; bytes allocated, from the console; heap_allocated of the kernel heaps)
+- c3, 139 samples: general heap 3.95 MB at 12 s, 4.55 MB at 112 s, 4.66 MB at 1312 s (+0.1 MB in the last 20 minutes);
+  physical heap 108.3 MB -> 118.0 MB at 112 s -> 118.03 MB at 1112 s (flat, max 118.03 MB), 113.0 MB in the last sample
+  after traffic stopped; virtual huge and virtual page allocated constant (1657857376256 and 1126400 bytes).
+- n2d, 78 samples: general 3.67 MB -> 4.25 MB at 92 s -> 4.31 MB at 652 s; physical 96.6 MB -> 106.3 MB at 92 s ->
+  108.7 MB (steady from 331 s) -> 103.5 MB in the last sample; virtual constant.
+- Reading: a step in the first 100 s (Go runtime and connection state), then a plateau; no growth per reset visible
+  (19 resets on c3, 9 on n2d). The step of +0.6 MB (general) and +10 MB (physical) before the first reset is not
+  attributed. "PFN/page list counts" are not printed by this kernel; the physical heap figure includes the DMA/QPL pages
+  the driver allocates, so a per-reset leak of the page lists would show up there. A leak smaller than the sampling
+  resolution (a few KB per reset) could not be seen. Per-queue counters in the soak are cleared by each reset (the last
+  stats line shows 40.7 GB TX on c3 against 645 GB served by the server), so they were not used for totals.
+- Per-queue counters at the end: c3 RX 25/25/24/25 %, TX 24/25/25/25 %; n2d RX 49/51 %, TX 50/50 %.
+
+HOW TO REPEAT
+scripts/http/tp-run.sh NAME MACHINE IMAGE DISKTYPE tput|soak SECS OUTDIR MAXRUN [WORKERS] (needs tp-client with
+tp-tput-client.sh, tp-tput-both.sh, tp-soak-client.sh in its home), scripts/http/tp-summarize.py,
+scripts/http/tp-soak-analyze.py. Raw logs: logs/tp/{tput-c3,tput-n4,tput-n2,soak-c3,soak-n2d}. Kept as evidence of
+mistakes: logs/tp/failed-n4-client-not-started (my quoting bug, the client script never started, no numbers used) and
+logs/tp/tput-c3-first-hash-only.
+Run-time notes: for the soak the orchestrator waited until its timeout instead of noticing the client had finished
+(its completion check does not match for soak mode), so the VM lived about 2-3 minutes longer than needed; no effect on
+the results.
+
+COST (estimate, not read from billing)
+VM time: c3 about 5 + 5 + 27 min, n4 about 5, n2 about 5, n2d about 14, e2-standard-4 client about 100 min, all Spot, plus
+10 GB disks, 4 small images and a bucket for about 1.5 hours; one aborted n4 and one aborted n2 (deleted at once).
+At on-demand prices this would be well under 0.5 EUR; at Spot prices roughly 0.1-0.2 EUR. Internal traffic in one zone is
+free. Well under the 1 EUR limit.

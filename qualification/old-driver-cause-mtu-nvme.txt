@@ -1,0 +1,183 @@
+Three hardware investigations for the nanos gVNIC work (prefix iv-)
+
+Date: 2026-12-17. Project nanos-gve-test, zone us-central1-a, all VMs Spot with max-run-duration 6m, one guest VM at a time
+(task B also had the client VM iv-client alongside the guest), deleted after each run. Builds only in GitHub Actions on the fork
+AngeloRubens/nanos. Raw logs: logs/iv/ (A-n2, A-c3, B-c3, B-n2, B-c3-run1-too-early, C/). Scripts: scripts/iv-*.sh.
+Nothing was run beyond what is listed. Every "serial" line quoted below is copied from the files named.
+
+
+TASK A  Why the old driver (master 70f021e9) prints "GVE: failed to set up TX/RX queues"
+
+Method
+- Branch iv-master-dbg of the fork = mt-master 1bbf256c + one commit 8b1af526 (diff: logs/iv/iv-master-dbg.diff). The commit only
+  adds logging to src/drivers/gve.c (plus the new branch name in the CI workflow): the opcode and signed status of every admin
+  command that does not return status 1 or times out, the DESCRIBE_DEVICE fields, the fields sent in CONFIGURE_DEVICE_RESOURCES,
+  REGISTER_PAGE_LIST, CREATE_TX_QUEUE and CREATE_RX_QUEUE, and a line at every allocation failure of the queue setup. No logic change.
+  Note the old driver already prints "failed to set up" from gve_init (line 813 in master) after gve_setup_queues returns false.
+- CI run 50158093276 (build success), artifact nanos-hwtest-x86_64 (COMMIT 8b1af526). ops image with the BIOS recipe
+  (n2-standard-2, pd-balanced) and the UEFI recipe (c3-standard-4, pd-balanced, Uefi + ConfidentialVM true in the config, as in
+  mt-mkimages.sh). One boot each, serial read directly from the console 60 s after creation.
+
+Evidence (logs/iv/A-n2/serial-direct.txt, logs/iv/A-c3/serial-direct.txt; the extracted lines are in evidence-lines.txt of each dir)
+n2-standard-2 (BIOS):
+  GVE-IVD: DESC max_reg_pages=4096 tx_entries=1024 rx_entries=1024 def_queues=1 mtu=1460 counters=2 tx_pages_qpl=64 rx_pages_qpl=1024 num_opts=4 total_len=108
+  GVE-IVD: CFG_DEV_RES num_counters=2 num_irq_dbs=2 irq_db_stride=64 ntfy_base=0 format=2 evt_size=4096 irq_db_size=128
+  GVE-IVD: REG_PAGE_LIST id=0 num_pages=64 bytes=262144
+  GVE-IVD: CREATE_TX queue_id=0 qpl_id=0 ntfy_id=0 tx_ring_size=0 tx_comp_ring_size=0 desc_cnt=1024
+  GVE-IVD: ALLOC FAILED qpl id=1 bytes=4194304
+  GVE-IVD: create_rx_queue failed
+  [0.880292] GVE: failed to set up TX/RX queues
+c3-standard-4 (UEFI):
+  GVE-IVD: DESC max_reg_pages=16384 tx_entries=1024 rx_entries=1024 def_queues=4 mtu=1460 counters=8 tx_pages_qpl=64 rx_pages_qpl=1024 num_opts=7 total_len=152
+  GVE-IVD: CFG_DEV_RES num_counters=8 num_irq_dbs=2 irq_db_stride=64 ntfy_base=0 format=2 evt_size=4096 irq_db_size=128
+  GVE-IVD: REG_PAGE_LIST id=0 num_pages=64 bytes=262144
+  GVE-IVD: CREATE_TX queue_id=0 qpl_id=0 ntfy_id=0 tx_ring_size=0 tx_comp_ring_size=0 desc_cnt=1024
+  GVE-IVD: ALLOC FAILED qpl id=1 bytes=4194304
+  GVE-IVD: create_rx_queue failed
+  [2.682375] GVE: failed to set up TX/RX queues
+No "GVE-IVD: CMD FAILED" and no "CMD TIMEOUT" line on either boot: every admin command that was sent (DESCRIBE, CONFIGURE_DEVICE_RESOURCES,
+REGISTER_PAGE_LIST for the TX QPL, CREATE_TX_QUEUE) returned status 1 (passed). The RX queue creation never reaches the device.
+
+Conclusion (established on the two machines run)
+- The failing step is not an admin command and has no device status. It is the allocation of the RX queue page list in
+  gve_create_rx_queue/gve_create_qpl: rx_pages_per_qpl reported by the device is 1024 pages, so the old driver asks the contiguous
+  heap for 1024 * 4096 = 4194304 bytes in one allocate() call, and the allocation returns INVALID_ADDRESS. gve_create_rx_queue returns
+  false, gve_setup_queues destroys the TX queue and returns false, gve_init prints the message. The CREATE_RX_QUEUE command is never
+  sent.
+- In terms of the new driver this is the "2 MiB allocation limit of the contiguous heap" fix (gve-traceability.md C7: the GQI RX
+  page list is built in chunks of at most 2 MiB because the heap serves no request above 2 MiB). I did not instrument the heap, so the
+  statement "the heap refuses above 2 MiB" rests on that earlier finding plus this evidence (4 MiB refused, 256 KiB served), not on a
+  new measurement of the limit.
+- Not the cause on these two boots: num_irq_dbs (CONFIGURE_DEVICE_RESOURCES passed with num_irq_dbs=2), ring halving after a device refusal
+  (no refusal happened), DQO teardown (no DQO queue was created: the old driver sends format 2 = GQI-QPL on both machines, including on C3,
+  which offers DQO-RDA).
+Limits
+- Only n2-standard-2 and c3-standard-4, one boot each. The other families of master-baseline.txt (N2D, N4, C3D, C4, C4D, T2A, C4A) were not
+  rerun. rx_pages_qpl on them was not read, so "same cause everywhere" is not shown. N2 and C3 differ in family and in boot mode
+  (BIOS vs UEFI) and show the identical failure, which makes a common cause likely, nothing more.
+- If the allocation were made to work, the next step could still fail (the old driver would then send CREATE_RX_QUEUE with the field
+  values it builds); that was not tested. The "ring halving" and "DQO teardown" items of the new driver are therefore not shown to be
+  irrelevant for other families, only not reached here.
+- The tx_ring_size/rx_ring_size/rx_buff_ring_size fields printed as 0 are the values the old driver leaves at zero in the command (it
+  does not set them); they were not changed.
+
+
+TASK B  MTU other than 1460 (custom VPC iv-net, MTU 8896)
+
+Method
+- Network iv-net (custom, mtu 8896), subnet iv-sub 10.77.0.0/24 us-central1, firewall tcp:8080 and icmp from the workstation address and from
+  the subnet (target tag iv-http) and a second rule for the subnet. Deleted afterwards.
+- Kernel: branch xg-final of the fork, commit bb69b95d (CI run 50115157232): gve-hwfinal 7bd529f3 + NVMe commits + per-queue RX
+  counters + NVME-HW log line. Images made with ops (BIOS for N2, UEFI for C3), HTTP payload server artifacts/http-server/httpd-amd64,
+  ManifestPassthrough gve_debug_reset_after=120, gve_debug_reset_count=1, gve_debug_reset_interval=20, no queue cap.
+- Guest VMs: c3-standard-4 (UEFI, pd-balanced) and n2-standard-2 (BIOS, pd-balanced) with nic-type GVNIC in iv-net.
+- Client: iv-client, e2-small Spot, debian-12, no external address, in the same subnet; it runs the startup script
+  scripts/iv-client-startup.sh (output read from its serial console, logs/iv/B-*/client-serial.txt). The client NIC shows mtu 8896.
+  Sequence: three isolated ICMP bursts (20 echo requests each, DF set: sizes 56, 1432, 8868 bytes of payload, i.e. IP packets of
+  84, 1460, 8896 bytes), 8 downloads of the 8 MiB payload at full speed, then four workers downloading back to back for 60 s across the
+  forced reset (guest uptime 120 s), then 4 more downloads. Every download is checked for HTTP 200, size and SHA-256 (pinned
+  22f8ee66...83f3).
+- A first C3 attempt (logs/iv/B-c3-run1-too-early) had a client that finished all downloads about 55 s before the reset: kept for
+  disclosure, not used for the reset claim. Its pings and downloads also passed.
+
+Evidence
+MTU line printed by the driver (serial-direct.txt):
+  C3  (DQO-RDA, 4 queues): GVE: MAC 42:01:0a:4d:00:04 MTU 1894 TX-desc 1024 RX-desc 1024 format DQO-RDA
+  N2  (GQI-QPL, 1 queue):  GVE: MAC 42:01:0a:4d:00:06 MTU 2028 TX-desc 1024 RX-desc 1024 format GQI-QPL
+  (for comparison on the default network the same driver prints MTU 1460, see logs/xg and the old-driver DESC lines above)
+  The reported value is neither 1460, 1500 nor 8896: it is what the device descriptor returns in the mtu field on this network, and it
+  differs by family (1894 vs 2028). I do not know why; the VPC and the client NIC are at 8896 and the client's 8868-byte pings pass.
+  The driver uses the descriptor value as netif->mtu (gve_main.c:1210, gve_adminq.c:307).
+Downloads (client-serial.txt, counts of "IVC DL" lines):
+  C3: 8 full-speed OK, 833 OK during the 60 s window, 4 OK after, 0 failed, 0 bad checksum; 845 of 845 with rc=0 and the right SHA-256
+  N2: 8 OK, 840 OK during, 4 OK after, 0 failed
+  Total 1,693 verified 8 MiB downloads (about 13 GiB) from inside the VPC. Speed per full-speed download about 340-540 MB/s on C3.
+Forced reset (guest serial and Cloud Logging):
+  C3: [122476 ms] debug reset 1 of 1 firing; [123057 ms] reset SUMMARY: SUCCESS, total 553 ms (Cloud Logging 21:26:46.90 to 21:26:47.48 UTC).
+      Four downloads in flight at that moment took about 1.04-1.08 s each instead of ~0.03 s (client times 21:26:48.18-48.31) and finished with
+      the right SHA-256 (TCP retransmission). No download was interrupted.
+  N2: [120849 ms] debug reset 1 of 1 firing; [121002 ms] reset SUMMARY: SUCCESS, total 138 ms. The slowest download took 1.45 s
+      (21:32:25.44), others about 1.04 s, all correct. No download was interrupted.
+Frame sizes seen by the guest (GVE-HW stats lines, cumulative rx_pkts/rx_bytes/tx_pkts/tx_bytes every 10 s; deltas over the window of an
+ICMP burst):
+  C3: burst of 20 pings of 1460-byte IP packets: rx +21 pkts +29522 bytes (20 x 1474 = 29480, i.e. one frame each incl. 14 byte Ethernet header).
+      burst of 20 pings of 8896-byte IP packets (window 92.5 s to 102.5 s): rx +22 pkts +178284 bytes (20 x 8910 = 178200): one frame
+      of 8910 bytes per request, received and answered; the client got 20 of 20 replies (rtt avg 0.268 ms).
+      tx for the same window: +102 pkts +181004 bytes: 5 frames per reply (20 x 5 = 100 plus two other packets) of at most 1894 bytes each
+      (5 fragments of an 8896-byte ICMP echo reply: 8876 bytes of payload / (1894-20) rounds up to 5; bytes 20 x 9046 = 180920 expected,
+      181004 seen).
+  N2: 8868-byte pings (8896-byte IP packets): rx +6 pkts +35724 and +17 pkts +142602 in two consecutive windows = 23 pkts (20 requests plus a few unrelated), 178326 bytes
+      (20 x 8910 = 178200); tx +103 pkts +181046 bytes: again 5 fragments per reply (MTU 2028: ceil(8876 / 2008) = 5).
+  TCP: during the downloads tx_bytes/tx_pkts is about 1512 bytes per packet on both (C3, stats lines [132493 ms] to [142493 ms]: tx_bytes 2340186436 - 1103350620 = 1236835816
+  over tx_pkts 1547536 - 729624 = 817912 packets = 1512 bytes per packet). The rx side of
+  a download is only ACKs (about 55 bytes per packet), so no jumbo TCP segment was received.
+
+Conclusion
+- On iv-net (MTU 8896) both formats come up (DQO-RDA 4 queues on C3, GQI-QPL on N2), carry 845 and 852 verified 8 MiB downloads
+  from a same-VPC client, and survive a forced reset with traffic in flight.
+- The MTU the guest uses is the descriptor value (1894 on C3, 2028 on N2) and not the VPC MTU. The guest therefore never advertises or
+  sends frames above that.
+- Received frames above 1500 and above one RX buffer are handled: 8910-byte frames (about five 2048-byte RX buffers; PAGESIZE/2 per
+  buffer, gve_priv.h GVE_DQO_BUF_SIZE) were reassembled correctly on both the DQO multi-buffer path (C3) and the GQI path (N2) 20 of 20 times
+  each, and the echo replies came back.
+- Nothing failed, so there is no log line or code location to blame. Two behaviours worth knowing, neither a driver fault found here:
+  (1) the guest TCP MSS is fixed at 1460 at build time (src/net/lwipopts.h:65 TCP_MSS 1460), so guest TCP transmit never uses frames above
+  about 1514 bytes whatever the network MTU, which is the observed 1512 bytes/packet;
+  (2) a guest-originated IP packet above the netif MTU (the 8896-byte echo reply, because the request was larger than the guest's own
+  MTU) was fragmented to the descriptor MTU, as the tx counters show.
+Limits
+- One boot per family. RX jumbo was exercised with ICMP only (the guest HTTP server has no upload endpoint), so no TCP segment above 1500
+  was received by the guest and TCP-level jumbo RX, and RX of such frames while the RX rings are under load, is not covered.
+  The packet-size inference for the tx fragments is derived from counters (packets and bytes), no capture of the wire.
+- Packet-size counters are per 10 s window; bursts were isolated but the deltas include a few unrelated packets (ARP, probes).
+- The workstation check (HEAD over the internet to the external address, logs/iv/B-*/ws-head.txt) only shows reachability, no size claim.
+- Whether the descriptor field is a deliberate device value or reflects something else (1894, 2028) was not investigated.
+- The reset hook fired once per boot (count 1), not three times.
+
+
+TASK C  NVMe CQ doorbell workaround baseline on C3D and C4D
+
+Method
+- Kernel images: mt-master 1bbf256c (stock master, CI run 50133509562, artifact copy in logs/mt/work/master) as variant S, mt-nvme
+  432fc26b (master + the three NVMe commits, run 50133509412) as variant F. Same server binary, UEFI image recipe of mt-mkimages.sh.
+- Machines: c3d-standard-4 (pd-balanced) and c4d-standard-4 (hyperdisk-balanced 10 GB), Spot, us-central1-a. Order per machine
+  S F S F S F S S (5 stock, 3 fix, interleaved). One VM at a time, each created, left 90 s, serial console read (get-serial-port-output),
+  deleted. scripts/iv-c-loop.sh; raw: logs/iv/C/<machine>-<variant><n>/serial-direct.txt; summary: logs/iv/C/summary.txt.
+- Pass = the console shows the line "NET: no network interface found" and the app line "HTTP payload ready ...". The old driver's
+  network failure is expected and ignored.
+
+Result
+machine   variant        boots  reached NET line and app marker  hang (log ends at "GVE: failed to set up TX/RX queues")
+C3D       stock (S)      5      5                                0
+C3D       with fix (F)   3      3                                0
+C4D       stock (S)      5      1 (boot S1)                      4 (S3, S5, S7, S8)
+C4D       with fix (F)   3      3                                0
+Exact last console line of the four C4D stock hangs (logs/iv/C/c4d-S3, S5, S7, S8): S3 "[2.359253]", S5 "[3.295345]", S7 "[3.774183]", S8 "[3.575570]", each followed by
+"GVE: failed to set up TX/RX queues" and nothing after it within the 90 s read (same message with different time stamps).
+Passing example: C4D S1 "[2.865092] GVE: failed to set up TX/RX queues", "[3.312533] NET: no network interface found", "HTTP payload ready ...".
+
+Conclusion
+- C3D does not need the workaround on this evidence: 5 of 5 stock boots reach the rootfs/app marker, the fix did not change that (3/3).
+- C4D does: stock master stopped after the gve failure line in 4 of 5 boots and the NVMe-fix kernel passed 3 of 3. The hang point is the same as
+  in the C4 stock runs of master-baseline.txt. That the stall is the NVMe completion queue and not something else is inferred from the earlier
+  NVMe work (the hang disappears with the CQ doorbell deferral); the logs here show only where the console stops, not an NVMe-specific
+  message.
+Limits
+- Sample sizes are small (5 and 3 boots); 4 of 5 vs 0 of 3 is suggestive, not a rate. C3D 5/5 does not prove a hang cannot happen on C3D.
+- "Within 90 s of boot": the read was taken about 90 s after the create command returned; the kernel boot lines appear within 3-4 s
+  on every passing boot, so a stall at that point is not a slow boot.
+- The old network failure was ignored by design; passing boots do not say anything about the new gve driver.
+- The kernel under test is stock master (old driver) plus, for F, the NVMe commits only. The PCI id 1ae0:001f was not re-read in these runs
+  (the xg-final run reported it for C3D and C4D earlier).
+
+
+Cost and cleanup
+- VM time (Spot): task A 2 boots of about 2 min; task B 3 guest boots of about 4-5 min (including the discarded first C3 run of about 2 min) with
+  an e2-small client each; task C 16 boots of about 2 min. In total about 45 VM-minutes on c3, c3d, c4d, n2-standard sizes and about 15 minutes
+  of e2-small; plus pd or hyperdisk boot disks for the same minutes, a few image creations, one bucket for about 40 minutes, logging reads.
+  Estimate under EUR 0.2 (Spot prices of these sizes are a few cents per hour); the 0.6 euro stop limit was not approached. The estimate is
+  computed, not read from the billing console.
+- All iv- resources were deleted: VMs iv-a-*, iv-b-*, iv-client, iv-c-*; images iv-dbg-*, iv-xg-*, iv-mt-*; bucket iv-nanos-img; firewall rules
+  iv-allow-test and iv-allow-internal; subnet iv-sub; network iv-net. Final inventory: logs/iv/final-inventory.txt (iv- instances 0, iv- disks 0,
+  own images only the tp- ones of the other agent, buckets only tp-nanos-gve-test-img, networks only default, default firewall rules only).
+- Fork branch created: iv-master-dbg (8b1af526). Not pushed anywhere else. No PR, no issue, no comment.

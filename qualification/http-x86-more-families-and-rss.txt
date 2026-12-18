@@ -1,0 +1,136 @@
+x86 GCE gVNIC gaps: HTTP with resets on C4, C3D, C4D, N2D; RSS distribution on C4 and C3
+
+Date: 2026-12-17. Project nanos-gve-test, zone us-central1-a (no family was out of stock, no second zone used).
+All VMs Spot, 4 vCPU, DELETE on termination, max run 8 min (6 min RSS, 4 min NVMe-id), one VM at a time,
+all names prefixed xg-. Builds ran only in GitHub Actions on the fork AngeloRubens/nanos.
+
+Kernel under test
+
+- Branch xg-final on the fork = gve-hwfinal 7bd529f3 (gve-fixes 1fce30cc + passive GVE-HW logging and reset hook)
+  + the three NVMe commits of fix/nvme-cq-doorbell (cherry-picked cleanly; same content as 7311d6bb)
+  + one passive logging commit: per-queue RX packet counters in the periodic GVE-HW stats line.
+- HTTP and RSS runs: commit 21dfbec7f202f544dc83e05b95b8406d374e861f, CI run
+  https://github.com/AngeloRubens/nanos/actions/runs/50108399486 (build and build-aarch64 success).
+- NVMe id check only: commit bb69b95dc1bab43bf60f22cf7b7e93ca0a06df2f (adds one NVME-HW log line printing the
+  PCI id and whether the CQ deferral is active), CI run
+  https://github.com/AngeloRubens/nanos/actions/runs/50115157232 (success).
+- Server: the existing static Go HTTP server (artifacts/http-server/httpd-amd64), 8 MiB payload, pinned SHA-256.
+- Harness: scripts/http/downloads.sh and check-evidence.py reused unchanged in logic (client: 2 before, 10 during
+  at 512 KiB/s, 4 after; three resets at 120/140/160 s after boot). New wrappers: scripts/http/run-xg.sh
+  (create VM, run client, collect console, delete VM) and scripts/http/run-xg-rss.sh. check-evidence.py got an
+  opt-in flag --allow-rss-refusal (see C4 below); no other change.
+
+Results table (HTTP with three resets; 16 downloads of 8 MiB each, SHA-256 checked)
+
+family / boot            format    queues offered/used  boot disk (VM)           downloads ok  interrupted  resets ok  checker
+C4  c4-standard-4 boot1  DQO-RDA   4 / 4                hyperdisk-balanced NVMe  16/16         0            3/3        PASS
+C4  c4-standard-4 boot2  DQO-RDA   4 / 4                hyperdisk-balanced NVMe  15/16         1            3/3        FAIL (overlap, see below)
+C4  c4-standard-4 boot3  DQO-RDA   4 / 4                hyperdisk-balanced NVMe  16/16         0            3/3        FAIL (overlap, see below)
+C3D c3d-standard-4       DQO-RDA   4 / 4                pd-balanced NVMe         16/16         0            3/3        PASS
+C4D c4d-standard-4       DQO-RDA   4 / 4                hyperdisk-balanced NVMe  16/16         0            3/3        PASS
+N2D n2d-standard-4 run1  GQI-QPL   2 / 2                pd-balanced SCSI (BIOS)  16/16         0            4 (3+1 wd) FAIL (extra reset)
+N2D n2d-standard-4 run2  GQI-QPL   2 / 2                pd-balanced SCSI (BIOS)  16/16         0            4 (3+1 wd) FAIL (extra reset)
+
+Offered device options (ids): C4, C3D, C4D: 0x3 0x4 0x6 0x9 0xa 0xb 0xe (GQI-QPL and DQO-RDA offered, DQO-RDA chosen
+by default priority); N2D: 0x3 0x6 0xa 0xb (GQI-QPL only). "Queues offered" is "device max tx/rx" in the
+"queue pairs: using N" log line; used is N (no gve_debug_queues cap). Rings 1024 on all. N2D 4 vCPU offers only 2.
+No "admin cmd FAILED" on any of them except the C4 RSS item below. No data corruption in any run: every completed
+response matched length and SHA-256 (total completed and verified responses across the seven runs: 111, 888 MiB).
+
+C4 details
+
+- Queue format DQO-RDA, 4 queues offered and used in all three boots.
+- The key-only RSS fallback line appears on C4 in every boot (and, as the log shows, once per boot; the fallback is
+  silent after the resets): "GVE: CONFIGURE_RSS (opcode 10) with the indirection table was refused by the device, status
+  0xfffffff7; the key alone was accepted, the indirection table is the device default". The raw log shows the
+  refused opcode 10 four times per boot (initial setup and each of the three resets), each followed by the successful
+  key-only retry (opcode 10 status 0x1). The checker counts that refused command as "admin cmd FAILED", so the C4
+  runs were checked with --allow-rss-refusal, which only tolerates opcode 10 status 0xfffffff7 and reports the count
+  (4 per boot).
+- C3D and C4D: the line does not appear, the full indirection table was accepted.
+- Boot1: all criteria passed. Boot2: one response interrupted (curl exit 18) by reset 1 (permitted by the protocol:
+  an interruption must fall inside a reset interval), 15/16 verified, and the checker failed because worker 1 had
+  no request spanning reset 1 and reset 3 (after the interruption the worker restarted its paced round late).
+  Boot3: 16/16, 0 interruptions, but worker 1 had no request spanning reset 2. These two failures are a
+  limitation of the client pacing (8 MiB at 512 KiB/s takes about 16 s per request, rounds are 10 s apart, an
+  interrupted or late request leaves a gap), not a driver error: all 3 resets were SUCCESS and
+  no response was corrupt. By the strict criterion defined for the earlier N2/C3/N4 runs ("two clients
+  active during each reset") only boot1 passes. I did not tune the client to make it pass.
+- A fourth C4 attempt (logs/xg/c4-attempt3-hostnet-fail) was invalid: the workstation lost its connection to
+  googleapis and the client timed out (12 interrupted requests, gcloud ConnectionError). It is excluded and
+  replaced by boot3 above. The VM was gone at the later inventory (max-run-duration/delete).
+- NVMe: the VM boots on C4 with the xg-final NVMe change in all three boots (rootfs read, networking up).
+
+N2D finding (needs attention)
+
+Both N2D runs show a fourth reset that the test did not schedule: about 5 s after scheduled reset 2 the driver logs
+"GVE: RX queue 0: no interrupt after 3 watchdog ticks, scheduling reset" (at 145.97 s in run1, 145.86 s in run2),
+and the watchdog reset completes with SUCCESS (164 and 173 ms). All 16 downloads still verified, no interruption.
+It reproduced in both runs at the same time after reset 2, so it is not a one-off. It was not seen in the earlier
+N2 run (1 queue). I did not investigate the cause (possible lost RX interrupt on queue 0 after the second reset on
+a 2-queue GQI-QPL device, or a false positive of the CQ-empty guard); no fix was attempted. The checker fails the
+runs because it requires exactly three reset summaries; the evidence is otherwise clean.
+Also: check-evidence reported "unexpected negotiated format" on n2d-repeat only because the Cloud Logging copy of
+that run lacks the early boot lines; the format line is in serial-port.txt (GQI-QPL).
+
+Boot disk types
+
+pd-balanced (C3D, N2D) and hyperdisk-balanced (C4, C4D); the machine reports the boot disk as NVMe on C4, C3D and
+C4D and as SCSI on N2D. C3D with pd-balanced is NVMe: this is the first C3D data in the handoff.
+
+NVMe controller on C4D and C3D (question from the task)
+
+With the one-line passive log commit (bb69b95d) a boot-only check on c4-standard-4, c4d-standard-4 and
+c3d-standard-4 printed on all three "NVME-HW: pci 1ae0:001f defer_cq_head 1". So C4D and C3D have the same
+controller id as C4, and the CQ deferral is active there. The C4D and C3D HTTP runs above used the xg-final
+kernel with the deferral and passed. A baseline (without the deferral) was NOT run on C3D or C4D, so whether those
+two need the workaround is not known. (The earlier scoped runs did boot C3 c3-standard-4 with it.) Raw: logs/xg/nvme-id/.
+Note this check used a different kernel build (bb69b95d) than the HTTP runs; the only difference is the log line.
+
+RSS distribution (4-queue machines; no resets: the image arms the reset hook at 100000 s only so the 10 s stats
+lines print)
+
+Driver counters: gve_main.c already keeps rx_stats.cnt/bytes per RX queue (summed in the existing stats line).
+I added, in xg-final only, one "GVE-HW: [ms] rxq N: pkts P bytes B" line per queue to the 10 s stats output.
+This is passive, derives from the existing counters, and is not in any PR branch.
+
+Load: 80 TCP connections from one source address, fixed source ports 41000-41079 (curl --local-port), 16 in parallel,
+each GET /payload of the 8 MiB file cut by a 3 s timeout (about 1 MiB received per connection).
+
+C4 (c4-standard-4, DQO-RDA, 4 queues, key-only RSS fallback, indirection table = DEVICE DEFAULT)
+  before (t=35 s, idle):  q0 11   q1 2      q2 0      q3 0       (13 packets)
+  after (settled, t=75 s): q0 14706  q1 15542  q2 12574  q3 14995 (57817 packets)
+  shares 25.4 / 26.9 / 21.7 / 25.9 percent. All 80 requests got HTTP 200. All four queues received traffic.
+C3 (c3-standard-4, DQO-RDA, 4 queues, no RSS refusal line: OUR indirection table (i mod 4) and random key accepted)
+  before (t=53 s, idle):  q0 12   q1 1      q2 0      q3 8       (21 packets)
+  after (settled, t=93 s): q0 12635  q1 13868  q2 18453  q3 14597 (59553 packets)
+  shares 21.2 / 23.3 / 31.0 / 24.5 percent. 78 of 80 requests got HTTP 200; 2 (ports 41040, 41046) returned no
+  response within 3 s (code 000), not investigated.
+
+Statement on the table in effect: on C4 it is the device default, not ours (the device refused our table and
+accepted only the key; we do not know the device's default table or hash types, only that all four queues are
+used). On C3 the device accepted our table (a LUT of i mod num_queues) and a random key: there it is ours.
+In both cases the counters are packets received per RX queue, a result of the hash and table, and 80 flows give a
+roughly even spread in this single run; this is not a statistical test, not a throughput measurement, and says
+nothing about the TX side or about C3D/C4D (not measured). The "before" counts are small idle traffic; in the boot2 HTTP run with only two client flows the
+counters were concentrated on one or two queues (C4 boot2: q0 4456, q1 0, q2 6, q3 8 before the reset window),
+consistent with a flow hash.
+
+Not covered
+
+- Throughput, long soak, TX queue distribution, RSS on C3D/C4D/N2D, more than 80 flows, different source addresses.
+- Why C4 rejects an indirection table naming more than two queues (device behaviour, known from before).
+- The N2D watchdog reset cause; no baseline comparison (gve-fixes without the hwfinal hook) for it.
+- NVMe baseline on C3D/C4D; NVMe disk performance.
+- Whether the C4 overlap failures reproduce with a better-paced client.
+
+Cost (estimate, not billing): 13 Spot VM runs (about 3 to 5 minutes each, 4 vCPU) plus 10 GB disks and about
+1.5 GB of internet egress: well below EUR 1 together; my own part of the shared EUR 5 cap is under EUR 0.50.
+
+Cleanup: all xg- VMs, boot disks, images (xg-bios-http, xg-uefi-http, xg-uefi-rss, xg-uefi-id), the firewall rule
+xg-http and the bucket xg-nanos-img were deleted. logs/xg/final-inventory.txt shows no instances, no disks, no own
+images, no bucket, and only the four default firewall rules. Other agents' resources were not touched.
+
+Evidence: logs/xg/{c4-boot1,c4-boot2,c4-boot3,c3d,c4d,n2d,n2d-repeat}/ (client log, serial-port.txt, Cloud Logging
+JSON, instance.json, evidence.json), logs/xg/rss-c4, rss-c3 (load.txt, serial before/after), logs/xg/nvme-id,
+logs/xg/c4-attempt3-hostnet-fail (excluded).

@@ -1,0 +1,39 @@
+GQI-RDA real-hardware availability check (2026-12-13)
+
+Conclusion
+
+No production GCP machine type or supported configuration was found that exposes
+GQI-RDA. Do not mark the GQI-RDA HTTP hardware test as passed. Google Cloud
+public documentation says gVNIC is supported across machine families, but that
+does not imply that each gVNIC queue format is exposed by every virtual NIC.
+
+Evidence from this project
+
+- The hardware inventory in HANDOFF.md includes N1, N2/N2D, E2, T2D, C2/C2D,
+  T2A, C3/C3D, C4/C4D, C4A, N4 and N4A. The collected device option lists did
+  not include GQI-RDA (option ID 0x2) or legacy raw-addressing (0x1).
+- On C3, forcing GQI-RDA let CONFIGURE_DEVICE_RESOURCES pass, but
+  CREATE_TX_QUEUE returned INVALID_ARGUMENT (0xfffffff7). Thus that forced
+  attempt is not evidence that the hardware supports the format.
+- The current driver selects from the device's DESCRIBE_DEVICE option list;
+  there is no guest-side switch that can add a format the device did not offer.
+
+Independent documentation
+
+The DPDK GVE PMD guide explicitly states that, although its PMD supports GQI-QPL
+and GQI-RDA, GQI-RDA has not been released in production on GCP. This matches
+the observed option lists and forced C3 rejection:
+https://doc.dpdk.org/guides-25.07/nics/gve.html
+
+Google's gVNIC guide describes supported NIC types by machine generation, not
+availability of GQI-RDA as a queue format:
+https://docs.cloud.google.com/compute/docs/networking/using-gvnic
+
+Status of requested traffic matrix
+
+The real HTTP load test can cover the formats actually offered by production
+GCP devices: GQI-QPL, DQO-RDA and DQO-QPL. GQI-RDA must remain an explicit
+hardware-availability gap. The fake-device harness covers GQI-RDA behavior but
+does not substitute for the requested real HTTP test. Revisit only if Google
+documents a production release or a device option list from a newly available
+machine type actually advertises option 0x1 or 0x2.

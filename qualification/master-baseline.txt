@@ -1,0 +1,106 @@
+Upstream nanos master baseline on GCE: does the old single-queue gve driver bring up the network?
+
+Date: 2026-12-17. Project nanos-gve-test, zone us-central1-a (no stock problem, no other zone). All VMs Spot, 2 or 4 vCPU,
+max-run-duration 5m, one VM at a time, deleted right after. All GCP names prefixed mt-.
+
+Kernel under test
+- upstream master nanovms/nanos 70f021e9c78bf65345dd8bdf96074f9b98835d4d (fetched 2026-12-17).
+- Fork branch mt-master 1bbf256c = 70f021e9 + one commit that only adds .github/workflows/mt-build.yml, hwtest/README and
+  hwtest/http/server.go (no kernel source change). CI run 50133509562 (build x86_64 and aarch64, success).
+- mt-nvme 432fc26b = master + the 3 NVMe commits of fix/nvme-cq-doorbell (eb8c1fbc, 05e9e9e0, 7311d6bb, cherry-picked clean) + the same
+  workflow commit. CI run 50133509412.
+- mt-isb 319b7819 = master + 757d635e (aarch64 ISB, pull 2212) + the same workflow commit. CI run 50133509514.
+- Server: the HTTP payload server of the earlier tests (hwtest/http/server.go, listens on 8080, /healthz, /payload 8 MiB, SHA-256
+  22f8ee66...83f3); x86 binary artifacts/http-server/httpd-amd64, arm64 binary built in CI.
+- Images made with ops (kernel path with "arm" for aarch64, bootaa64.efi from ~/.ops/0.1.55-arm, identical hash to the CI one;
+  x86 UEFI images with "Uefi" and ConfidentialVM true as in the earlier runs). ops sets the GVNIC guest feature itself; the old
+  "gcloud compute images add-guest-os-features" step does not exist in the installed SDK and was removed from the script.
+- Probes from the workstation: ping x5, curl /healthz, curl /payload (8 MiB), polled for about 160 s after creation; firewall rule
+  mt-http (tcp 8080 and icmp, workstation address only).
+
+Result table (every run: one boot, master driver; the unmodified master prints no device options, so none are listed)
+
+family  machine           arch    boot disk (as created)      master result (exact serial lines)                                   ping  curl   boot
+N2      n2-standard-2     x86_64  pd-balanced, BIOS image     [1.144262] GVE: failed to set up TX/RX queues                         no    no     yes
+                                                              [1.300013] NET: no network interface found
+N2D     n2d-standard-2    x86_64  pd-balanced, BIOS image     [1.018848] GVE: failed to set up TX/RX queues                         no    no     yes
+                                                              [1.048822] NET: no network interface found
+N4      n4-standard-2     x86_64  hyperdisk-balanced, UEFI    [3.019496] GVE: failed to set up TX/RX queues                         no    no     yes
+                                                              [3.116433] NET: no network interface found
+C3      c3-standard-4     x86_64  pd-balanced (NVMe), UEFI    [2.274568] GVE: failed to set up TX/RX queues                         no    no     yes
+                                                              [2.691413] NET: no network interface found
+C3D     c3d-standard-4    x86_64  pd-balanced (NVMe), UEFI    [2.401830] GVE: failed to set up TX/RX queues                         no    no     yes
+                                                              [2.787562] NET: no network interface found
+C4      c4-standard-4     x86_64  hyperdisk-balanced, UEFI    [3.628029] GVE: failed to set up TX/RX queues                         no    no     yes
+        (stock master)                                        [4.955503] NET: no network interface found
+C4      c4-standard-4     x86_64  hyperdisk-balanced, UEFI    [3.692129] GVE: failed to set up TX/RX queues                         no    no     yes
+        (master + NVMe)                                       [5.193148] NET: no network interface found
+C4D     c4d-standard-4    x86_64  hyperdisk-balanced, UEFI    [3.177789] GVE: failed to set up TX/RX queues                         no    no     yes
+        (stock master, repeat)                                [4.469880] NET: no network interface found
+C4D     c4d-standard-4    x86_64  hyperdisk-balanced, UEFI    [3.178929] GVE: failed to set up TX/RX queues                         no    no     yes
+        (master + NVMe)                                       [4.536089] NET: no network interface found
+T2A     t2a-standard-2    aarch64 pd-balanced                 [3.113137] GVE: failed to set up TX/RX queues                         no    no     yes
+                                                              [3.142308] NET: no network interface found
+C4A     c4a-standard-4    aarch64 hyperdisk-balanced          [1.680546] GVE: failed to set up TX/RX queues                         no    no     yes
+                                                              [2.049788] NET: no network interface found
+N4A     n4a-standard-2    aarch64 hyperdisk-balanced          no kernel line at all: serial ends after the UEFI lines            no    no     NO
+        (stock master)                                        "UEFI: Attempting to start image ... OptionNumber: 1."
+N4A     n4a-standard-2    aarch64 hyperdisk-balanced          [1.911434] GVE: failed to set up TX/RX queues                         no    no     yes
+        (master + ISB)                                        [2.295033] NET: no network interface found
+
+On all rows where the kernel booted the guest app then printed "HTTP payload ready addr=:8080 ..." and "terminate" (the app ran,
+the kernel found no network interface). The only exception is the stock C4 and C4D boots, whose log ends at the "no network
+interface found" line without the app line within the captured log (the C4 NVMe-patched runs and C4D NVMe-patched run do print it;
+a stock-versus-patched difference in what is logged after that point was not investigated). In every row "no ping, no curl" means
+5/5 ping lost and curl timeouts (exit 28) for /healthz and /payload; no payload byte was received on any master run.
+No other GVE line is printed by master (no device options, no admin command error): the failure line is the only gve output.
+
+New driver (earlier runs, same families) and differences
+family  new-driver result                                                   result file
+N2      GQI-QPL, 1 queue, 3 resets, 16/16 downloads (earlier run, 2 vCPU)   upstream/http/results.txt
+N2D     GQI-QPL, 2 queues, 16/16 (extra watchdog reset, open item)          upstream/http/results-x86-gaps.txt (n2d-standard-4)
+N4      DQO-QPL, 16/16                                                      upstream/http/results.txt
+C3      DQO-RDA, 16/16                                                      upstream/http/results.txt
+C3D     DQO-RDA, 4 queues, 16/16                                            upstream/http/results-x86-gaps.txt
+C4      DQO-RDA, 4 queues, 16/16 on boots 1 and 3 (15/16 boot 2)            upstream/http/results-x86-gaps.txt
+C4D     DQO-RDA, 4 queues, 16/16                                            upstream/http/results-x86-gaps.txt
+T2A     GQI-QPL, 1 queue, 16/16 twice                                       upstream/http/results-arm.txt
+C4A     DQO-RDA, 4 queues, 16/16 twice                                      upstream/http/results-arm.txt
+N4A     DQO-QPL, 2 queues, 16/16 once (with the ISB fix)                    upstream/http/results-arm.txt
+Boot differences: none visible for the gve-capable boots (kernel boots to the gve probe in all master runs except stock N4A). N4A
+stock master does not reach the first kernel log line; with only 757d635e added it reaches the gve probe and then fails like
+the other families.
+Sizes differ in places (n2d-standard-2 here, n2d-standard-4 in the earlier run); only the sizes listed here were run on master.
+
+What the results mean and what they do not
+- Master 70f021e9 ran the stock gve driver on 10 families (7 x86, 3 arm) in 13 valid boots (the extra three are C4 and C4D with the NVMe commits and N4A with the ISB commit) and printed "GVE: failed to set up TX/RX queues" and "NET: no network interface found" on every one that booted:
+  on this hardware the old driver did not bring up the network at all, so the new driver changes "no network" to "network" on all
+  ten families, which is the before/after table for the pull request.
+- The cause of the failure inside the old driver was not diagnosed in these runs (master prints no further detail), so the table
+  does not say which step (device options, queue creation, format) fails per family.
+- C4 and C4D: on these single boots the stock master kernel passed the NVMe boot read and reached the gve probe. An earlier
+  handoff note says C4 hangs in NVMe for the gve-hwfinal kernels (12 of 12) and that stock 0.1.55 passes NVMe. One boot of
+  master here does not show the hang rate of master; it only shows that master was not stalled in that boot. The NVMe-patched
+  runs (mt-nvme) show the same gve failure, so on C4 and C4D the gve failure is not hidden behind the NVMe stall in these runs.
+- N4A: the stock hang is before any kernel output; that it is the ISB problem of pull 2212 is inferred from the fact that adding
+  only 757d635e makes the kernel print its first lines. Single boots each; no repetition, no statistics.
+- Not tested: other zones, VM sizes other than the ones above, Windows or confidential guests (cvm), non-Google hosts, RSS, payload
+  on master (impossible, no interface).
+
+Infrastructure errors and repeats (disclosed)
+- Batch 3 (C4 NVMe, C4D NVMe, T2A, C4A, N4A, N4A ISB) first ran while the workstation had no network access: five VM creations
+  failed (CREATE_FAILED) and the C4 NVMe boot had no valid probes. These were moved to logs/mt/invalid-netloss/ and all six were
+  repeated once; the table uses only the repeats.
+- First C4D stock run: gcloud lost DNS during probe and delete, the probes are invalid (logs/mt/mt-c4d-netloss-probe/; its Cloud
+  Logging copy was later recovered and shows the same two GVE lines). Repeated once; the table uses the repeat.
+- N2 first-run log lacks the serial-direct output because the VM terminated by itself after the app exited (the Cloud Logging copy
+  is complete).
+
+Cost: 15 Spot VM creations (about 2 to 5 minutes each, 2 or 4 vCPU), 10 GB boot disks, five small images, one bucket. A
+resource-based estimate is well under EUR 0.5 (the stop level was EUR 1); not a billing report.
+
+Cleanup: all mt- resources deleted (5 images, firewall rule mt-http, bucket mt-nanos-gve-test-img, all VMs auto-deleted); final
+inventory in logs/mt/final-inventory.txt (instances, disks, images, buckets empty; only default firewall rules remain).
+Raw logs: logs/mt/<run>/ (steps, create.log, instance.json, ping5.txt, serial-cloud.json/.txt, serial-direct.txt).
+Scripts: scripts/mt-mkimages.sh, scripts/mt-run.sh, scripts/mt-batch2.sh, scripts/mt-batch3.sh, scripts/mt-summ.py.
+Fork branches mt-master, mt-nvme, mt-isb remain on AngeloRubens/nanos (not deleted).
