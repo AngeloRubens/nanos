@@ -6,6 +6,7 @@ on:
       - 'mt-master'
       - 'mt-nvme'
       - 'mt-isb'
+      - 'nr-*'
   workflow_dispatch:
 
 jobs:
