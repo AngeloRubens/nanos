@@ -99,7 +99,7 @@
 #define NVME_OPC_RSV_ACQ    0x11
 #define NVME_OPC_RSV_REL    0x15
 
-#define NVME_IOQ_MAX_ORDER 10
+#define NVME_IOQ_MAX_ORDER 9
 #define NVME_ASQ_ORDER  1
 #define NVME_ACQ_ORDER  1
 
