@@ -365,6 +365,7 @@ static void nvme_service_pending(nvme n, boolean allocate)
                    req->blocks.start, req->blocks.start + nlb, cmd->id);
         sqe->cdw10 = req->blocks.start;
         sqe->cdw12 = nlb - 1;
+        nvme_sq_doorbell(n, NVME_IOQ_IDX, &n->iosq); /* experiment: one doorbell per command */
         cmd->req = req;
         req->pending_cmds++;
         req->blocks.start += nlb;
