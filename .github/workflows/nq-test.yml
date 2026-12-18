@@ -1,0 +1,73 @@
+name: nq NVMe QEMU baseline vs candidate
+on:
+  push:
+    branches:
+      - nq-test
+  workflow_dispatch:
+jobs:
+  suite:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: upstream-master-70f021e9
+            ref: 70f021e9c78bf65345dd8bdf96074f9b98835d4d
+            reps: 3
+            timeout: 40
+          - name: candidate-7311d6bb
+            ref: 7311d6bb7c7f06c3a765d65134a9b89a07eb7ee1
+            reps: 3
+            timeout: 40
+          - name: master-plus-msix-order
+            ref: nq-fix
+            reps: 5
+            timeout: 120
+          - name: candidate-plus-msix-order
+            ref: nq-fix-cand
+            reps: 5
+            timeout: 120
+          - name: candidate-plus-msix-order-forced-on-qemu
+            ref: nq-fix-cand
+            force: true
+            reps: 5
+            timeout: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: nq
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: src
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ovmf bc
+      - name: Force the deferred CQ acknowledgement path on the QEMU controller
+        if: ${{ matrix.force }}
+        run: |
+          cd src
+          grep -n "pci_get_vendor(d) == 0x1ae0" src/drivers/nvme.c
+          sed -i 's/(pci_get_vendor(d) == 0x1ae0) \&\& (pci_get_device(d) == 0x001f)/(pci_get_vendor(d) == 0x1b36) \&\& (pci_get_device(d) == 0x0010)/' src/drivers/nvme.c
+          grep -n "defer_cq_head =" src/drivers/nvme.c
+      - name: Run suite
+        run: |
+          qemu-system-x86_64 --version | head -1
+          git -C src log --oneline -1
+          NQ_TIMEOUT=${{ matrix.timeout }} nq/.github/nq/suite.sh ${{ matrix.name }} src nq ${{ matrix.reps }}
+      - name: Summary
+        if: always()
+        run: cat /tmp/nq/summary.txt | cut -c1-300
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nq-${{ matrix.name }}
+          path: |
+            /tmp/nq/summary.txt
+            /tmp/nq/*.serial
+            /tmp/nq/*.status
+            /tmp/nq/*.seconds
+            /tmp/nq/*.cmdline
+            /tmp/nq/*.stderr
+            /tmp/nq/build.log
