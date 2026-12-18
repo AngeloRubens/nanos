@@ -183,6 +183,9 @@ typedef struct nvme {
     int ioq_order;     /* I/O queue size */
     struct nvme_sq iosq;    /* I/O submission queue */
     struct nvme_cq iocq;    /* I/O completion queue */
+    boolean defer_cq_head;  /* acknowledge completions late (see nvme_io_irq) */
+    u32 io_inflight;        /* commands submitted and not yet seen in the CQ */
+    u32 io_unacked;         /* CQ entries consumed but not yet acknowledged */
     int attach_id;
     closure_struct(thunk, io_irq);
     struct list pending_reqs, free_reqs, done_reqs;
@@ -366,6 +369,7 @@ static void nvme_service_pending(nvme n, boolean allocate)
         sqe->cdw10 = req->blocks.start;
         sqe->cdw12 = nlb - 1;
         cmd->req = req;
+        n->io_inflight++;
         req->pending_cmds++;
         req->blocks.start += nlb;
         new_reqs = true;
@@ -407,8 +411,11 @@ closure_func_basic(thunk, void, nvme_io_irq)
     spin_lock(&n->lock);
     boolean done_empty = list_empty(&n->done_reqs);
     struct nvme_cqe *cqe;
+    u32 consumed = 0;
     while ((cqe = nvme_get_cqe(&n->iocq))) {
         n->iosq.head = NVME_SQ_HEAD(cqe->dw2);
+        consumed++;
+        n->io_inflight--;
         nvme_iocmd cmd = vector_get(n->cmds, NVME_CMD_ID(cqe->dw3));
         nvme_debug("  cmd ID 0x%0x complete", cmd->id);
         nvme_ioreq req = cmd->req;
@@ -423,7 +430,23 @@ closure_func_basic(thunk, void, nvme_io_irq)
         if (req_complete)
             list_push_back(&n->done_reqs, &req->l);
     }
-    nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
+    if (!n->defer_cq_head) {
+        nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
+    } else {
+        /* Some Google controllers (PCI ID 1ae0:001f) stop completing commands
+         * when the CQ head doorbell moves while other commands are still
+         * outstanding.  Give the entries back only when nothing is in flight,
+         * or when half of the ring is waiting, so that the controller never
+         * runs out of CQ slots (a full ring would leave the last completions
+         * unposted and no further interrupt would arrive to acknowledge
+         * them). */
+        n->io_unacked += consumed;
+        if (n->io_unacked &&
+            (!n->io_inflight || n->io_unacked >= (U64_FROM_BIT(n->ioq_order) / 2))) {
+            nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
+            n->io_unacked = 0;
+        }
+    }
     nvme_service_pending(n, false);
     if (done_empty && !list_empty(&n->done_reqs))
         async_apply_bh((thunk)&n->bh_service);
@@ -841,6 +864,9 @@ closure_function(3, 1, boolean, nvme_probe,
      * silently drops interrupts for a vector that was never claimed. Enabling
      * it later leaves every admin completion without an interrupt. */
     n->d = d;
+    /* Only the Google controller with this PCI ID needs late CQ acknowledgement. */
+    n->defer_cq_head = (pci_get_vendor(d) == 0x1ae0) && (pci_get_device(d) == 0x001f);
+    n->io_inflight = n->io_unacked = 0;
     if (!pci_enable_msix(d)) {
         msg_err("%s: MSI-X not supported", func_ss);
         goto free_cmds;
