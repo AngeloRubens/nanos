@@ -441,7 +441,7 @@ closure_func_basic(thunk, void, nvme_io_irq)
          * unposted and no further interrupt would arrive to acknowledge
          * them). */
         n->io_unacked += consumed;
-        if (n->io_unacked &&
+        if (0 && n->io_unacked &&
             (!n->io_inflight || n->io_unacked >= (U64_FROM_BIT(n->ioq_order) / 2))) {
             nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
             n->io_unacked = 0;
