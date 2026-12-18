@@ -6,12 +6,25 @@ on:
   workflow_dispatch:
 jobs:
   diag:
+    name: diag ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [v0, v1, poll, v1poll]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ovmf bc
+      - name: Diagnostic variant
+        run: |
+          case "${{ matrix.variant }}" in
+            v1) sed -i '1i #define NVQ_V1 1' src/drivers/nvme.c ;;
+            poll) sed -i '1i #define NVQ_POLL 1' src/drivers/nvme.c ;;
+            v1poll) sed -i '1i #define NVQ_V1 1\n#define NVQ_POLL 1' src/drivers/nvme.c ;;
+          esac
+          head -3 src/drivers/nvme.c
       - name: Build BIOS and UEFI vsyscall images
         run: |
           make -j2 image TARGET=vsyscall IMAGE=$PWD/output/image/bios.raw
@@ -37,5 +50,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: nq-diag-logs
+          name: nq-diag-logs-${{ matrix.variant }}
           path: /tmp/nq

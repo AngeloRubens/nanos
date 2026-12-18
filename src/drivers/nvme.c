@@ -814,6 +814,18 @@ closure_func_basic(timer_handler, void, nvq_tick, u64 expiry, u64 overruns)
         ticks, cmd, pci_bar_read_4(&n->bar, NVME_CSTS), nvq_admin_irqs, nvq_io_irqs, nvq_io_cmds,
         nvq_io_done, n->asq.head, n->asq.tail, n->acq.head, n->acq.phase, n->acq.ring[0].dw3,
         n->acq.ring[1].dw3, n->iocq.ring ? n->iocq.ring[0].dw3 : 0);
+    u32 cp = pci_find_cap(n->d, PCIY_MSIX);
+    u32 tb = pci_cfgread(n->d, cp + 4, 4), pb = pci_cfgread(n->d, cp + 8, 4);
+    NVQ("  msix ctrl %x table %x pba %x pba[0] %x", pci_cfgread(n->d, cp + 2, 2), tb, pb,
+        mmio_read_32(pci_msix_table_addr(n->d) + (pb & ~7) - (tb & ~7)));
+#ifdef NVQ_POLL
+    if (NVME_PHASE_TAG(n->acq.ring[n->acq.head].dw3) != n->acq.phase) {
+        NVQ("  POLL: admin completion pending, calling handler");
+        apply((thunk)&n->admin_irq);
+    }
+    if (n->iocq.ring && NVME_PHASE_TAG(n->iocq.ring[n->iocq.head].dw3) != n->iocq.phase)
+        apply((thunk)&n->io_irq);
+#endif
     u64 t = pci_msix_table_addr(n->d);
     for (int i = 0; i < 2; i++)
         NVQ("  msix slot %d: addr %x data %x ctl %x", i, mmio_read_32(t + 16 * i),
@@ -875,6 +887,9 @@ closure_function(3, 1, boolean, nvme_probe,
                     NVME_AQA_ASQS(U64_FROM_BIT(NVME_ASQ_ORDER)));
     pci_bar_write_8(&n->bar, NVME_ASQ, physical_from_virtual(n->asq.ring));
     pci_bar_write_8(&n->bar, NVME_ACQ, physical_from_virtual(n->acq.ring));
+#ifdef NVQ_V1
+    pci_enable_msix(d);     /* variant: MSI-X enabled before CC.EN */
+#endif
     pci_bar_write_4(&n->bar, NVME_CC, NVME_CC_IOCQES(find_order(sizeof(struct nvme_cqe)))
                     | NVME_CC_IOSQES(find_order(sizeof(struct nvme_sqe))) | NVME_CC_EN);
     retries = 0;
@@ -891,7 +906,11 @@ closure_function(3, 1, boolean, nvme_probe,
     n->d = d;
     NVQ("controller ready: csts %x cc %x aqa %x", pci_bar_read_4(&n->bar, NVME_CSTS),
         pci_bar_read_4(&n->bar, NVME_CC), pci_bar_read_4(&n->bar, NVME_AQA));
+#ifdef NVQ_V1
+    int nvq_ents = 0;
+#else
     int nvq_ents = pci_enable_msix(d);
+#endif
     NVQ("msix entries %d (cap count %d)", nvq_ents, pci_get_msix_count(d));
     if (pci_setup_msix(d, NVME_AQ_MSIX, init_closure_func(&n->admin_irq, thunk, nvme_admin_irq),
                        ss("nvme admin")) == INVALID_PHYSICAL) {
