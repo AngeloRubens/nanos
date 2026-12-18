@@ -1,0 +1,72 @@
+name: nd simple deferral on QEMU
+on:
+  push:
+    branches:
+      - nd-qemu
+  workflow_dispatch:
+jobs:
+  suite:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: nd-simple-forced
+            ref: nd-simple
+            force: true
+            reps: 5
+            timeout: 120
+          - name: nd-simple-unforced
+            ref: nd-simple
+            reps: 2
+            timeout: 120
+          - name: check-revert-forced
+            ref: check/nd-revert
+            force: true
+            reps: 5
+            timeout: 120
+          - name: check-noack-forced
+            ref: check/nd-noack
+            force: true
+            reps: 2
+            timeout: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: nq
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: src
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ovmf bc
+      - name: Force the deferred CQ acknowledgement path on the QEMU controller
+        if: ${{ matrix.force }}
+        run: |
+          cd src
+          grep -n "pci_get_vendor(d) == 0x1ae0" src/drivers/nvme.c || echo NO_DEFERRAL_IN_SOURCE
+          sed -i 's/(pci_get_vendor(d) == 0x1ae0) \&\& (pci_get_device(d) == 0x001f)/(pci_get_vendor(d) == 0x1b36) \&\& (pci_get_device(d) == 0x0010)/' src/drivers/nvme.c
+          grep -n "defer_cq_head =" src/drivers/nvme.c || echo NO_DEFERRAL_IN_SOURCE
+      - name: Run suite
+        run: |
+          qemu-system-x86_64 --version | head -1
+          git -C src log --oneline -1
+          sha256sum src/src/drivers/nvme.c
+          NQ_TIMEOUT=${{ matrix.timeout }} nq/.github/nq/suite.sh ${{ matrix.name }} src nq ${{ matrix.reps }}
+      - name: Summary
+        if: always()
+        run: cat /tmp/nq/summary.txt | cut -c1-300
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nq-${{ matrix.name }}
+          path: |
+            /tmp/nq/summary.txt
+            /tmp/nq/*.serial
+            /tmp/nq/*.status
+            /tmp/nq/*.seconds
+            /tmp/nq/*.cmdline
+            /tmp/nq/*.stderr
+            /tmp/nq/build.log
