@@ -99,6 +99,7 @@
 #define NVME_OPC_RSV_ACQ    0x11
 #define NVME_OPC_RSV_REL    0x15
 
+#define NVME_IOQ_MAX_ORDER 10
 #define NVME_ASQ_ORDER  1
 #define NVME_ACQ_ORDER  1
 
@@ -824,6 +825,10 @@ closure_function(3, 1, boolean, nvme_probe,
     n->ioq_order = find_order(mqes);
     if (mqes != U64_FROM_BIT(n->ioq_order))
         n->ioq_order--;
+    if (n->ioq_order > NVME_IOQ_MAX_ORDER)
+        n->ioq_order = NVME_IOQ_MAX_ORDER;
+    rprintf("NVR: MQES %d I/O queue order %d (%d entries)\n", mqes, n->ioq_order,
+            (int)U64_FROM_BIT(n->ioq_order));
     nvme_debug("new controller (version %d.%d.%d), MQES %d, I/O queue order %d",
                NVME_VS_MJR(n->vs), NVME_VS_MNR(n->vs), NVME_VS_TER(n->vs), mqes, n->ioq_order);
     n->cmds = allocate_vector(general, NVME_CID_MAX + 1);
