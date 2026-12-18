@@ -64,6 +64,9 @@ jobs:
           name: nq-${{ matrix.name }}
           path: |
             /tmp/nq/summary.txt
+            /tmp/nq/nvqtest
+            /tmp/nq/big.bin
+            /tmp/nq/big.hash
             /tmp/nq/*.serial
             /tmp/nq/*.status
             /tmp/nq/*.seconds
