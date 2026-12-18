@@ -409,6 +409,7 @@ closure_func_basic(thunk, void, nvme_io_irq)
     struct nvme_cqe *cqe;
     while ((cqe = nvme_get_cqe(&n->iocq))) {
         n->iosq.head = NVME_SQ_HEAD(cqe->dw2);
+        nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq); /* experiment: ack each CQE */
         nvme_iocmd cmd = vector_get(n->cmds, NVME_CMD_ID(cqe->dw3));
         nvme_debug("  cmd ID 0x%0x complete", cmd->id);
         nvme_ioreq req = cmd->req;
