@@ -754,8 +754,11 @@ static boolean nvme_create_iocq(nvme n, storage_attach a)
         nvme_deinit_cq(n, &n->iocq);
         return false;
     }
-    if (pci_setup_msix(n->d, NVME_IOQ_MSIX, init_closure_func(&n->io_irq, thunk, nvme_io_irq),
-                       ss("nvme I/O")) == INVALID_PHYSICAL) {
+    u64 nvq_ivec = pci_setup_msix(n->d, NVME_IOQ_MSIX, init_closure_func(&n->io_irq, thunk, nvme_io_irq),
+                                  ss("nvme I/O"));
+    rprintf("NVQ: I/O queue MSI-X slot %d vector %ld, queue order %d\n", NVME_IOQ_MSIX, nvq_ivec,
+            n->ioq_order);
+    if (nvq_ivec == INVALID_PHYSICAL) {
         msg_err("%s: failed to allocate MSI-X vector", func_ss);
         return false;
     }
@@ -783,6 +786,198 @@ closure_func_basic(thunk, void, nvme_admin_irq)
     }
 }
 
+/* ---- passive diagnostics (nq-identify): log only, no change of behaviour ---- */
+
+static void nvq_str(sstring label, u8 *p, int len)
+{
+    char b[65];
+    if (len > 64)
+        len = 64;
+    for (int i = 0; i < len; i++)
+        b[i] = (p[i] >= 0x20 && p[i] < 0x7f) ? p[i] : ' ';
+    while (len > 0 && b[len - 1] == ' ')
+        len--;
+    b[len] = 0;
+    rprintf("NVQ: %s '%s'\n", label, sstring_from_cstring(b, len));
+}
+
+static void nvq_hex(sstring label, u8 *p, int off, int len)
+{
+    /* print nonzero 16-byte rows only */
+    for (int r = off; r < off + len; r += 16) {
+        boolean nz = false;
+        for (int i = 0; i < 16; i++)
+            if (p[r + i])
+                nz = true;
+        if (!nz)
+            continue;
+        rprintf("NVQ: %s +%04x: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                label, r, p[r], p[r+1], p[r+2], p[r+3], p[r+4], p[r+5], p[r+6], p[r+7],
+                p[r+8], p[r+9], p[r+10], p[r+11], p[r+12], p[r+13], p[r+14], p[r+15]);
+    }
+}
+
+/* Synchronous (polled) admin command; the admin queue is idle at this point
+ * and the vectors are not yet set up. Returns false on timeout. */
+static boolean nvq_admin(nvme n, u32 opc, u32 nsid, u32 cdw10, u32 cdw11, void *buf,
+                         struct nvme_cqe *out)
+{
+    struct nvme_sqe *cmd = nvme_get_sqe(&n->asq);
+    if (!cmd)
+        return false;
+    zero(cmd, sizeof(*cmd));
+    cmd->cdw0 = NVME_CID(n->asq.tail) | NVME_CMD_PRP | opc;
+    cmd->nsid = nsid;
+    if (buf)
+        cmd->dptr.prp1 = physical_from_virtual(buf);
+    cmd->cdw10 = cdw10;
+    cmd->cdw11 = cdw11;
+    nvme_sq_doorbell(n, NVME_AQ_IDX, &n->asq);
+    for (int i = 0; i < 2000; i++) {
+        struct nvme_cqe *cqe = nvme_get_cqe(&n->acq);
+        if (cqe) {
+            n->asq.head = NVME_SQ_HEAD(cqe->dw2);
+            *out = *cqe;
+            nvme_cq_doorbell(n, NVME_AQ_IDX, &n->acq);
+            return true;
+        }
+        kernel_delay(milliseconds(1));
+    }
+    return false;
+}
+
+static void nvq_getfeat(nvme n, u32 fid, u32 cdw11, sstring name)
+{
+    struct nvme_cqe c;
+    if (!nvq_admin(n, NVME_OPC_GET_FEAT, 0, fid, cdw11, 0, &c)) {
+        rprintf("NVQ: getfeat 0x%02x %s: timeout\n", fid, name);
+        return;
+    }
+    rprintf("NVQ: getfeat 0x%02x %s (cdw11 0x%x): status 0x%x dw0 0x%08x\n", fid, name, cdw11,
+            NVME_STATUS_CODE(c.dw3), c.dw0);
+}
+
+static void nvq_identify(nvme n)
+{
+    u8 *b = allocate(n->contiguous, NVME_IDENTIFY_RESP_SIZE);
+    if (b == INVALID_ADDRESS) {
+        rprintf("NVQ: identify buffer allocation failed\n");
+        return;
+    }
+    struct nvme_cqe c;
+    zero(b, NVME_IDENTIFY_RESP_SIZE);
+    if (!nvq_admin(n, NVME_OPC_IDENTIFY, 0, CNS_IDENTIFY_CONTROLLER, 0, b, &c)) {
+        rprintf("NVQ: identify controller: timeout\n");
+        return;     /* buffer intentionally not freed: the device may still write it */
+    }
+    rprintf("NVQ: identify controller status 0x%x\n", NVME_STATUS_CODE(c.dw3));
+    rprintf("NVQ: ctrl VID 0x%04x SSVID 0x%04x MDTS %d CNTLID 0x%04x VER 0x%08x RAB %d IEEE %02x%02x%02x CMIC 0x%x\n",
+            *(u16 *)b, *(u16 *)(b + 2), b[77], *(u16 *)(b + 78), *(u32 *)(b + 80), b[72],
+            b[73], b[74], b[75], b[76]);
+    nvq_str(ss("SN"), b + 4, 20);
+    nvq_str(ss("MN"), b + 24, 40);
+    nvq_str(ss("FR"), b + 64, 8);
+    rprintf("NVQ: ctrl OAES 0x%08x CTRATT 0x%08x RTD3R %d RTD3E %d\n", *(u32 *)(b + 92),
+            *(u32 *)(b + 96), *(u32 *)(b + 84), *(u32 *)(b + 88));
+    u16 oacs = *(u16 *)(b + 256);
+    rprintf("NVQ: ctrl OACS 0x%04x (security %d format %d fw %d ns-mgmt %d selftest %d directives %d nvme-mi %d virt-mgmt %d doorbell-cfg %d)\n",
+            oacs, oacs & 1, (oacs >> 1) & 1, (oacs >> 2) & 1, (oacs >> 3) & 1, (oacs >> 4) & 1,
+            (oacs >> 5) & 1, (oacs >> 6) & 1, (oacs >> 7) & 1, (oacs >> 8) & 1);
+    rprintf("NVQ: ctrl ACL %d AERL %d FRMW 0x%x LPA 0x%x ELPE %d NPSS %d AVSCC 0x%x APSTA 0x%x WCTEMP %d CCTEMP %d\n",
+            b[258], b[259], b[260], b[261], b[262], b[263], b[264], b[265],
+            *(u16 *)(b + 266), *(u16 *)(b + 268));
+    rprintf("NVQ: ctrl HMPRE %d HMMIN %d KAS %d SANICAP 0x%x\n", *(u32 *)(b + 272),
+            *(u32 *)(b + 276), *(u16 *)(b + 320), *(u32 *)(b + 328));
+    rprintf("NVQ: ctrl SQES 0x%02x (min %d max %d) CQES 0x%02x (min %d max %d) MAXCMD %d NN %d\n",
+            b[512], b[512] & 0xf, b[512] >> 4, b[513], b[513] & 0xf, b[513] >> 4,
+            *(u16 *)(b + 514), *(u32 *)(b + 516));
+    u16 oncs = *(u16 *)(b + 520);
+    rprintf("NVQ: ctrl ONCS 0x%04x (compare %d write-unc %d dsm %d write-zeroes %d setfeat-save %d resv %d timestamp %d verify %d)\n",
+            oncs, oncs & 1, (oncs >> 1) & 1, (oncs >> 2) & 1, (oncs >> 3) & 1, (oncs >> 4) & 1,
+            (oncs >> 5) & 1, (oncs >> 6) & 1, (oncs >> 7) & 1);
+    rprintf("NVQ: ctrl FUSES 0x%04x FNA 0x%x VWC 0x%x AWUN %d AWUPF %d NVSCC 0x%x NWPC 0x%x ACWU %d SGLS 0x%08x MNAN %d\n",
+            *(u16 *)(b + 522), b[524], b[525], *(u16 *)(b + 526), *(u16 *)(b + 528), b[530],
+            b[531], *(u16 *)(b + 532), *(u32 *)(b + 536), *(u32 *)(b + 540));
+    nvq_str(ss("SUBNQN"), b + 768, 64);
+    nvq_hex(ss("ctrl-raw-0"), b, 0, 256);
+    nvq_hex(ss("ctrl-raw-1"), b, 256, 512);
+    nvq_hex(ss("ctrl-raw-2"), b, 768, 2304);   /* SUBNQN, power states, reserved */
+    nvq_hex(ss("ctrl-vendor-specific"), b, 3072, 1024);
+
+    zero(b, NVME_IDENTIFY_RESP_SIZE);
+    if (!nvq_admin(n, NVME_OPC_IDENTIFY, 1, CNS_IDENTIFY_NAMESPACE, 0, b, &c)) {
+        rprintf("NVQ: identify namespace: timeout\n");
+        return;
+    }
+    rprintf("NVQ: identify namespace 1 status 0x%x\n", NVME_STATUS_CODE(c.dw3));
+    rprintf("NVQ: ns NSZE %ld NCAP %ld NUSE %ld NSFEAT 0x%x NLBAF %d FLBAS 0x%x MC 0x%x DPC 0x%x DPS 0x%x NMIC 0x%x RESCAP 0x%x\n",
+            *(u64 *)b, *(u64 *)(b + 8), *(u64 *)(b + 16), b[24], b[25], b[26], b[27], b[28],
+            b[29], b[30], b[31]);
+    rprintf("NVQ: ns FPI 0x%x DLFEAT 0x%x NAWUN %d NAWUPF %d NACWU %d NABSN %d NABO %d NABSPF %d NOIOB %d\n",
+            b[32], b[33], *(u16 *)(b + 34), *(u16 *)(b + 36), *(u16 *)(b + 38),
+            *(u16 *)(b + 40), *(u16 *)(b + 42), *(u16 *)(b + 44), *(u16 *)(b + 46));
+    for (int i = 0; i <= b[25] && i < 16; i++) {
+        u32 lbaf = *(u32 *)(b + 128 + 4 * i);
+        rprintf("NVQ: ns LBAF%d MS %d LBADS %d RP %d\n", i, lbaf & 0xffff, (lbaf >> 16) & 0xff,
+                (lbaf >> 24) & 3);
+    }
+    nvq_hex(ss("ns-raw"), b, 0, 4096);
+    deallocate(n->contiguous, b, NVME_IDENTIFY_RESP_SIZE);
+}
+
+static void nvq_pci(pci_dev d)
+{
+    rprintf("NVQ: PCI vendor 0x%04x device 0x%04x revision 0x%02x subsys-vendor 0x%04x subsys-device 0x%04x class 0x%02x subclass 0x%02x progif 0x%02x hdrtype 0x%02x\n",
+            pci_get_vendor(d), pci_get_device(d), pci_get_revid(d), pci_get_subsystem_vendor(d),
+            pci_get_subdevice(d), pci_get_class(d), pci_get_subclass(d), pci_get_prog_if(d),
+            pci_get_hdrtype(d));
+    rprintf("NVQ: PCI command 0x%04x status 0x%04x bar0 0x%08x intline 0x%02x intpin 0x%02x\n",
+            pci_cfgread(d, PCIR_COMMAND, 2), pci_cfgread(d, 0x06, 2), pci_cfgread(d, 0x10, 4),
+            pci_cfgread(d, 0x3c, 1), pci_cfgread(d, 0x3d, 1));
+    u32 cp = pci_cfgread(d, 0x34, 1);
+    for (int i = 0; cp >= 0x40 && i < 24; i++) {
+        u32 id = pci_cfgread(d, cp, 1);
+        u32 next = pci_cfgread(d, cp + 1, 1);
+        rprintf("NVQ: PCI cap id 0x%02x at 0x%02x dw0 0x%08x dw1 0x%08x dw2 0x%08x\n", id, cp,
+                pci_cfgread(d, cp, 4), pci_cfgread(d, cp + 4, 4), pci_cfgread(d, cp + 8, 4));
+        cp = next;
+    }
+    rprintf("NVQ: MSI-X table size %d\n", pci_get_msix_count(d));
+}
+
+static void nvq_regs(nvme n)
+{
+    u64 cap = pci_bar_read_8(&n->bar, NVME_CAP);
+    u32 vs = pci_bar_read_4(&n->bar, NVME_VS);
+    rprintf("NVQ: CAP 0x%016lx MQES %d CQR %d AMS %d TO %d (x500ms) DSTRD %d NSSRS %d CSS 0x%x BPS %d MPSMIN %d (%d bytes) MPSMAX %d (%d bytes) PMRS %d CMBS %d\n",
+            cap, (int)((cap & 0xffff) + 1), (int)((cap >> 16) & 1), (int)((cap >> 17) & 3),
+            (int)((cap >> 24) & 0xff), (int)((cap >> 32) & 0xf), (int)((cap >> 36) & 1),
+            (int)((cap >> 37) & 0xff), (int)((cap >> 45) & 1), (int)((cap >> 48) & 0xf),
+            4096 << ((cap >> 48) & 0xf), (int)((cap >> 52) & 0xf), 4096 << ((cap >> 52) & 0xf),
+            (int)((cap >> 56) & 1), (int)((cap >> 57) & 1));
+    rprintf("NVQ: VS 0x%08x (%d.%d.%d) INTMS 0x%08x CC 0x%08x CSTS 0x%08x AQA 0x%08x NSSR 0x%08x CMBLOC 0x%08x CMBSZ 0x%08x\n",
+            vs, NVME_VS_MJR(vs), NVME_VS_MNR(vs), NVME_VS_TER(vs), pci_bar_read_4(&n->bar, 0xc),
+            pci_bar_read_4(&n->bar, NVME_CC), pci_bar_read_4(&n->bar, NVME_CSTS),
+            pci_bar_read_4(&n->bar, NVME_AQA), pci_bar_read_4(&n->bar, 0x20),
+            pci_bar_read_4(&n->bar, 0x38), pci_bar_read_4(&n->bar, 0x3c));
+}
+
+static void nvq_diag(nvme n)
+{
+    nvq_regs(n);
+    nvq_identify(n);
+    nvq_getfeat(n, 0x01, 0, ss("Arbitration"));
+    nvq_getfeat(n, 0x02, 0, ss("Power Management"));
+    nvq_getfeat(n, 0x06, 0, ss("Volatile Write Cache"));
+    nvq_getfeat(n, 0x07, 0, ss("Number of Queues"));
+    nvq_getfeat(n, 0x08, 0, ss("Interrupt Coalescing"));
+    nvq_getfeat(n, 0x09, 0, ss("Interrupt Vector Config vec0"));
+    nvq_getfeat(n, 0x09, 1, ss("Interrupt Vector Config vec1"));
+    nvq_getfeat(n, 0x0b, 0, ss("Async Event Config"));
+    nvq_getfeat(n, 0x0f, 0, ss("Keep Alive Timer"));
+    rprintf("NVQ: diag done\n");
+}
+
 closure_function(3, 1, boolean, nvme_probe,
                  heap, general, storage_attach, a, heap, contiguous,
                  pci_dev d)
@@ -790,6 +985,7 @@ closure_function(3, 1, boolean, nvme_probe,
     if ((pci_get_class(d) != PCIC_STORAGE) || (pci_get_subclass(d) != PCIS_STORAGE_NVM) ||
             (pci_get_prog_if(d) != PCIPI_STORAGE_NVME))
         return false;
+    nvq_pci(d);
     heap general = bound(general);
     nvme n = allocate(general, sizeof(*n));
     if (n == INVALID_ADDRESS)
@@ -849,9 +1045,13 @@ closure_function(3, 1, boolean, nvme_probe,
         }
     }
     n->d = d;
-    pci_enable_msix(d);
-    if (pci_setup_msix(d, NVME_AQ_MSIX, init_closure_func(&n->admin_irq, thunk, nvme_admin_irq),
-                       ss("nvme admin")) == INVALID_PHYSICAL) {
+    nvq_diag(n);
+    int nvq_ents = pci_enable_msix(d);
+    u64 nvq_avec = pci_setup_msix(d, NVME_AQ_MSIX, init_closure_func(&n->admin_irq, thunk, nvme_admin_irq),
+                                  ss("nvme admin"));
+    rprintf("NVQ: MSI-X enabled entries %d, admin slot %d vector %ld, ioq depth order %d dstrd %d\n",
+            nvq_ents, NVME_AQ_MSIX, nvq_avec, n->ioq_order, n->dstrd);
+    if (nvq_avec == INVALID_PHYSICAL) {
         msg_err("%s: failed to allocate MSI-X vector", func_ss);
         goto free_cmds;
     }
