@@ -9,6 +9,9 @@ on:
       - 'feat/**'
       - 'gve-tests-red'
       - 'gve-fixes'
+      - 'gve-rxstall'
+      - 'gve-rxstall-ci'
+      - 'check/gve-rxstall-revert'
   workflow_dispatch:
 
 concurrency:
