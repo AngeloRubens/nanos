@@ -2207,8 +2207,11 @@ static sysreturn netsock_listen(struct sock *sock, int backlog)
     netsock s = (netsock) sock;
     sysreturn rv;
     netsock_lock(s);
-    /* listen(fd, N) honours N up to SOCK_MAX_BACKLOG; 0 is taken as 1 by lwIP */
-    backlog = MIN(MAX(backlog, 0), SOCK_MAX_BACKLOG);
+    /* listen(fd, N) honours N up to SOCK_MAX_BACKLOG; 0 is taken as 1 by lwIP,
+     * and a negative value means the largest backlog (as on Linux). */
+    if (backlog < 0)
+        backlog = SOCK_MAX_BACKLOG;
+    backlog = MIN(backlog, SOCK_MAX_BACKLOG);
     if (s->sock.type != SOCK_STREAM) {
         rv = -EOPNOTSUPP;
         goto unlock_out;
