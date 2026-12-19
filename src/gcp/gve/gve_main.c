@@ -180,8 +180,18 @@ static void gve_turnup_irqs(gve adapter)
          * queue; it reads what is there and acknowledges the interrupt.
          * The same run as the DQO case below; it does nothing when there is
          * nothing to read. */
-        for (u32 i = 0; i < adapter->num_queues; i++)
+        for (u32 i = 0; i < adapter->num_queues; i++) {
+            /* Passive diagnostic (hardware window study): completions
+             * already published when the netif goes up.  Reads only. */
+            gve_rx_queue rxq = &adapter->rx[i];
+            u32 hw = be32toh(
+                adapter->event_counters[rxq->event_counter_idx]);
+            rprintf("GVE-NW: [%ld ms] turnup queue %d hw_tail %d tail %d "
+                    "pending %d\n",
+                    msec_from_timestamp(uptime()), (int)i, (int)hw,
+                    (int)rxq->tail, (int)(hw != rxq->tail));
             async_apply((thunk)&adapter->rx[i].service);
+        }
         return;
     }
     for (u32 i = 0; i < adapter->num_queues; i++) {

@@ -360,8 +360,16 @@ closure_func_basic(thunk, void, gve_rx_service)
     /* Serialize concurrent runs (IRQ handler + watchdog kicks may enqueue
      * two instances picked up by different CPUs). */
     spin_lock(&rx->service_lock);
-    if (!gve_netif_up(net_if))
+    if (!gve_netif_up(net_if)) {
+        /* Passive diagnostic (hardware window study): the GQI RX service
+         * was entered while the netif was down.  Reads only. */
+        rprintf("GVE-NW: [%ld ms] rx service entered with netif down, "
+                "queue %d hw_tail %d tail %d\n",
+                msec_from_timestamp(uptime()), (int)rx->idx,
+                (int)be32toh(adapter->event_counters[rx->event_counter_idx]),
+                (int)rx->tail);
         goto out;
+    }
     boolean irq_acked = false;
   begin:
     if (!gve_netif_up(net_if))
