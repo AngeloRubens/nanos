@@ -55,7 +55,6 @@ static struct oci_auth {
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context drbg;
     oci_auth_req refresh;
-    status_handler complete;
     timestamp backoff;
     struct timer timer;
     closure_struct(timer_handler, timer_th);
@@ -407,11 +406,7 @@ static void oci_auth_retry(status s)
     oci_auth.backoff = MIN(oci_auth.backoff * 2, OCI_AUTH_RETRY_CAP);
     if (delay > seconds(2))
         msg_err("%s: %v, retrying", func_ss, s);
-    status_handler complete = oci_auth.complete;
-    if (complete)
-        apply(complete, s);
-    else
-        timm_dealloc(s);
+    timm_dealloc(s);
     oci_auth_schedule(delay);
 }
 
@@ -446,10 +441,8 @@ static void oci_auth_commit(oci_auth_req r)
     s64 remaining = (s64)oci_auth.exp - (s64)oci_auth_now() - OCI_AUTH_EXPIRY_MARGIN;
     oci_auth_schedule(remaining > OCI_AUTH_MIN_REFRESH ? seconds(remaining)
                                                        : seconds(OCI_AUTH_MIN_REFRESH));
-    status_handler complete = oci_auth.complete;
-    oci_auth.complete = 0;
-    if (complete)
-        apply(complete, STATUS_OK);
+    if (first)
+        oci_klib_ready();
 }
 
 static status oci_auth_token_store(oci_auth_req r, value v)
@@ -550,25 +543,22 @@ boolean oci_auth_ready(void)
     return ready;
 }
 
-void oci_auth_start(status_handler complete)
+void oci_auth_start(void)
 {
-    if (oci_auth.h) {
-        apply(complete, timm("result", "OCI authentication already started"));
+    if (oci_auth.h)
         return;
-    }
     oci_auth.h = heap_locked(get_kernel_heaps());
     mbedtls_entropy_init(&oci_auth.entropy);
     mbedtls_ctr_drbg_init(&oci_auth.drbg);
     mbedtls_pk_init(&oci_auth.session);
     if (mbedtls_ctr_drbg_seed(&oci_auth.drbg, mbedtls_entropy_func, &oci_auth.entropy, 0, 0)) {
-        apply(complete, timm("result", "OCI auth: cannot seed random source"));
+        msg_err("%s: cannot seed random source", func_ss);
         return;
     }
     buffer_init_from_string(&oci_auth_md_hdr, OCI_AUTH_MD_AUTH);
     buffer_init_from_string(&oci_auth_json_type, "application/json");
     init_timer(&oci_auth.timer);
     init_closure_func(&oci_auth.timer_th, timer_handler, oci_auth_timer);
-    oci_auth.complete = complete;
     oci_auth.backoff = OCI_AUTH_RETRY_START;
     oci_auth_refresh_start();
 }
