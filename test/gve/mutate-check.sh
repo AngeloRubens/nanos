@@ -158,6 +158,7 @@ N105 the link task runs on an adapter that is not running|gve_main.c|/^closure_f
 N106 GQI-QPL rings are not sized to the registered-page budget|gve_adminq.c|s/while (gve_gqi_pair_pages(adapter) > budget) {/while (0) {/|scenario_gqi_qpl_budget
 N107 GQI-QPL queue count is not capped by the registered-page budget|gve_adminq.c|s/nq = (u32)MIN((u64)nq, fits);/(void)fits;/|scenario_gqi_qpl_budget
 N108 the turnup does not run the GQI RX service for an interrupt taken before the netif was up|gve_main.c|s/^            async_apply((thunk)\&adapter->rx\[i\].service);$/            (void)0;/|scenario_gqi_irq_before_netif_up
+N109 the DQO watchdog kicks an empty RX queue only above a count of 2|gve_main.c|s/if (rx->empty_rx_queue > 0) {/if (rx->empty_rx_queue > 2) {/|scenario_dqo_rx_alloc_fail_stall
 "
 
 # Second pass: scenarios that exist only in the concurrency build

@@ -634,10 +634,18 @@ static boolean gve_watchdog_scan(gve adapter)
         }
         /* Empty-ring detection: if fill posted nothing for several ticks,
          * the device has no buffers and will send no interrupts — deadlock.
-         * Force a service run to attempt refill. All queues every tick. */
+         * Force a service run to attempt refill. All queues every tick.
+         * empty_rx_queue is counted per fill that posted nothing while the
+         * ring still had room, and one service run calls the fill twice
+         * (before and after the interrupt re-arm), so a run in which every
+         * allocation fails leaves it at 2: a threshold of 2 never fires and
+         * the queue stays empty until a reset.  A healthy queue never counts
+         * here (a fill that finds the ring full does not count), so any
+         * non-zero value means a refill failed and one kick per tick is
+         * enough. */
         for (u32 i = 0; i < adapter->num_queues; i++) {
             gve_rx_dqo_queue rx = &adapter->rx_dqo[i];
-            if (rx->empty_rx_queue > 2) {
+            if (rx->empty_rx_queue > 0) {
                 rx->rx_stats.empty_rx_ring++;
                 rx->empty_rx_queue = 0;
                 async_apply((thunk)&rx->service);

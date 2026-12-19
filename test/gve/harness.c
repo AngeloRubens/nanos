@@ -8078,6 +8078,105 @@ static void scenario_gqi_irq_before_netif_up(void)
     total_processors = saved_tp;
 }
 
+/* Scenario 109 (N109): DQO-RDA RX queue whose device ring has run empty while
+ * every pbuf allocation fails.  One service run reads the completions and
+ * calls the fill before and after the interrupt re-arm; both post nothing, so
+ * empty_rx_queue ends at 2.  The device holds no buffer, sends no completion
+ * and raises no interrupt, so only the watchdog can restart the refill: its
+ * kick must fire at that count.  A healthy queue (ring refilled, a fill that
+ * finds the ring full) must not count and must not be kicked. */
+static void dqo_rx_drain_device(gve_rx_dqo_queue rx)
+{
+    rx_buf_cursor[rx->idx] = rx_compl_cursor[rx->idx] = 0;
+    rx_compl_gen[rx->idx] = 1;
+}
+static void scenario_dqo_rx_alloc_fail_stall(void)
+{
+    rprintf("scenario_dqo_rx_alloc_fail_stall\n");
+    int saved_tp = total_processors;
+
+    /* stalled queue: the device consumes every posted buffer, then the
+     * service runs with all allocations failing */
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    if (!CHECK_RUNNING(a))
+        return;
+    gve_rx_dqo_queue rx = &a->rx_dqo[0];
+    dqo_rx_drain_device(rx);
+    u32 posted0 = rx->buf_head - rx->compl_head;
+    CHECK(posted0 > 0 && posted0 <= rx->mask, "the queue holds buffers (%u)",
+          posted0);
+    int delivered0 = rx_delivered;
+    u32 head0 = rx->buf_head;
+    u64 partial0 = rx->rx_stats.refil_partial;
+    pbuf_alloc_fail_after = 0;               /* every allocation fails */
+    /* A run with more than GVE_RX_BUDGET completions fills once per budget
+     * slice and would push the count past 2 by itself.  Drain the ring in
+     * runs of fewer completions each; the last run, which takes the ring to
+     * empty, starts from a clear count: one slice, two passes, two fills. */
+    for (u32 left = posted0; left > 0; ) {
+        u32 n = left < GVE_RX_BUDGET - 1 ? left : GVE_RX_BUDGET - 1;
+        for (u32 i = 0; i < n; i++)
+            dqo_dev_rx_complete(rx, 100, true, false);
+        left -= n;
+        if (left == 0)
+            rx->empty_rx_queue = 0;
+        run_rx_service(rx);
+    }
+    pbuf_alloc_fail_after = -1;
+    CHECK(rx->empty_rx_queue > 0 && rx->empty_rx_queue <= 2,
+          "the last run left the count at the stalled value (%d)",
+          rx->empty_rx_queue);
+    CHECK(rx_delivered == delivered0 + (int)posted0,
+          "the service delivered the completions (%d)",
+          rx_delivered - delivered0);
+    CHECK(rx->buf_head == head0 && rx->buf_head == rx->compl_head,
+          "nothing could be posted: the device ring is empty (%u posted)",
+          rx->buf_head - head0);
+    CHECK(rx->rx_stats.refil_partial > partial0, "the failed refill is counted");
+    CHECK(rx->empty_rx_queue > 0, "the failed refill is remembered (%d)",
+          rx->empty_rx_queue);
+
+    /* no interrupt can come: the watchdog tick must queue the service */
+    u64 er0 = rx->rx_stats.empty_rx_ring, wd0 = a->dev_stats.wd_expired;
+    sched_reset();
+    g_defer_async = 1;
+    a->next_monitored_tx_qid = 0;
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    g_defer_async = 0;
+    CHECK(a->dev_stats.wd_expired == wd0, "no reset");
+    CHECK(sched_log_has((thunk)&rx->service) && rx->rx_stats.empty_rx_ring == er0 + 1,
+          "the watchdog did not queue the service of a queue the failed "
+          "refill left empty (count %d)", rx->empty_rx_queue);
+    drain_deferred();                         /* allocations work again */
+    CHECK(rx->buf_head != head0 && rx->buf_head != rx->compl_head,
+          "the buffers were posted once allocation works (%u)",
+          rx->buf_head - head0);
+    CHECK(rx->empty_rx_queue == 0, "the count is cleared by the posting");
+
+    /* healthy queue: the device consumed 3 buffers, the refill posts 3, a
+     * further run finds the ring full; the tick must not kick */
+    gve b = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_rx_dqo_queue brx = &b->rx_dqo[0];
+    dqo_rx_drain_device(brx);
+    for (int i = 0; i < 3; i++)
+        dqo_dev_rx_complete(brx, 100, true, false);
+    run_rx_service(brx);
+    run_rx_service(brx);
+    CHECK(brx->empty_rx_queue == 0, "healthy queue does not count (%d)",
+          brx->empty_rx_queue);
+    u64 ber0 = brx->rx_stats.empty_rx_ring;
+    sched_reset();
+    g_defer_async = 1;
+    b->next_monitored_tx_qid = 0;
+    apply((timer_handler)&b->watchdog_task, (u64)0, (u64)1);
+    g_defer_async = 0;
+    CHECK(!sched_log_has((thunk)&brx->service) &&
+          brx->rx_stats.empty_rx_ring == ber0,
+          "the watchdog kicked a healthy queue");
+    drain_deferred();
+    total_processors = saved_tp;
+}
+
 /* index in the event log of the first free of the block p (-1: none) */
 static int ev_first_free(void *p)
 {
@@ -8905,6 +9004,7 @@ int main(int argc, char **argv)
         S(scenario_unregister_refused_leak),
         S(scenario_gqi_qpl_budget),
         S(scenario_gqi_irq_before_netif_up),
+        S(scenario_dqo_rx_alloc_fail_stall),
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),
         S(scenario_conc_rx),
