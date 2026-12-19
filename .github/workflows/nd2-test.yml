@@ -87,7 +87,7 @@ jobs:
           sha256sum src/src/drivers/nvme.c
           NQ_TIMEOUT=${{ matrix.timeout }} nq/.github/nq/suite.sh ${{ matrix.name }} src nq ${{ matrix.reps }}
       - name: Check results and statistics lines
-        run: nq/.github/nq/check.sh /tmp/nq "::${{ matrix.expect }}" | cut -c1-260
+        run: nq/.github/nq/check.sh /tmp/nq ":${{ matrix.expect }}" | cut -c1-260
       - name: Summary
         if: always()
         run: cat /tmp/nq/summary.txt | cut -c1-300
