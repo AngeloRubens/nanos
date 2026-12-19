@@ -1227,8 +1227,8 @@ closure_func_basic(fdesc_ioctl, sysreturn, netsock_ioctl,
     }
 }
 
-/* Must fit in a u8_t, because it may be used as backlog value for tcp_listen_with_backlog(). */
-#define SOCK_QUEUE_LEN 255
+/* Must fit in the u16_t backlog of tcp_listen_with_backlog_and_err() (benchmark build: lwIP patched to u16_t). */
+#define SOCK_QUEUE_LEN 1024
 
 closure_func_basic(fdesc_close, sysreturn, socket_close,
                    context ctx, io_completion completion)
@@ -2251,6 +2251,21 @@ closure_function(5, 1, sysreturn, accept_bh,
     }
 
     context ctx = context_from_closure(closure_self());
+
+    /* benchmark only: print the lwIP backlog counters when they changed, at most once per second */
+    {
+        static u64 bklog_last_ns;
+        static u32 bklog_last_drop;
+        static u16 bklog_last_max;
+        u64 tn = nsec_from_timestamp(now(CLOCK_ID_MONOTONIC_RAW));
+        if (tn - bklog_last_ns >= 1000000000ull &&
+            (tcp_dbg_syn_drop_backlog != bklog_last_drop || tcp_dbg_max_pending != bklog_last_max)) {
+            bklog_last_ns = tn;
+            bklog_last_drop = tcp_dbg_syn_drop_backlog;
+            bklog_last_max = tcp_dbg_max_pending;
+            rprintf("BKLOG syndrop %d maxpend %d\n", tcp_dbg_syn_drop_backlog, tcp_dbg_max_pending);
+        }
+    }
 
     while ((child = dequeue(s->incoming)) != INVALID_ADDRESS) {
         if (child->info.tcp.state == TCP_SOCK_UNDEFINED)
