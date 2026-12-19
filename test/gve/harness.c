@@ -8133,8 +8133,6 @@ static void scenario_dqo_rx_alloc_fail_stall(void)
           "nothing could be posted: the device ring is empty (%u posted)",
           rx->buf_head - head0);
     CHECK(rx->rx_stats.refil_partial > partial0, "the failed refill is counted");
-    CHECK(rx->empty_rx_queue > 0, "the failed refill is remembered (%d)",
-          rx->empty_rx_queue);
 
     /* no interrupt can come: the watchdog tick must queue the service */
     u64 er0 = rx->rx_stats.empty_rx_ring, wd0 = a->dev_stats.wd_expired;
@@ -8174,6 +8172,180 @@ static void scenario_dqo_rx_alloc_fail_stall(void)
           brx->rx_stats.empty_rx_ring == ber0,
           "the watchdog kicked a healthy queue");
     drain_deferred();
+    total_processors = saved_tp;
+}
+
+/* The device consumes every posted buffer of a DQO-RDA queue and the
+ * service runs, in slices of fewer than GVE_RX_BUDGET completions, with every
+ * allocation failing (pbuf_alloc_fail_after stays 0 on return).  Nothing sets
+ * the count by hand: it is what the real runs leave.  Returns the number of
+ * completions delivered. */
+static u32 dqo_rx_drain_alloc_failing(gve_rx_dqo_queue rx)
+{
+    dqo_rx_drain_device(rx);
+    u32 posted = rx->buf_head - rx->compl_head;
+    pbuf_alloc_fail_after = 0;
+    for (u32 left = posted; left > 0; ) {
+        u32 n = left < GVE_RX_BUDGET - 1 ? left : GVE_RX_BUDGET - 1;
+        for (u32 i = 0; i < n; i++)
+            dqo_dev_rx_complete(rx, 100, true, false);
+        left -= n;
+        run_rx_service(rx);
+    }
+    return posted;
+}
+
+/* Scenario 110 (N109): the steady state of a queue whose refill keeps
+ * failing.  The drain above leaves the count at whatever the service runs
+ * counted (2 per run).  The watchdog kick that follows is itself a service
+ * run: with allocations still failing it posts nothing and leaves the count at
+ * exactly 2.  With the kick at a count above 2 that state is never kicked
+ * again and the queue stays empty until a reset. */
+static void scenario_dqo_rx_stall_steady(void)
+{
+    rprintf("scenario_dqo_rx_stall_steady\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    if (!CHECK_RUNNING(a))
+        return;
+    gve_rx_dqo_queue rx = &a->rx_dqo[0];
+    u32 posted0 = dqo_rx_drain_alloc_failing(rx);
+    CHECK(posted0 > 0 && rx->buf_head == rx->compl_head,
+          "the device ring is empty (%u delivered)", posted0);
+    CHECK(rx->empty_rx_queue >= 2,
+          "the failed runs counted at least 2 (%d)", rx->empty_rx_queue);
+
+    u64 er0 = rx->rx_stats.empty_rx_ring, wd0 = a->dev_stats.wd_expired;
+    wd_tick_deferred(a);
+    CHECK(sched_log_has((thunk)&rx->service) &&
+          rx->rx_stats.empty_rx_ring == er0 + 1,
+          "first tick: the service was not queued (count %d)",
+          rx->empty_rx_queue);
+    drain_deferred();       /* the kicked run: allocations still fail */
+    CHECK(rx->empty_rx_queue == 2,
+          "the kicked run, with allocations failing, leaves a count of 2 (%d)",
+          rx->empty_rx_queue);
+    CHECK(rx->buf_head == rx->compl_head, "still nothing posted");
+
+    wd_tick_deferred(a);
+    CHECK(sched_log_has((thunk)&rx->service) &&
+          rx->rx_stats.empty_rx_ring == er0 + 2,
+          "second tick: the service of a queue left at a count of 2 was not "
+          "queued (count %d, kicks %d)", rx->empty_rx_queue,
+          (int)(rx->rx_stats.empty_rx_ring - er0));
+    CHECK(a->dev_stats.wd_expired == wd0, "no reset");
+    pbuf_alloc_fail_after = -1;
+    drain_deferred();       /* allocations work again */
+    CHECK(rx->buf_head != rx->compl_head && rx->empty_rx_queue == 0,
+          "the queue is refilled once allocation works (%u posted, count %d)",
+          rx->buf_head - rx->compl_head, rx->empty_rx_queue);
+    sched_reset();
+    total_processors = saved_tp;
+}
+
+/* Scenario 111 (N109): allocations keep failing over several watchdog ticks.
+ * Each tick must queue exactly one service run per queue (each run makes two
+ * allocation attempts), none may reset the adapter, and the first tick after
+ * allocation works again must refill the queue and stop the kicks. */
+static void scenario_dqo_rx_stall_sustained(void)
+{
+    rprintf("scenario_dqo_rx_stall_sustained\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    if (!CHECK_RUNNING(a))
+        return;
+    gve_rx_dqo_queue rx = &a->rx_dqo[0];
+    dqo_rx_drain_alloc_failing(rx);
+    u64 er0 = rx->rx_stats.empty_rx_ring, wd0 = a->dev_stats.wd_expired;
+    const int ticks = 5;
+    for (int t = 0; t < ticks; t++) {
+        u64 calls0 = pbuf_alloc_calls;
+        wd_tick_deferred(a);
+        CHECK(sched_log_has((thunk)&rx->service) &&
+              rx->rx_stats.empty_rx_ring == er0 + t + 1,
+              "tick %d: no kick (count %d, %d kicks)", t + 1,
+              rx->empty_rx_queue, (int)(rx->rx_stats.empty_rx_ring - er0));
+        int queued = 0;
+        for (int i = 0; i < g_deferred_n; i++)
+            if (g_deferred_list[i] == (thunk)&rx->service)
+                queued++;
+        CHECK(queued == 1, "tick %d: the service was queued %d times, "
+              "expected once", t + 1, queued);
+        drain_deferred();
+        CHECK(pbuf_alloc_calls - calls0 == 2,
+              "tick %d: the kicked run made %d allocation attempts, "
+              "expected 2", t + 1, (int)(pbuf_alloc_calls - calls0));
+        CHECK(rx->empty_rx_queue == 2, "tick %d: count %d, expected 2",
+              t + 1, rx->empty_rx_queue);
+    }
+    CHECK(a->dev_stats.wd_expired == wd0 &&
+          !(a->flags & (1ULL << GVE_FLAG_RESETTING)),
+          "sustained allocation failure scheduled a reset");
+    CHECK(rx->buf_head == rx->compl_head, "nothing posted while failing");
+
+    /* recovery: allocation works, the next kick refills the queue */
+    pbuf_alloc_fail_after = -1;
+    wd_tick_deferred(a);
+    CHECK(sched_log_has((thunk)&rx->service) &&
+          rx->rx_stats.empty_rx_ring == er0 + ticks + 1,
+          "the tick after recovery did not kick");
+    drain_deferred();
+    CHECK(rx->buf_head != rx->compl_head && rx->empty_rx_queue == 0,
+          "the queue is refilled after recovery (%u posted, count %d)",
+          rx->buf_head - rx->compl_head, rx->empty_rx_queue);
+    wd_tick_deferred(a);
+    CHECK(!sched_log_has((thunk)&rx->service) &&
+          rx->rx_stats.empty_rx_ring == er0 + ticks + 1,
+          "the watchdog kept kicking a refilled queue");
+    drain_deferred();
+    total_processors = saved_tp;
+}
+
+/* PROBE (not a test, never fails): can a GQI ring stall the way the DQO ring
+ * did?  gve_rx_fill counts an empty fill only while head != tail, so a ring
+ * that drains completely and cannot be refilled would never be counted and
+ * the watchdog would never kick it.  The probe lets the device consume every
+ * posted buffer, runs the real service and the real watchdog, and prints what
+ * is left.  It asserts nothing: a stall prints PROBE-RESULT STALL. */
+static void probe_gqi_full_drain(u16 opt, int fmt)
+{
+    gve a = bring_up(opt, 1);
+    if (!CHECK_RUNNING(a))
+        return;
+    gve_rx_queue rx = &a->rx[0];
+    u32 posted = rx->head - rx->tail;
+    gqi_rx_cursor = rx->tail;
+    gqi_dev_in_packet = false;
+    for (u32 i = 0; i < posted; i++)
+        gqi_dev_rx_complete(rx, 100, 0);
+    sched_reset();
+    g_defer_bh = 1;
+    g_defer_async = 1;
+    apply((thunk)&rx->service);
+    g_defer_bh = 0;
+    g_defer_async = 0;
+    drain_deferred();
+    rprintf("PROBE gqi fmt %d: posted %u, after drain head-tail %u, "
+            "available %u, count %d\n", fmt, posted,
+            rx->head - rx->tail, rx->qpl_available, rx->empty_rx_queue);
+    boolean ring_empty = rx->head == rx->tail;
+    for (int t = 0; t < 4; t++) {
+        wd_tick_deferred(a);
+        rprintf("PROBE gqi fmt %d: tick %d kick %d bh %d\n", fmt, t + 1,
+                (int)sched_log_has((thunk)&rx->service),
+                (int)g_deferred_bh_count);
+        drain_deferred();
+    }
+    rprintf("PROBE-RESULT gqi fmt %d: %s\n", fmt,
+            ring_empty ? "STALL (ring empty after the run)" :
+                         "no stall (ring refilled by the service itself)");
+}
+static void scenario_probe_gqi_full_drain(void)
+{
+    rprintf("scenario_probe_gqi_full_drain\n");
+    int saved_tp = total_processors;
+    probe_gqi_full_drain(0, 0);                    /* GQI-QPL */
+    probe_gqi_full_drain(GVE_DEV_OPT_ID_GQI_RDA, 1);   /* GQI-RDA */
     total_processors = saved_tp;
 }
 
@@ -9005,6 +9177,9 @@ int main(int argc, char **argv)
         S(scenario_gqi_qpl_budget),
         S(scenario_gqi_irq_before_netif_up),
         S(scenario_dqo_rx_alloc_fail_stall),
+        S(scenario_dqo_rx_stall_steady),
+        S(scenario_dqo_rx_stall_sustained),
+        S(scenario_probe_gqi_full_drain),
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),
         S(scenario_conc_rx),

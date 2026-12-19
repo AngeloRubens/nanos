@@ -632,9 +632,10 @@ static boolean gve_watchdog_scan(gve adapter)
             if (free >= GVE_TX_RESUME_THRESH)
                 async_apply((thunk)&tx->enqueue_task);
         }
-        /* Empty-ring detection: if fill posted nothing for several ticks,
-         * the device has no buffers and will send no interrupts — deadlock.
-         * Force a service run to attempt refill. All queues every tick.
+        /* Empty-ring detection: a refill that posted nothing while the ring
+         * had room may leave the device without buffers, and a device
+         * without buffers sends no interrupts — deadlock.  Kick a service
+         * run to attempt the refill again. All queues every tick.
          * empty_rx_queue is counted per fill that posted nothing while the
          * ring still had room, and one service run calls the fill twice
          * (before and after the interrupt re-arm), so a run in which every

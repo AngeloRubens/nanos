@@ -601,7 +601,7 @@ struct gve_stats_rx {
     u64 rx_copy;        /* packets received via copy path */
     u64 rx_dropped;     /* packets dropped (error or alloc failure) */
     u64 refil_partial;  /* RX refill posted fewer buffers than requested */
-    u64 empty_rx_ring;  /* watchdog-triggered refill (ring fully empty) */
+    u64 empty_rx_ring;  /* watchdog kicks after a failed refill */
     u64 bad_req_id;     /* completion with out-of-range buffer id */
 };
 
@@ -715,7 +715,7 @@ typedef struct gve_rx_queue {
     /* Watchdog: MSIX miss and empty-ring detection (same as ENA). */
     boolean first_interrupt;      /* set to true on first IRQ arrival */
     u16   no_interrupt_event_cnt; /* increments if completions arrive but no IRQ */
-    int   empty_rx_queue;         /* consecutive watchdog ticks with ring empty */
+    int   empty_rx_queue;         /* fills that posted nothing, since the last post or kick */
     u32   event_counter_idx;      /* cached from q_res->counter_index at create */
     u32   db_idx;                 /* cached from q_res->db_index at create */
     u16   idx;                    /* RX queue index, for SO_INCOMING_NAPI_ID */
