@@ -1,0 +1,44 @@
+name: OCI test sensitivity
+on:
+  push:
+    branches:
+      - 'oci-check-**'
+  workflow_dispatch:
+jobs:
+  mutation:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: baseline-must-pass
+          expect: pass
+          cmd: "true"
+        - name: no-id-check
+          expect: fail
+          cmd: "perl -0pi -e 's/if \\(!get_string\\(obj, sym_this\\(\"id\"\\)\\)\\)\\n\\s+return false;//' klib/oci_md.c"
+        - name: length-limit-off-by-one
+          expect: fail
+          cmd: "sed -i 's/len > OCI_FIELD_MAX/len >= OCI_FIELD_MAX/' klib/oci_md.c"
+        - name: region-not-copied
+          expect: fail
+          cmd: "sed -i 's/oci_md_copy(get_string(obj, sym_this(\"region\")), &md->region, ss(\"region\"))/true/' klib/oci_md.c"
+        - name: malformed-accepted
+          expect: fail
+          cmd: "perl -0pi -e 's/if \\(!obj\\)\\n\\s+return false;/if (!obj)\\n        return true;/' klib/oci_md.c"
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc
+    - name: Apply mutation
+      run: |
+        ${{ matrix.cmd }}
+        git diff --stat
+    - name: Build and run oci_md_test only
+      run: |
+        make -C test/unit ../../output/test/unit/bin/oci_md_test || make -C test/unit test > /dev/null 2>&1 || true
+        bin=output/test/unit/bin/oci_md_test
+        test -x $bin
+        if $bin; then rc=pass; else rc=fail; fi
+        echo "result=$rc expected=${{ matrix.expect }}"
+        test "$rc" = "${{ matrix.expect }}"
