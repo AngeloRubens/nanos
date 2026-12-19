@@ -165,7 +165,7 @@ static buffer oci_auth_tenancy_get(heap h, mbedtls_x509_crt *crt)
 static boolean oci_auth_fingerprint(mbedtls_x509_crt *crt, buffer fp)
 {
     u8 hash[32];
-    if (mbedtls_sha256_ret(crt->raw.p, crt->raw.len, hash))
+    if (mbedtls_sha256_ret(crt->raw.p, crt->raw.len, hash, 0))
         return false;
     for (int i = 0; i < sizeof(hash); i++)
         bprintf(fp, "%s%02x", i ? ss(":") : ss(""), hash[i]);
@@ -292,6 +292,7 @@ static status oci_auth_sign_federation(oci_auth_req r)
 }
 
 static void oci_auth_vh(struct _closure_value_handler *__self, value v);
+static value_handler _fill_oci_auth_vh(u64 ctx, struct _closure_value_handler *p, bytes s);
 
 static status oci_auth_send(oci_auth_req r)
 {
