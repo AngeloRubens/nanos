@@ -59,7 +59,9 @@ SRCS-ntp= \
 SRCS-oci= \
 	$(KLIB_DIR)/net_utils.c \
 	$(KLIB_DIR)/oci.c \
+	$(KLIB_DIR)/oci_auth.c \
 	$(KLIB_DIR)/oci_md.c \
+	$(KLIB_DIR)/oci_sign.c \
 
 SRCS-radar= \
 	$(KLIB_DIR)/net_utils.c \

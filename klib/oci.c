@@ -4,6 +4,7 @@
 #include <net_utils.h>
 
 #include "oci.h"
+#include "oci_auth.h"
 
 #ifdef OCI_DEBUG
 #define oci_debug(fmt, ...)   tprintf(sym(oci), 0, ss(fmt "\n"), ##__VA_ARGS__)
@@ -38,6 +39,7 @@ static struct oci {
     struct timer retry_timer;
     closure_struct(timer_handler, retry_th);
     closure_struct(status_handler, setup_complete);
+    closure_struct(status_handler, auth_complete);
     struct spinlock lock;
 } oci;
 
@@ -168,12 +170,20 @@ static void oci_setup_start(void)
     oci_md_request(complete);
 }
 
+closure_func_basic(status_handler, void, oci_auth_done,
+                   status s)
+{
+    if (!is_ok(s))
+        timm_dealloc(s);
+}
+
 closure_func_basic(status_handler, void, oci_setup_done,
                    status s)
 {
     if (is_ok(s)) {
         oci.http_retries = 0;
         oci.backoff = seconds(1);
+        oci_auth_start((status_handler)&oci.auth_complete);
         return;
     }
     timestamp delay = oci.backoff;
@@ -212,6 +222,7 @@ int init(status_handler complete)
     init_timer(&oci.retry_timer);
     init_closure_func(&oci.retry_th, timer_handler, oci_retry);
     init_closure_func(&oci.setup_complete, status_handler, oci_setup_done);
+    init_closure_func(&oci.auth_complete, status_handler, oci_auth_done);
     oci.backoff = seconds(1);
     oci_setup_start();
     return KLIB_INIT_OK;
