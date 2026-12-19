@@ -1,0 +1,153 @@
+name: nd2 deferral on QEMU
+on:
+  push:
+    branches:
+      - nd-qemu2
+  workflow_dispatch:
+jobs:
+  suite:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: nd2-forced-cap8
+            ref: nd-simple2
+            force: true
+            cap: true
+            reps: 10
+            timeout: 120
+            expect: "defer:8"
+          - name: nd2-forced-fullring
+            ref: nd-simple2
+            force: true
+            reps: 10
+            timeout: 120
+            expect: "defer"
+          - name: nd2-unforced
+            ref: nd-simple2
+            reps: 5
+            timeout: 120
+            expect: "nodefer"
+          - name: nqfix2-baseline
+            ref: nq-fix2
+            reps: 10
+            timeout: 120
+            expect: "none"
+          - name: check-nd2-revert
+            ref: check/nd2-revert
+            force: true
+            cap: true
+            reps: 5
+            timeout: 120
+            expect: "defer:8"
+          - name: check-nd2-mutant-ack-inflight
+            ref: check/nd2-mutant-ack-inflight
+            force: true
+            cap: true
+            reps: 5
+            timeout: 120
+            expect: "defer:8"
+          - name: check-nd2-mutant-nobound
+            ref: check/nd2-mutant-nobound
+            force: true
+            cap: true
+            reps: 2
+            timeout: 40
+            expect: "defer:8"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: nq
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: src
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ovmf bc
+      - name: Force the deferred acknowledgement on the QEMU controller (test only)
+        if: ${{ matrix.force }}
+        run: |
+          cd src
+          grep -n "define GOOGLE_NVME_[VD]ID" src/drivers/nvme.c || echo NO_DEFERRAL_IN_SOURCE
+          sed -i 's/^#define GOOGLE_NVME_VID 0x1AE0/#define GOOGLE_NVME_VID 0x1B36/; s/^#define GOOGLE_NVME_DID 0x001F/#define GOOGLE_NVME_DID 0x0010/' src/drivers/nvme.c
+          grep -n "define GOOGLE_NVME_[VD]ID" src/drivers/nvme.c || true
+      - name: Cap the I/O ring at 8 entries (test only)
+        if: ${{ matrix.cap }}
+        run: |
+          cd src
+          sed -i '/^        n->ioq_order--;$/a\    if (n->ioq_order > 3) n->ioq_order = 3;' src/drivers/nvme.c
+          grep -n -B2 -A2 "ioq_order > 3" src/drivers/nvme.c || echo NO_CAP_APPLIED
+      - name: Run suite
+        run: |
+          qemu-system-x86_64 --version | head -1
+          git -C src log --oneline -1
+          sha256sum src/src/drivers/nvme.c
+          NQ_TIMEOUT=${{ matrix.timeout }} nq/.github/nq/suite.sh ${{ matrix.name }} src nq ${{ matrix.reps }}
+      - name: Check results and statistics lines
+        run: nq/.github/nq/check.sh /tmp/nq "::${{ matrix.expect }}" | cut -c1-260
+      - name: Summary
+        if: always()
+        run: cat /tmp/nq/summary.txt | cut -c1-300
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nq-${{ matrix.name }}
+          path: |
+            /tmp/nq/summary.txt
+            /tmp/nq/*.serial
+            /tmp/nq/*.status
+            /tmp/nq/*.seconds
+            /tmp/nq/*.cmdline
+            /tmp/nq/*.stderr
+            /tmp/nq/build.log
+  interleaved:
+    name: interleaved nq-fix2, nd-simple2 forced, nd-simple2 forced with ring 8
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: nq
+      - uses: actions/checkout@v4
+        with:
+          ref: nq-fix2
+          path: s-base
+      - uses: actions/checkout@v4
+        with:
+          ref: nd-simple2
+          path: s-forced
+      - uses: actions/checkout@v4
+        with:
+          ref: nd-simple2
+          path: s-cap
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ovmf bc python3
+      - name: Force and cap (test only)
+        run: |
+          for d in s-forced s-cap; do
+            sed -i 's/^#define GOOGLE_NVME_VID 0x1AE0/#define GOOGLE_NVME_VID 0x1B36/; s/^#define GOOGLE_NVME_DID 0x001F/#define GOOGLE_NVME_DID 0x0010/' $d/src/drivers/nvme.c
+            grep -n "define GOOGLE_NVME_[VD]ID" $d/src/drivers/nvme.c
+          done
+          sed -i '/^        n->ioq_order--;$/a\    if (n->ioq_order > 3) n->ioq_order = 3;' s-cap/src/drivers/nvme.c
+          grep -n -A1 "ioq_order > 3" s-cap/src/drivers/nvme.c
+          for d in s-base s-forced s-cap; do git -C $d log --oneline -1; sha256sum $d/src/drivers/nvme.c; done
+      - name: Run interleaved
+        run: nq/.github/nq/ab.sh 10 nq base=s-base forced=s-forced cap=s-cap
+      - name: Check results and statistics lines
+        run: nq/.github/nq/check.sh /tmp/nq "base:none" "forced:defer" "cap:defer:8" | cut -c1-260
+      - name: Summary
+        if: always()
+        run: cat /tmp/nq/summary.txt | cut -c1-300
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nq-interleaved
+          path: |
+            /tmp/nq/summary.txt
+            /tmp/nq/*.serial
+            /tmp/nq/*.status
+            /tmp/nq/*.seconds
+            /tmp/nq/*.kernel.sha256
