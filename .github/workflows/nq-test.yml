@@ -3,10 +3,10 @@ on:
   push:
     branches:
       - nq-test
+      - nq-fix2-test
   workflow_dispatch:
 jobs:
   suite:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -18,22 +18,13 @@ jobs:
             ref: 70f021e9c78bf65345dd8bdf96074f9b98835d4d
             reps: 3
             timeout: 40
-          - name: candidate-7311d6bb
-            ref: 7311d6bb7c7f06c3a765d65134a9b89a07eb7ee1
-            reps: 3
-            timeout: 40
-          - name: master-plus-msix-order
-            ref: nq-fix
-            reps: 5
+          - name: nq-fix-06b37b5a
+            ref: 06b37b5afe93106641b9c2820179c15ac1af1805
+            reps: 10
             timeout: 120
-          - name: candidate-plus-msix-order
-            ref: nq-fix-cand
-            reps: 5
-            timeout: 120
-          - name: candidate-plus-msix-order-forced-on-qemu
-            ref: nq-fix-cand
-            force: true
-            reps: 5
+          - name: nq-fix2
+            ref: nq-fix2
+            reps: 10
             timeout: 120
     steps:
       - uses: actions/checkout@v4
@@ -86,23 +77,16 @@ jobs:
           path: src-base
       - uses: actions/checkout@v4
         with:
-          ref: nq-fix-cand
+          ref: nq-fix2
           path: src-cand
-      - uses: actions/checkout@v4
-        with:
-          ref: nq-fix-cand
-          path: src-forced
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ovmf bc
-      - name: Force the deferred CQ acknowledgement path in src-forced
-        run: |
-          sed -i 's/(pci_get_vendor(d) == 0x1ae0) \&\& (pci_get_device(d) == 0x001f)/(pci_get_vendor(d) == 0x1b36) \&\& (pci_get_device(d) == 0x0010)/' src-forced/src/drivers/nvme.c
-          grep -n "defer_cq_head =" src-forced/src/drivers/nvme.c
-          for d in src-base src-cand src-forced; do git -C $d log --oneline -1; done
+      - name: Show the commits
+        run: for d in src-base src-cand; do git -C $d log --oneline -1; done
       - name: Run interleaved comparison
         run: |
           qemu-system-x86_64 --version | head -1
-          nq/.github/nq/ab.sh 10 nq base=src-base cand=src-cand forced=src-forced
+          nq/.github/nq/ab.sh 10 nq base=src-base cand=src-cand
       - name: Summary
         if: always()
         run: cat /tmp/nq/summary.txt | cut -c1-300; cat /tmp/nq/*.kernel.sha256
