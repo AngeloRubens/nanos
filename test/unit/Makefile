@@ -174,7 +174,7 @@ CFLAGS+=	-O3 \
 		-I$(SRCDIR)/unix \
 #CFLAGS+=	-DENABLE_MSG_DEBUG -DID_HEAP_DEBUG
 
-MBEDTLS_CFLAGS=	-I$(MBEDTLS_DIR)/include -I$(ROOTDIR)/klib \
+MBEDTLS_CFLAGS=	-idirafter $(MBEDTLS_DIR)/include -I$(ROOTDIR)/klib \
 		-DMBEDTLS_USER_CONFIG_FILE=\"mbedtls_conf.h\"
 $(foreach f,oci_sign_test.c oci_sign.c $(notdir $(filter $(MBEDTLS_DIR)/%,$(SRCS-oci_sign_test))),\
 	$(eval CFLAGS-$f=$(MBEDTLS_CFLAGS)))
