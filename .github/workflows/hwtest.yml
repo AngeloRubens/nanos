@@ -5,6 +5,7 @@ on:
     branches:
       - 'gve-hwtest'
       - 'ar-final'
+      - 'na-final'
   workflow_dispatch:
 
 jobs:
