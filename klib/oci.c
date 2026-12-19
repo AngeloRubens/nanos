@@ -173,8 +173,11 @@ static void oci_setup_start(void)
 closure_func_basic(status_handler, void, oci_auth_done,
                    status s)
 {
-    if (!is_ok(s))
-        timm_dealloc(s);
+    if (is_ok(s)) {
+        oci_mon_start();
+        return;
+    }
+    timm_dealloc(s);
 }
 
 closure_func_basic(status_handler, void, oci_setup_done,
@@ -217,6 +220,8 @@ int init(status_handler complete)
 {
     if (!oci_platform_detect())
         return KLIB_INIT_OK;
+    if (!oci_mon_init())
+        return KLIB_INIT_FAILED;
     oci.h = heap_locked(get_kernel_heaps());
     buffer_init_from_string(&oci.auth_hdr, OCI_MD_AUTH);
     init_timer(&oci.retry_timer);

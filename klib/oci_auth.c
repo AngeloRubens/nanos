@@ -408,7 +408,6 @@ static void oci_auth_retry(status s)
     if (delay > seconds(2))
         msg_err("%s: %v, retrying", func_ss, s);
     status_handler complete = oci_auth.complete;
-    oci_auth.complete = 0;
     if (complete)
         apply(complete, s);
     else

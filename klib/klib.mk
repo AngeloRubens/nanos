@@ -61,6 +61,8 @@ SRCS-oci= \
 	$(KLIB_DIR)/oci.c \
 	$(KLIB_DIR)/oci_auth.c \
 	$(KLIB_DIR)/oci_md.c \
+	$(KLIB_DIR)/oci_mon.c \
+	$(KLIB_DIR)/oci_mon_body.c \
 	$(KLIB_DIR)/oci_sign.c \
 	$(KLIB_DIR)/oci_sign_crypto.c \
 

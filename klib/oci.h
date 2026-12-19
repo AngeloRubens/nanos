@@ -19,6 +19,9 @@ struct oci_md {
 
 boolean oci_instance_md_parse(heap h, buffer content, struct oci_md *md);
 
+boolean oci_mon_init(void);
+void oci_mon_start(void);
+
 boolean oci_metadata_available(void);
 void oci_instance_md_get(status_handler complete);
 
