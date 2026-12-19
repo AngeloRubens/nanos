@@ -1235,6 +1235,8 @@ closure_func_basic(fdesc_ioctl, sysreturn, netsock_ioctl,
 /* Upper bound for the listen backlog. lwIP keeps the backlog, accepts_pending
  * and syn_pending as u16_t, so this must fit in a u16_t. */
 #define SOCK_MAX_BACKLOG 1024
+_Static_assert(sizeof(((struct tcp_pcb_listen *)0)->backlog) >= 2,
+               "lwIP listen backlog must be at least 16 bits wide (patches/lwip.patch not applied?)");
 
 closure_func_basic(fdesc_close, sysreturn, socket_close,
                    context ctx, io_completion completion)
@@ -2186,7 +2188,9 @@ static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
 
 /* Every connection lwIP holds for a listener (accepted, not yet accept()ed)
  * is enqueued in s->incoming, so it must hold at least backlog entries.
- * Called with the socket locked and before the backlog is set. */
+ * Called with the socket locked, on the first listen() only: the socket is not
+ * listening yet, so nobody else can use the queue (accept_bh() reads it without
+ * the lock). Called before the backlog is set. */
 static sysreturn netsock_accept_queue_grow(netsock s, int backlog)
 {
     if ((1ull << s->incoming->order) >= (u64)backlog)
@@ -2218,9 +2222,10 @@ static sysreturn netsock_listen(struct sock *sock, int backlog)
     }
     if (s->info.tcp.state != TCP_SOCK_CREATED) {
         if (s->info.tcp.state == TCP_SOCK_LISTENING) {
-            rv = netsock_accept_queue_grow(s, MAX(backlog, 1));
-            if (rv < 0)
-                goto unlock_out;
+            /* The accept queue must not be replaced here: accept_bh() uses it without
+             * the socket lock. Calling listen() again can only move the backlog within
+             * the capacity the queue got at the first call. */
+            backlog = MIN(backlog, (int)(1ull << s->incoming->order));
             tcp_backlog_set(s->info.tcp.lw, backlog);
             rv = 0;
         } else {
