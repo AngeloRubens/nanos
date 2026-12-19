@@ -23,6 +23,7 @@ PROGRAMS= \
 	hws \
 	ktest \
 	io_uring \
+	listen_backlog \
 	mkdir \
 	mmap \
 	netlink \
@@ -143,6 +144,11 @@ LDFLAGS-io_uring=	-static
 
 SRCS-ktest=		$(CURDIR)/ktest.c
 LDFLAGS-ktest=		-static
+
+SRCS-listen_backlog= \
+	$(CURDIR)/listen_backlog.c \
+	$(SRCDIR)/unix_process/ssp.c
+LDFLAGS-listen_backlog=	-static
 
 SRCS-mmap= \
 	$(CURDIR)/mmap.c \
