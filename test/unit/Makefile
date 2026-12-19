@@ -160,8 +160,8 @@ CFLAGS+=	-O3 \
 		-I$(SRCDIR)/unix \
 #CFLAGS+=	-DENABLE_MSG_DEBUG -DID_HEAP_DEBUG
 
-$(foreach f,oci_sign_test.c oci_sign.c,$(eval CFLAGS-$f=-I$(MBEDTLS_DIR)/include))
-$(foreach f,$(notdir $(MBEDTLS_SRCS)),$(eval CFLAGS-$f=-I$(MBEDTLS_DIR)/include -w))
+$(foreach f,oci_sign_test.c oci_sign.c,$(eval CFLAGS-$f=-idirafter $(MBEDTLS_DIR)/include))
+$(foreach f,$(notdir $(MBEDTLS_SRCS)),$(eval CFLAGS-$f=-idirafter $(MBEDTLS_DIR)/include -w))
 
 CLEANDIRS+=	$(OBJDIR)/test
 
