@@ -12,7 +12,7 @@ jobs:
     - name: Check out repository
       uses: actions/checkout@v4
     - name: Install tools
-      run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc gcc-aarch64-linux-gnu
+      run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc gcc-aarch64-linux-gnu ent
     - name: x86 build
       run: make -j`nproc` kernel PLATFORM=pc
     - name: ARM build
