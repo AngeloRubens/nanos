@@ -117,6 +117,8 @@ static boolean oci_md_unknown_keys_test(heap h)
     return true;
 }
 
+typedef boolean (*test_func)(heap h);
+
 test_func TESTS[] = {
     oci_md_full_test,
     oci_md_missing_id_test,
@@ -130,7 +132,6 @@ test_func TESTS[] = {
 int main(int argc, char **argv)
 {
     heap h = init_process_runtime();
-    init(h);
 
     boolean failure = false;
 
