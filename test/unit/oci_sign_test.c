@@ -233,6 +233,24 @@ static boolean oci_jwt_exp_test(heap h)
     return true;
 }
 
+static char oci_sign_test_pool[1 << 20];
+static bytes oci_sign_test_used;
+
+void *mbedtls_calloc(size_t n, size_t s)
+{
+    bytes size = (n * s + 15) & ~15ull;
+    if (size > sizeof(oci_sign_test_pool) - oci_sign_test_used)
+        return 0;
+    void *p = oci_sign_test_pool + oci_sign_test_used;
+    oci_sign_test_used += size;
+    runtime_memset(p, 0, size);
+    return p;
+}
+
+void mbedtls_free(void *p)
+{
+}
+
 typedef boolean (*test_func)(heap h);
 
 test_func TESTS[] = {
