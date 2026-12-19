@@ -138,40 +138,15 @@ tuple oci_json_parse(heap h, buffer content)
 
 static int oci_sign_b64_val(char c)
 {
+    if (c == '-')
+        c = '+';
+    else if (c == '_')
+        c = '/';
     for (int i = 0; i < 64; i++) {
         if (oci_sign_b64_chars[i] == c)
             return i;
     }
     return -1;
-}
-
-static boolean oci_sign_base64_decode(u8 *out, bytes cap, bytes *len, const u8 *src, bytes n)
-{
-    bytes o = 0;
-    if (n % 4)
-        return false;
-    for (bytes i = 0; i < n; i += 4) {
-        int v[4];
-        int pad = 0;
-        for (int j = 0; j < 4; j++) {
-            char c = src[i + j];
-            if (c == '=' && i + 4 == n && j >= 2) {
-                pad++;
-                v[j] = 0;
-            } else if (pad || (v[j] = oci_sign_b64_val(c)) < 0) {
-                return false;
-            }
-        }
-        if (o + 3 - pad > cap)
-            return false;
-        out[o++] = (v[0] << 2) | (v[1] >> 4);
-        if (pad < 2)
-            out[o++] = (v[1] << 4) | (v[2] >> 2);
-        if (!pad)
-            out[o++] = (v[2] << 6) | v[3];
-    }
-    *len = o;
-    return true;
 }
 
 static u8 *oci_jwt_decode(heap h, sstring jwt, bytes *cap, bytes *len)
@@ -189,30 +164,32 @@ static u8 *oci_jwt_decode(heap h, sstring jwt, bytes *cap, bytes *len)
     }
     if (dot2 == jwt.len || dot1 + 1 >= dot2)
         return 0;
+    const char *p = jwt.ptr + dot1 + 1;
     bytes n = dot2 - dot1 - 1;
-    buffer b = allocate_buffer(h, n + 4);
-    if (b == INVALID_ADDRESS)
-        return 0;
-    for (bytes i = 0; i < n; i++) {
-        char c = jwt.ptr[dot1 + 1 + i];
-        if (c == '-')
-            c = '+';
-        else if (c == '_')
-            c = '/';
-        buffer_write_byte(b, c);
-    }
-    while (buffer_length(b) % 4)
-        buffer_write_byte(b, '=');
-    *cap = buffer_length(b) / 4 * 3;
+    while (n && p[n - 1] == '=')
+        n--;
+    *cap = n * 3 / 4 + 3;
     u8 *out = allocate(h, *cap);
-    boolean ok = out != INVALID_ADDRESS &&
-                 oci_sign_base64_decode(out, *cap, len, buffer_ref(b, 0), buffer_length(b));
-    deallocate_buffer(b);
-    if (ok)
-        return out;
-    if (out != INVALID_ADDRESS)
-        deallocate(h, out, *cap);
-    return 0;
+    if (out == INVALID_ADDRESS)
+        return 0;
+    u32 acc = 0;
+    int bits = 0;
+    bytes o = 0;
+    for (bytes i = 0; i < n; i++) {
+        int v = oci_sign_b64_val(p[i]);
+        if (v < 0) {
+            deallocate(h, out, *cap);
+            return 0;
+        }
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[o++] = (acc >> bits) & 0xff;
+        }
+    }
+    *len = o;
+    return out;
 }
 
 boolean oci_jwt_exp(heap h, sstring jwt, u64 *exp)

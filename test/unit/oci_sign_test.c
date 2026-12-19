@@ -197,7 +197,6 @@ int main(int argc, char **argv)
     boolean failure = false;
 
     for (int i = 0; TESTS[i]; ++i) {
-        msg_err("oci_sign_test #%d", i);
         failure |= !TESTS[i](h);
     }
 
