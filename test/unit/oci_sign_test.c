@@ -1,6 +1,8 @@
 #include <runtime.h>
 #include <string.h>
 
+#define _RUNTIME_H_ /* guard against double inclusion of runtime.h */
+
 #include "../test_utils.h"
 #include "../../klib/oci_sign.h"
 
