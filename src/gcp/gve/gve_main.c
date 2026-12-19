@@ -645,7 +645,7 @@ static boolean gve_watchdog_scan(gve adapter)
          * enough. */
         for (u32 i = 0; i < adapter->num_queues; i++) {
             gve_rx_dqo_queue rx = &adapter->rx_dqo[i];
-            if (rx->empty_rx_queue > 0) {
+            if (rx->empty_rx_queue > 2) {
                 rx->rx_stats.empty_rx_ring++;
                 rx->empty_rx_queue = 0;
                 async_apply((thunk)&rx->service);
