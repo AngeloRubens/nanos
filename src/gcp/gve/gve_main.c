@@ -190,7 +190,6 @@ static void gve_turnup_irqs(gve adapter)
                     "pending %d\n",
                     msec_from_timestamp(uptime()), (int)i, (int)hw,
                     (int)rxq->tail, (int)(hw != rxq->tail));
-            async_apply((thunk)&adapter->rx[i].service);
         }
         return;
     }
