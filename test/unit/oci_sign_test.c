@@ -83,7 +83,7 @@ static boolean oci_sign_test_eq(buffer b, const char *expected)
 
 static boolean oci_sign_date_test(heap h)
 {
-    buffer b = allocate_buffer(h, 64);
+    buffer b = allocate_buffer(h, 4096);
     sign_test_assert(oci_sign_date(b, OCI_SIGN_TEST_DATE_SECS));
     sign_test_assert(oci_sign_test_eq(b, OCI_SIGN_TEST_DATE));
     return true;
@@ -91,7 +91,7 @@ static boolean oci_sign_date_test(heap h)
 
 static boolean oci_sign_get_string_test(heap h)
 {
-    buffer msg = allocate_buffer(h, 256), hdrs = allocate_buffer(h, 128);
+    buffer msg = allocate_buffer(h, 4096), hdrs = allocate_buffer(h, 4096);
     struct oci_sign_req req = {
         .method = ss("GET"),
         .target = ss(OCI_SIGN_TEST_TARGET),
@@ -110,7 +110,7 @@ static boolean oci_sign_get_string_test(heap h)
 
 static boolean oci_sign_post_string_test(heap h)
 {
-    buffer msg = allocate_buffer(h, 512), hdrs = allocate_buffer(h, 128);
+    buffer msg = allocate_buffer(h, 4096), hdrs = allocate_buffer(h, 4096);
     struct oci_sign_req req = {
         .method = ss("POST"),
         .target = ss(OCI_SIGN_TEST_TARGET),
@@ -130,8 +130,8 @@ static boolean oci_sign_post_string_test(heap h)
 static boolean oci_sign_auth_test_check(heap h, const char *headers, const char *sig_b64,
                                         const char *expected)
 {
-    buffer auth = allocate_buffer(h, 2048), kid = allocate_buffer(h, 256);
-    buffer hdrs = allocate_buffer(h, 128), sig = allocate_buffer(h, 1024);
+    buffer auth = allocate_buffer(h, 4096), kid = allocate_buffer(h, 4096);
+    buffer hdrs = allocate_buffer(h, 4096), sig = allocate_buffer(h, 4096);
     buffer_write(kid, OCI_SIGN_TEST_KEY_ID, strlen(OCI_SIGN_TEST_KEY_ID));
     buffer_write(hdrs, headers, strlen(headers));
     buffer_write(sig, sig_b64, strlen(sig_b64));
@@ -159,7 +159,7 @@ static boolean oci_sign_base64_test(heap h)
         { "foob", "Zm9vYg==" }, { "fooba", "Zm9vYmE=" }, { "foobar", "Zm9vYmFy" },
     };
     for (int i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
-        buffer b = allocate_buffer(h, 16);
+        buffer b = allocate_buffer(h, 4096);
         sign_test_assert(oci_sign_base64(b, vectors[i].in, strlen(vectors[i].in)));
         sign_test_assert(oci_sign_test_eq(b, vectors[i].out));
     }
