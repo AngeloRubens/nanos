@@ -62,6 +62,7 @@ SRCS-oci= \
 	$(KLIB_DIR)/oci_auth.c \
 	$(KLIB_DIR)/oci_md.c \
 	$(KLIB_DIR)/oci_sign.c \
+	$(KLIB_DIR)/oci_sign_crypto.c \
 
 SRCS-radar= \
 	$(KLIB_DIR)/net_utils.c \

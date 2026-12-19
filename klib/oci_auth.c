@@ -13,6 +13,7 @@
 #include "oci.h"
 #include "oci_auth.h"
 #include "oci_sign.h"
+#include "oci_sign_crypto.h"
 
 #define OCI_AUTH_MD_SERVER_NAME ss("169.254.169.254")
 #define OCI_AUTH_MD_AUTH        "Bearer Oracle"

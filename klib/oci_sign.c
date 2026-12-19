@@ -1,9 +1,5 @@
 #include <runtime.h>
 
-#define _RUNTIME_H_ /* guard against double inclusion of runtime.h */
-#include <mbedtls/base64.h>
-#include <mbedtls/sha256.h>
-
 #include "oci_sign.h"
 
 static const char oci_sign_b64_chars[] =
@@ -72,16 +68,6 @@ boolean oci_sign_base64(buffer dest, const void *src, bytes len)
     return true;
 }
 
-boolean oci_sign_digest(buffer dest, buffer body)
-{
-    u8 hash[32];
-    const u8 *p = body ? buffer_ref(body, 0) : 0;
-    bytes len = body ? buffer_length(body) : 0;
-    if (mbedtls_sha256_ret(p, len, hash, 0))
-        return false;
-    return oci_sign_base64(dest, hash, sizeof(hash));
-}
-
 boolean oci_sign_headers(buffer dest, struct oci_sign_req *req)
 {
     if (!oci_sign_put(dest, ss("date (request-target)")))
@@ -111,19 +97,6 @@ boolean oci_sign_string(buffer dest, struct oci_sign_req *req)
            oci_sign_put(dest, req->content_type) &&
            oci_sign_put(dest, ss("\nx-content-sha256: ")) &&
            oci_sign_put(dest, req->digest);
-}
-
-boolean oci_sign_rsa(buffer dest, mbedtls_pk_context *pk, buffer msg,
-                     int (*f_rng)(void *, unsigned char *, size_t), void *p_rng)
-{
-    u8 hash[32];
-    u8 sig[MBEDTLS_PK_SIGNATURE_MAX_SIZE];
-    size_t sig_len = 0;
-    if (mbedtls_sha256_ret(buffer_ref(msg, 0), buffer_length(msg), hash, 0))
-        return false;
-    if (mbedtls_pk_sign(pk, MBEDTLS_MD_SHA256, hash, sizeof(hash), sig, &sig_len, f_rng, p_rng))
-        return false;
-    return oci_sign_base64(dest, sig, sig_len);
 }
 
 boolean oci_sign_authorization(buffer dest, buffer key_id, buffer headers, buffer sig)
@@ -163,7 +136,45 @@ tuple oci_json_parse(heap h, buffer content)
     return obj;
 }
 
-static u8 *oci_jwt_decode(heap h, sstring jwt, bytes *cap, size_t *len)
+static int oci_sign_b64_val(char c)
+{
+    for (int i = 0; i < 64; i++) {
+        if (oci_sign_b64_chars[i] == c)
+            return i;
+    }
+    return -1;
+}
+
+static boolean oci_sign_base64_decode(u8 *out, bytes cap, bytes *len, const u8 *src, bytes n)
+{
+    bytes o = 0;
+    if (n % 4)
+        return false;
+    for (bytes i = 0; i < n; i += 4) {
+        int v[4];
+        int pad = 0;
+        for (int j = 0; j < 4; j++) {
+            char c = src[i + j];
+            if (c == '=' && i + 4 == n && j >= 2) {
+                pad++;
+                v[j] = 0;
+            } else if (pad || (v[j] = oci_sign_b64_val(c)) < 0) {
+                return false;
+            }
+        }
+        if (o + 3 - pad > cap)
+            return false;
+        out[o++] = (v[0] << 2) | (v[1] >> 4);
+        if (pad < 2)
+            out[o++] = (v[1] << 4) | (v[2] >> 2);
+        if (!pad)
+            out[o++] = (v[2] << 6) | v[3];
+    }
+    *len = o;
+    return true;
+}
+
+static u8 *oci_jwt_decode(heap h, sstring jwt, bytes *cap, bytes *len)
 {
     bytes dot1 = jwt.len, dot2 = jwt.len;
     for (bytes i = 0; i < jwt.len; i++) {
@@ -195,7 +206,7 @@ static u8 *oci_jwt_decode(heap h, sstring jwt, bytes *cap, size_t *len)
     *cap = buffer_length(b) / 4 * 3;
     u8 *out = allocate(h, *cap);
     boolean ok = out != INVALID_ADDRESS &&
-                 !mbedtls_base64_decode(out, *cap, len, buffer_ref(b, 0), buffer_length(b));
+                 oci_sign_base64_decode(out, *cap, len, buffer_ref(b, 0), buffer_length(b));
     deallocate_buffer(b);
     if (ok)
         return out;
@@ -207,7 +218,7 @@ static u8 *oci_jwt_decode(heap h, sstring jwt, bytes *cap, size_t *len)
 boolean oci_jwt_exp(heap h, sstring jwt, u64 *exp)
 {
     bytes cap = 0;
-    size_t len = 0;
+    bytes len = 0;
     u8 *json = oci_jwt_decode(h, jwt, &cap, &len);
     if (!json)
         return false;
