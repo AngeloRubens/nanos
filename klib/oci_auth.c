@@ -1,6 +1,8 @@
 #include <kernel.h>
 #include <lwip.h>
 #include <net_utils.h>
+
+#define _RUNTIME_H_ /* guard against double inclusion of runtime.h */
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/pk.h>

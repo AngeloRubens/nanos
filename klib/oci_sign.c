@@ -1,4 +1,6 @@
 #include <runtime.h>
+
+#define _RUNTIME_H_ /* guard against double inclusion of runtime.h */
 #include <mbedtls/base64.h>
 #include <mbedtls/sha256.h>
 
