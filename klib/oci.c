@@ -175,6 +175,7 @@ closure_func_basic(status_handler, void, oci_auth_done,
 {
     if (is_ok(s)) {
         oci_mon_start();
+        oci_log_start();
         return;
     }
     timm_dealloc(s);
@@ -221,6 +222,8 @@ int init(status_handler complete)
     if (!oci_platform_detect())
         return KLIB_INIT_OK;
     if (!oci_mon_init())
+        return KLIB_INIT_FAILED;
+    if (!oci_log_init())
         return KLIB_INIT_FAILED;
     oci.h = heap_locked(get_kernel_heaps());
     buffer_init_from_string(&oci.auth_hdr, OCI_MD_AUTH);
@@ -271,4 +274,40 @@ sstring oci_availability_domain_get(void)
 sstring oci_hostname_get(void)
 {
     return oci_str_get(&oci.md.hostname);
+}
+
+static int oci_code_parse(buffer b)
+{
+    if (!b || buffer_length(b) != 3)
+        return 0;
+    int code = 0;
+    for (bytes i = 0; i < 3; i++) {
+        char c = *(char *)buffer_ref(b, i);
+        if (c < '0' || c > '9')
+            return 0;
+        code = code * 10 + (c - '0');
+    }
+    return code;
+}
+
+int oci_http_code(value v)
+{
+    if (!v)
+        return 0;
+    value start_line = get(v, sym(start_line));
+    return oci_code_parse(start_line ? get(start_line, integer_key(1)) : 0);
+}
+
+status oci_http_post(sstring host, sstring path, tuple req, buffer body, value_handler vh)
+{
+    struct net_http_req_params params;
+    params.host = host;
+    params.query = path;
+    params.req = req;
+    params.body = body;
+    params.resp_handler = vh;
+    params.method = HTTP_REQUEST_METHOD_POST;
+    params.port = 443;
+    params.tls = true;
+    return net_http_req(&params);
 }
