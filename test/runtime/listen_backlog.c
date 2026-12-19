@@ -151,6 +151,16 @@ static void listen_backlog_test(void)
     test_assert(completed >= BACKLOG_SMALL);
     test_assert(completed <= BACKLOG_SMALL + 1);
     test_assert(close(fd) == 0);
+
+    /* A negative backlog means the largest one, not 1 (as on Linux). */
+    expected = 300;
+    if (somaxconn >= 0 && somaxconn < expected)
+        expected = somaxconn;
+    fd = listener_create(&addr, -1);
+    completed = connect_burst(&addr, 300);
+    printf("listen_backlog: requested=-1 expected=%d completed=%d\n", expected, completed);
+    test_assert(completed >= expected);
+    test_assert(close(fd) == 0);
 }
 
 int main(int argc, char **argv)
