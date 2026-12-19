@@ -167,15 +167,17 @@ SRCS-vector_test= \
 
 CFLAGS+=	-O3 \
 		-I$(ARCHDIR) \
-		-I$(MBEDTLS_DIR)/include \
-		-I$(ROOTDIR)/klib \
-		-DMBEDTLS_USER_CONFIG_FILE=\"mbedtls_conf.h\" \
 		-I$(SRCDIR) \
 		-I$(SRCDIR)/http \
 		-I$(SRCDIR)/runtime \
 		-I$(SRCDIR)/unix_process \
 		-I$(SRCDIR)/unix \
 #CFLAGS+=	-DENABLE_MSG_DEBUG -DID_HEAP_DEBUG
+
+MBEDTLS_CFLAGS=	-I$(MBEDTLS_DIR)/include -I$(ROOTDIR)/klib \
+		-DMBEDTLS_USER_CONFIG_FILE=\"mbedtls_conf.h\"
+$(foreach f,oci_sign_test.c oci_sign.c $(notdir $(filter $(MBEDTLS_DIR)/%,$(SRCS-oci_sign_test))),\
+	$(eval CFLAGS-$f=$(MBEDTLS_CFLAGS)))
 
 CLEANDIRS+=	$(OBJDIR)/test
 
