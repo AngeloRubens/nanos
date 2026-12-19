@@ -66,7 +66,7 @@ static struct buffer oci_auth_json_type;
 
 static u64 oci_auth_now(void)
 {
-    return now(CLOCK_ID_REALTIME) / seconds(1);
+    return kern_now(CLOCK_ID_REALTIME) / seconds(1);
 }
 
 static boolean oci_auth_valid(void)
