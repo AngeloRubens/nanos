@@ -1,7 +1,5 @@
 include ../../vars.mk
 
-MBEDTLS_DIR=	$(VENDORDIR)/mbedtls
-
 override ARCH=$(HOST_ARCH)
 override CROSS_COMPILE=
 ifeq ($(shell uname -s),Darwin)
@@ -81,22 +79,6 @@ SRCS-oci_md_test= \
 SRCS-oci_sign_test= \
 	$(CURDIR)/oci_sign_test.c \
 	$(ROOTDIR)/klib/oci_sign.c \
-	$(MBEDTLS_DIR)/library/asn1parse.c \
-	$(MBEDTLS_DIR)/library/asn1write.c \
-	$(MBEDTLS_DIR)/library/base64.c \
-	$(MBEDTLS_DIR)/library/bignum.c \
-	$(MBEDTLS_DIR)/library/md.c \
-	$(MBEDTLS_DIR)/library/oid.c \
-	$(MBEDTLS_DIR)/library/pem.c \
-	$(MBEDTLS_DIR)/library/pk.c \
-	$(MBEDTLS_DIR)/library/pk_wrap.c \
-	$(MBEDTLS_DIR)/library/pkparse.c \
-	$(MBEDTLS_DIR)/library/pkwrite.c \
-	$(MBEDTLS_DIR)/library/platform.c \
-	$(MBEDTLS_DIR)/library/platform_util.c \
-	$(MBEDTLS_DIR)/library/rsa.c \
-	$(MBEDTLS_DIR)/library/rsa_internal.c \
-	$(MBEDTLS_DIR)/library/sha256.c \
 	$(RUNTIME)\
 	$(SRCDIR)/unix_process/unix_process_runtime.c
 
@@ -173,12 +155,6 @@ CFLAGS+=	-O3 \
 		-I$(SRCDIR)/unix_process \
 		-I$(SRCDIR)/unix \
 #CFLAGS+=	-DENABLE_MSG_DEBUG -DID_HEAP_DEBUG
-
-MBEDTLS_CFLAGS=	-idirafter $(MBEDTLS_DIR)/include -idirafter $(ROOTDIR)/klib \
-		-DMBEDTLS_USER_CONFIG_FILE=\"mbedtls_conf.h\"
-$(foreach f,oci_sign_test.c oci_sign.c,$(eval CFLAGS-$f=$(MBEDTLS_CFLAGS)))
-$(foreach f,$(notdir $(filter $(MBEDTLS_DIR)/%,$(SRCS-oci_sign_test))),\
-	$(eval CFLAGS-$f=$(MBEDTLS_CFLAGS) -w))
 
 CLEANDIRS+=	$(OBJDIR)/test
 
