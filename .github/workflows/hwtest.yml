@@ -5,6 +5,8 @@ on:
     branches:
       - 'gve-hwtest'
       - 'tp-final'
+      - 'nt-ctl'
+      - 'nt-mss'
   workflow_dispatch:
 
 jobs:
