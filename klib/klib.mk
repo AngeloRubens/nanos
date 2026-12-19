@@ -11,6 +11,7 @@ KLIBS= \
 	firewall \
 	gcp \
 	ntp \
+	oci \
 	radar \
 	s3fs \
 	sandbox \
@@ -54,6 +55,11 @@ SRCS-gcp= \
 
 SRCS-ntp= \
 	$(KLIB_DIR)/ntp.c \
+
+SRCS-oci= \
+	$(KLIB_DIR)/net_utils.c \
+	$(KLIB_DIR)/oci.c \
+	$(KLIB_DIR)/oci_md.c \
 
 SRCS-radar= \
 	$(KLIB_DIR)/net_utils.c \

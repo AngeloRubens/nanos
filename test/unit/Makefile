@@ -14,6 +14,7 @@ PROGRAMS= \
 	memops_test \
 	network_test \
 	objcache_test \
+	oci_md_test \
 	pageheap_test \
 	parser_test \
 	pqueue_test \
@@ -67,6 +68,12 @@ SRCS-objcache_test= \
 	$(SRCDIR)/runtime/heap/objcache.c \
 	$(SRCDIR)/unix_process/unix_process_runtime.c \
 	$(SRCDIR)/unix_process/mmap_heap.c
+
+SRCS-oci_md_test= \
+	$(CURDIR)/oci_md_test.c \
+	$(ROOTDIR)/klib/oci_md.c \
+	$(RUNTIME)\
+	$(SRCDIR)/unix_process/unix_process_runtime.c
 
 SRCS-pageheap_test= \
 	$(CURDIR)/pageheap_test.c \
