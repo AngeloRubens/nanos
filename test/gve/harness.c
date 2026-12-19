@@ -8325,8 +8325,8 @@ static void probe_gqi_full_drain(u16 opt, int fmt)
     g_defer_bh = 0;
     g_defer_async = 0;
     drain_deferred();
-    rprintf("PROBE gqi fmt %d: posted %u, after drain head-tail %u, "
-            "available %u, count %d\n", fmt, posted,
+    rprintf("PROBE gqi fmt %d: posted %u, after drain tail %u head-tail %u, "
+            "available %u, count %d\n", fmt, posted, rx->tail,
             rx->head - rx->tail, rx->qpl_available, rx->empty_rx_queue);
     boolean ring_empty = rx->head == rx->tail;
     for (int t = 0; t < 4; t++) {
@@ -8337,8 +8337,8 @@ static void probe_gqi_full_drain(u16 opt, int fmt)
         drain_deferred();
     }
     rprintf("PROBE-RESULT gqi fmt %d: %s\n", fmt,
-            ring_empty ? "STALL (ring empty after the run)" :
-                         "no stall (ring refilled by the service itself)");
+            ring_empty ? ss("STALL (ring empty after the run)") :
+                         ss("no stall (ring refilled by the service itself)"));
 }
 static void scenario_probe_gqi_full_drain(void)
 {
