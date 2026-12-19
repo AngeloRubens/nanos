@@ -2,12 +2,12 @@ name: runtime tests (x86_64, QEMU)
 
 on:
   push:
-    branches: [ci/q-backlog-compat, ci/q-backlog-compat-revert]
+    branches: [ci/q-backlog-compat, ci/q-backlog-compat-revert, ci/review-backlog]
 
 jobs:
-  runtime:
+  repeat:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Install build and QEMU deps
@@ -19,9 +19,35 @@ jobs:
           make -j"$(nproc)" PLATFORM=pc
           make tools
           make tfs-fuse
-      - name: listen_backlog and netsock runtime tests
+      - name: listen_backlog repeated, 1 and 2 vCPUs
         run: |
-          make VCPUS=2 PLATFORM=pc run-noaccel TARGET=listen_backlog
-          make VCPUS=2 PLATFORM=pc run-noaccel TARGET=netsock
-      - name: Full runtime test suite
-        run: make VCPUS=2 PLATFORM=pc runtime-tests-noaccel
+          fails=0
+          for v in 1 2; do
+            for i in 1 2 3 4 5 6; do
+              echo "=== VCPUS=$v iter $i"
+              if make VCPUS=$v PLATFORM=pc run-noaccel TARGET=listen_backlog > out.txt 2>&1; then r=ok; else r=FAIL; fails=$((fails+1)); fi
+              grep -E "listen_backlog:|Error" out.txt || true
+              echo "result: $r"
+            done
+          done
+          echo "FAILED RUNS: $fails"
+          test $fails -eq 0
+
+  revert-negative:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Revert only the source change of fb59621d
+        run: git apply -R .github/fb-src.patch && git diff --stat
+      - name: Install build and QEMU deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils git wget python3 nasm qemu-system-x86 ent ruby rustc fuse libfuse-dev
+      - name: Build kernel and tools
+        run: |
+          make -j"$(nproc)" PLATFORM=pc
+          make tools
+          make tfs-fuse
+      - name: listen_backlog (expected to fail at the listen(-1) check)
+        run: make VCPUS=2 PLATFORM=pc run-noaccel TARGET=listen_backlog
