@@ -1,5 +1,7 @@
 include ../../vars.mk
 
+MBEDTLS_DIR=	$(VENDORDIR)/mbedtls
+
 override ARCH=$(HOST_ARCH)
 override CROSS_COMPILE=
 ifeq ($(shell uname -s),Darwin)
@@ -15,6 +17,7 @@ PROGRAMS= \
 	network_test \
 	objcache_test \
 	oci_md_test \
+	oci_sign_test \
 	pageheap_test \
 	parser_test \
 	pqueue_test \
@@ -72,6 +75,28 @@ SRCS-objcache_test= \
 SRCS-oci_md_test= \
 	$(CURDIR)/oci_md_test.c \
 	$(ROOTDIR)/klib/oci_md.c \
+	$(RUNTIME)\
+	$(SRCDIR)/unix_process/unix_process_runtime.c
+
+SRCS-oci_sign_test= \
+	$(CURDIR)/oci_sign_test.c \
+	$(ROOTDIR)/klib/oci_sign.c \
+	$(MBEDTLS_DIR)/library/asn1parse.c \
+	$(MBEDTLS_DIR)/library/asn1write.c \
+	$(MBEDTLS_DIR)/library/base64.c \
+	$(MBEDTLS_DIR)/library/bignum.c \
+	$(MBEDTLS_DIR)/library/md.c \
+	$(MBEDTLS_DIR)/library/oid.c \
+	$(MBEDTLS_DIR)/library/pem.c \
+	$(MBEDTLS_DIR)/library/pk.c \
+	$(MBEDTLS_DIR)/library/pk_wrap.c \
+	$(MBEDTLS_DIR)/library/pkparse.c \
+	$(MBEDTLS_DIR)/library/pkwrite.c \
+	$(MBEDTLS_DIR)/library/platform.c \
+	$(MBEDTLS_DIR)/library/platform_util.c \
+	$(MBEDTLS_DIR)/library/rsa.c \
+	$(MBEDTLS_DIR)/library/rsa_internal.c \
+	$(MBEDTLS_DIR)/library/sha256.c \
 	$(RUNTIME)\
 	$(SRCDIR)/unix_process/unix_process_runtime.c
 
@@ -142,6 +167,9 @@ SRCS-vector_test= \
 
 CFLAGS+=	-O3 \
 		-I$(ARCHDIR) \
+		-I$(MBEDTLS_DIR)/include \
+		-I$(ROOTDIR)/klib \
+		-DMBEDTLS_USER_CONFIG_FILE=\"mbedtls_conf.h\" \
 		-I$(SRCDIR) \
 		-I$(SRCDIR)/http \
 		-I$(SRCDIR)/runtime \
