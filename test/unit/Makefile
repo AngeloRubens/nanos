@@ -14,6 +14,7 @@ PROGRAMS= \
 	memops_test \
 	network_test \
 	objcache_test \
+	oci_log_body_test \
 	oci_md_test \
 	oci_mon_body_test \
 	oci_sign_test \
@@ -70,6 +71,13 @@ SRCS-objcache_test= \
 	$(SRCDIR)/runtime/heap/objcache.c \
 	$(SRCDIR)/unix_process/unix_process_runtime.c \
 	$(SRCDIR)/unix_process/mmap_heap.c
+
+SRCS-oci_log_body_test= \
+	$(CURDIR)/oci_log_body_test.c \
+	$(ROOTDIR)/klib/oci_log_body.c \
+	$(ROOTDIR)/klib/oci_mon_body.c \
+	$(RUNTIME)\
+	$(SRCDIR)/unix_process/unix_process_runtime.c
 
 SRCS-oci_md_test= \
 	$(CURDIR)/oci_md_test.c \

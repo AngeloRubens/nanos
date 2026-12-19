@@ -22,6 +22,12 @@ boolean oci_instance_md_parse(heap h, buffer content, struct oci_md *md);
 boolean oci_mon_init(void);
 void oci_mon_start(void);
 
+boolean oci_log_init(void);
+void oci_log_start(void);
+
+int oci_http_code(value v);
+status oci_http_post(sstring host, sstring path, tuple req, buffer body, value_handler vh);
+
 boolean oci_metadata_available(void);
 void oci_instance_md_get(status_handler complete);
 

@@ -658,3 +658,14 @@ status oci_auth_sign(tuple req, sstring method, sstring host, sstring path, buff
     oci_auth_buf_free(ctype);
     return timm("result", "OCI auth: failed to sign request");
 }
+
+/* oci_auth_sign() hands over the buffers it allocates for the headers. */
+void oci_auth_req_free(tuple req)
+{
+    oci_auth_buf_free(get(req, sym_this("Date")));
+    oci_auth_buf_free(get(req, sym_this("Authorization")));
+    oci_auth_buf_free(get(req, sym_this("x-content-sha256")));
+    oci_auth_buf_free(get(req, sym_this("Content-Length")));
+    oci_auth_buf_free(get(req, sym_this("Content-Type")));
+    deallocate_value(req);
+}

@@ -135,37 +135,6 @@ static sstring oci_mon_host(void)
                                             OCI_MON_HOST_FMT, region));
 }
 
-static void oci_mon_buf_free(buffer b)
-{
-    if (b)
-        deallocate_buffer(b);
-}
-
-/* oci_auth_sign() hands over the buffers it allocates for the headers. */
-static void oci_mon_req_free(tuple req)
-{
-    oci_mon_buf_free(get(req, sym_this("Date")));
-    oci_mon_buf_free(get(req, sym_this("Authorization")));
-    oci_mon_buf_free(get(req, sym_this("x-content-sha256")));
-    oci_mon_buf_free(get(req, sym_this("Content-Length")));
-    oci_mon_buf_free(get(req, sym_this("Content-Type")));
-    deallocate_value(req);
-}
-
-static status oci_mon_post(tuple req, sstring host, buffer body)
-{
-    struct net_http_req_params params;
-    params.host = host;
-    params.query = OCI_MON_PATH;
-    params.req = req;
-    params.body = body;
-    params.resp_handler = (value_handler)&oci_mon.vh;
-    params.method = HTTP_REQUEST_METHOD_POST;
-    params.port = 443;
-    params.tls = true;
-    return net_http_req(&params);
-}
-
 static status oci_mon_send(void)
 {
     buffer body = allocate_buffer(oci_mon.h, OCI_MON_BODY_SIZE);
@@ -196,9 +165,9 @@ static status oci_mon_send(void)
     status s = oci_auth_sign(req, ss("POST"), host, OCI_MON_PATH, body,
                              ss("application/json"));
     if (is_ok(s))
-        s = oci_mon_post(req, host, body);
+        s = oci_http_post(host, OCI_MON_PATH, req, body, (value_handler)&oci_mon.vh);
     if (!is_ok(s)) {
-        oci_mon_req_free(req);
+        oci_auth_req_free(req);
         deallocate_buffer(body);
         return s;
     }
@@ -227,28 +196,6 @@ static void oci_mon_tick(void)
     }
     oci_mon_collect();
     oci_mon_send_next();
-}
-
-static int oci_mon_code(buffer b)
-{
-    if (!b || buffer_length(b) != 3)
-        return 0;
-    int code = 0;
-    for (bytes i = 0; i < 3; i++) {
-        char c = *(char *)buffer_ref(b, i);
-        if (c < '0' || c > '9')
-            return 0;
-        code = code * 10 + (c - '0');
-    }
-    return code;
-}
-
-static int oci_mon_status(value v)
-{
-    if (!v)
-        return 0;
-    value start_line = get(v, sym(start_line));
-    return oci_mon_code(start_line ? get(start_line, integer_key(1)) : 0);
 }
 
 static void oci_mon_log_rejected(int code)
@@ -285,8 +232,8 @@ closure_func_basic(value_handler, void, oci_mon_vh,
 {
     tuple req = oci_mon.req;
     oci_mon.req = 0;
-    oci_mon_req_free(req);
-    oci_mon_result(oci_mon_status(v));
+    oci_auth_req_free(req);
+    oci_mon_result(oci_http_code(v));
 }
 
 closure_func_basic(timer_handler, void, oci_mon_timer,
