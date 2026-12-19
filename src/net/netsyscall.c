@@ -1227,14 +1227,8 @@ closure_func_basic(fdesc_ioctl, sysreturn, netsock_ioctl,
     }
 }
 
-/* Initial capacity of a socket's incoming queue. For a listener it holds the
- * accepted children and is grown to the listen backlog (see
- * netsock_accept_queue_grow()); for UDP it holds datagrams. */
+/* Must fit in a u8_t, because it may be used as backlog value for tcp_listen_with_backlog(). */
 #define SOCK_QUEUE_LEN 255
-
-/* Upper bound for the listen backlog. lwIP keeps the backlog, accepts_pending
- * and syn_pending as u16_t, so this must fit in a u16_t. */
-#define SOCK_MAX_BACKLOG 1024
 
 closure_func_basic(fdesc_close, sysreturn, socket_close,
                    context ctx, io_completion completion)
@@ -2184,40 +2178,18 @@ static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
     return err;
 }
 
-/* Every connection lwIP holds for a listener (accepted, not yet accept()ed)
- * is enqueued in s->incoming, so it must hold at least backlog entries.
- * Called with the socket locked and before the backlog is set. */
-static sysreturn netsock_accept_queue_grow(netsock s, int backlog)
-{
-    if ((1ull << s->incoming->order) >= (u64)backlog)
-        return 0;
-    queue q = allocate_queue(s->sock.h, backlog);
-    if (q == INVALID_ADDRESS)
-        return -ENOMEM;
-    void *p;
-    while ((p = dequeue(s->incoming)) != INVALID_ADDRESS)
-        assert(enqueue(q, p));
-    deallocate_queue(s->incoming);
-    s->incoming = q;
-    return 0;
-}
-
 static sysreturn netsock_listen(struct sock *sock, int backlog)
 {
     netsock s = (netsock) sock;
     sysreturn rv;
     netsock_lock(s);
-    /* listen(fd, N) honours N up to SOCK_MAX_BACKLOG; 0 is taken as 1 by lwIP */
-    backlog = MIN(MAX(backlog, 0), SOCK_MAX_BACKLOG);
+    backlog = MIN(backlog, SOCK_QUEUE_LEN);
     if (s->sock.type != SOCK_STREAM) {
         rv = -EOPNOTSUPP;
         goto unlock_out;
     }
     if (s->info.tcp.state != TCP_SOCK_CREATED) {
         if (s->info.tcp.state == TCP_SOCK_LISTENING) {
-            rv = netsock_accept_queue_grow(s, MAX(backlog, 1));
-            if (rv < 0)
-                goto unlock_out;
             tcp_backlog_set(s->info.tcp.lw, backlog);
             rv = 0;
         } else {
@@ -2225,9 +2197,6 @@ static sysreturn netsock_listen(struct sock *sock, int backlog)
         }
         goto unlock_out;
     }
-    rv = netsock_accept_queue_grow(s, MAX(backlog, 1));
-    if (rv < 0)
-        goto unlock_out;
     err_t err;
     struct tcp_pcb * lw = tcp_listen_with_backlog_and_err(s->info.tcp.lw, backlog, &err);
     if (!lw) {
