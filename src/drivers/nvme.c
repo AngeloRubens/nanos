@@ -518,7 +518,7 @@ closure_func_basic(thunk, void, nvme_io_irq)
          * full implies commands in flight, so it is covered by the same
          * argument. Error completions count like good ones. */
         n->io_unacked += consumed;
-        if (n->io_unacked && !n->io_inflight)
+        if (n->io_unacked && (!n->io_inflight || n->io_unacked >= (U64_FROM_BIT(n->ioq_order) / 2)))
             nvme_defer_ack(n);
     }
     nvme_service_pending(n, false);
