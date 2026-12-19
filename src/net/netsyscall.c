@@ -2245,6 +2245,9 @@ static sysreturn netsock_listen(struct sock *sock, int backlog)
     tcp_unref(s->info.tcp.lw);
     tcp_ref(lw);
     s->info.tcp.lw = lw;
+    /* publish the (possibly grown) accept queue before the state that makes it reachable
+     * for accept4(), which checks the state without the socket lock */
+    smp_write_barrier();
     s->info.tcp.state = TCP_SOCK_LISTENING;
     set_lwip_error(s, ERR_OK);
     tcp_arg(lw, s);
@@ -2382,6 +2385,7 @@ static sysreturn netsock_accept4(struct sock *sock, struct sockaddr *addr,
         rv = -EINVAL;
         goto out;
     }
+    smp_read_barrier();    /* pairs with the barrier before the state store in netsock_listen() */
 
     blockq_action ba = closure_from_context(ctx, accept_bh, s, addr, addrlen, flags, completion);
     if (ba == INVALID_ADDRESS) {
