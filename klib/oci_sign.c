@@ -192,6 +192,29 @@ static u8 *oci_jwt_decode(heap h, sstring jwt, bytes *cap, bytes *len)
     return out;
 }
 
+static boolean oci_jwt_claim_u64(const u8 *json, bytes len, sstring name, u64 *val)
+{
+    for (bytes i = 0; i + name.len + 2 <= len; i++) {
+        if (json[i] != '"' || runtime_memcmp(json + i + 1, name.ptr, name.len) ||
+            json[i + 1 + name.len] != '"')
+            continue;
+        bytes j = i + name.len + 2;
+        while (j < len && (json[j] == ' ' || json[j] == ':'))
+            j++;
+        u64 v = 0;
+        bytes digits = 0;
+        while (j < len && json[j] >= '0' && json[j] <= '9') {
+            v = v * 10 + (json[j++] - '0');
+            digits++;
+        }
+        if (!digits)
+            return false;
+        *val = v;
+        return true;
+    }
+    return false;
+}
+
 boolean oci_jwt_exp(heap h, sstring jwt, u64 *exp)
 {
     bytes cap = 0;
@@ -199,11 +222,7 @@ boolean oci_jwt_exp(heap h, sstring jwt, u64 *exp)
     u8 *json = oci_jwt_decode(h, jwt, &cap, &len);
     if (!json)
         return false;
-    buffer b = alloca_wrap_buffer(json, len);
-    tuple obj = oci_json_parse(h, b);
-    boolean ok = obj && get_u64(obj, sym_this("exp"), exp);
-    if (obj)
-        destruct_value(obj, true);
+    boolean ok = oci_jwt_claim_u64(json, len, ss("exp"), exp);
     deallocate(h, json, cap);
     return ok;
 }
