@@ -2,7 +2,7 @@
  *
  * Nothing is ever accepted. Clients connect back to back to a listener on 127.0.0.1; a
  * connection counts as completed once its handshake finished on the client side, which is
- * what a SYN dropped on a full backlog prevents (the client then retransmits after 1 s).
+ * what a SYN dropped on a full backlog prevents (the client then retransmits after 1 s or more (the initial SYN timeout is 1 s on Linux and 3 s in lwIP)).
  * The wait is 500 ms in total, below that retransmission interval, so only the connections
  * that fit in the backlog complete.
  *
@@ -30,7 +30,7 @@
 #define BACKLOG_SMALL   10
 #define CLIENTS_BIG     BACKLOG_BIG
 #define CLIENTS_SMALL   30          /* more than the small backlog, so the excess is refused */
-#define WAIT_MS         500         /* below the 1 s SYN retransmission timeout */
+#define WAIT_MS         500         /* below the shortest SYN retransmission timeout (1 s) */
 #define SOMAXCONN_PATH  "/proc/sys/net/core/somaxconn"
 
 static int64_t now_ms(void)
