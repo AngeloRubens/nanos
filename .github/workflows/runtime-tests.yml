@@ -1,0 +1,27 @@
+name: runtime tests (x86_64, QEMU)
+
+on:
+  push:
+    branches: [ci/q-backlog-compat, ci/q-backlog-compat-revert]
+
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and QEMU deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils git wget python3 nasm qemu-system-x86 ent ruby rustc fuse libfuse-dev
+      - name: Build kernel and tools
+        run: |
+          make -j"$(nproc)" PLATFORM=pc
+          make tools
+          make tfs-fuse
+      - name: listen_backlog and netsock runtime tests
+        run: |
+          make VCPUS=2 PLATFORM=pc run-noaccel TARGET=listen_backlog
+          make VCPUS=2 PLATFORM=pc run-noaccel TARGET=netsock
+      - name: Full runtime test suite
+        run: make VCPUS=2 PLATFORM=pc runtime-tests-noaccel

@@ -116,6 +116,7 @@ RUNTIME_TESTS=	\
 	hws \
 	io_uring \
 	ktest \
+	listen_backlog \
 	mkdir \
 	mmap \
 	netlink \
