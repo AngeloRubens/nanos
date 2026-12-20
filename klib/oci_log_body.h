@@ -2,6 +2,7 @@
 #define OCI_LOG_BODY_H_
 
 #define OCI_LOG_TEXT_MAX        10000
+#define OCI_LOG_RECORD_MAX      (4 * OCI_LOG_TEXT_MAX)
 #define OCI_LOG_TIME_LEN        24
 #define OCI_LOG_UUID_LEN        36
 

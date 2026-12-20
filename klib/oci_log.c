@@ -18,8 +18,9 @@
 #define OCI_LOG_BATCH_MAX       512
 #define OCI_LOG_BACKOFF_CAP     seconds(600)
 #define OCI_LOG_DEF_TYPE        "nanos"
-#define OCI_LOG_DROP_FMT        "%ld log messages dropped"
-#define OCI_LOG_DROP_MAX        64
+#define OCI_LOG_DROP_TEXT       " log messages dropped"
+#define OCI_LOG_DIGITS_MAX      20
+#define OCI_LOG_DROP_MAX        (OCI_LOG_DIGITS_MAX + sizeof(OCI_LOG_DROP_TEXT))
 #define OCI_LOG_CODE_WORDS      16
 
 struct oci_log_rec {
@@ -103,16 +104,25 @@ static void oci_log_report(void)
 {
     if (!oci_log.dropped)
         return;
-    char msg[OCI_LOG_DROP_MAX];
-    sstring text = isstring(msg, rsnprintf(msg, sizeof(msg), OCI_LOG_DROP_FMT, oci_log.dropped));
-    if (oci_log_push(msec_from_timestamp(kern_now(CLOCK_ID_REALTIME)), text))
+    char num[OCI_LOG_DIGITS_MAX], msg[OCI_LOG_DROP_MAX];
+    bytes n = sizeof(num), len;
+    u64 v = oci_log.dropped;
+    do {
+        num[--n] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    len = sizeof(num) - n;
+    runtime_memcpy(msg, num + n, len);
+    runtime_memcpy(msg + len, OCI_LOG_DROP_TEXT, sizeof(OCI_LOG_DROP_TEXT) - 1);
+    len += sizeof(OCI_LOG_DROP_TEXT) - 1;
+    if (oci_log_push(msec_from_timestamp(kern_now(CLOCK_ID_REALTIME)), isstring(msg, len)))
         oci_log.dropped = 0;
 }
 
 /* Caller holds oci_log.lock. */
 static void oci_log_line(u64 ms, char *s, bytes len)
 {
-    if (!oci_log_push(ms, isstring(s, MIN(len, OCI_LOG_TEXT_MAX))))
+    if (!oci_log_push(ms, isstring(s, MIN(len, OCI_LOG_RECORD_MAX))))
         oci_log.dropped++;
 }
 
@@ -151,17 +161,18 @@ static timestamp oci_log_backoff_next(void)
     return oci_log.backoff;
 }
 
+/* A result that does not fit is reported as a null string. */
 static sstring oci_log_host(void)
 {
     sstring region = oci_canonical_region_get();
-    return isstring(oci_log.host, rsnprintf(oci_log.host, sizeof(oci_log.host),
-                                            OCI_LOG_HOST_FMT, region));
+    int n = rsnprintf(oci_log.host, sizeof(oci_log.host), OCI_LOG_HOST_FMT, region);
+    return (n > 0 && (bytes)n < sizeof(oci_log.host)) ? isstring(oci_log.host, n) : sstring_null();
 }
 
 static sstring oci_log_path(void)
 {
-    return isstring(oci_log.path, rsnprintf(oci_log.path, sizeof(oci_log.path),
-                                            OCI_LOG_PATH_FMT, oci_log.log_id));
+    int n = rsnprintf(oci_log.path, sizeof(oci_log.path), OCI_LOG_PATH_FMT, oci_log.log_id);
+    return (n > 0 && (bytes)n < sizeof(oci_log.path)) ? isstring(oci_log.path, n) : sstring_null();
 }
 
 /* Random ids are drawn outside the lock (the RNG may sleep). A record keeps its id across
@@ -207,6 +218,10 @@ static bytes oci_log_build(buffer body)
 
 static status oci_log_post(void)
 {
+    sstring host = oci_log_host();
+    sstring path = oci_log_path();
+    if (sstring_is_null(host) || sstring_is_null(path))
+        return timm("result", "OCI logging: region or log_id too long");
     buffer body = allocate_buffer(oci_log.h, OCI_LOG_BODY_SIZE);
     if (body == INVALID_ADDRESS)
         return timm("result", "failed to allocate logging body");
@@ -220,8 +235,6 @@ static status oci_log_post(void)
         deallocate_buffer(body);
         return timm("result", "failed to allocate logging request");
     }
-    sstring host = oci_log_host();
-    sstring path = oci_log_path();
     status s = oci_auth_sign(req, ss("POST"), host, path, body, ss("application/json"));
     if (is_ok(s)) {
         spin_lock(&oci_log.lock);

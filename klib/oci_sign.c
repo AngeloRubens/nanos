@@ -192,20 +192,34 @@ static u8 *oci_jwt_decode(heap h, sstring jwt, bytes *cap, bytes *len)
     return out;
 }
 
+/* A key starts after '{' or ',' (optionally with spaces), so a string value does not match. */
+static boolean oci_jwt_key_pos(const u8 *json, bytes i)
+{
+    while (i && json[i - 1] == ' ')
+        i--;
+    return i && (json[i - 1] == '{' || json[i - 1] == ',');
+}
+
 static boolean oci_jwt_claim_u64(const u8 *json, bytes len, sstring name, u64 *val)
 {
     for (bytes i = 0; i + name.len + 2 <= len; i++) {
         if (json[i] != '"' || runtime_memcmp(json + i + 1, name.ptr, name.len) ||
-            json[i + 1 + name.len] != '"')
+            json[i + 1 + name.len] != '"' || !oci_jwt_key_pos(json, i))
             continue;
         bytes j = i + name.len + 2;
-        while (j < len && (json[j] == ' ' || json[j] == ':'))
+        while (j < len && json[j] == ' ')
+            j++;
+        if (j >= len || json[j++] != ':')
+            return false;
+        while (j < len && json[j] == ' ')
             j++;
         u64 v = 0;
         bytes digits = 0;
-        while (j < len && json[j] >= '0' && json[j] <= '9') {
-            v = v * 10 + (json[j++] - '0');
-            digits++;
+        for (; j < len && json[j] >= '0' && json[j] <= '9'; j++) {
+            u64 d = json[j] - '0';
+            if (++digits > 19 || v > ((u64)-1 - d) / 10)
+                return false;
+            v = v * 10 + d;
         }
         if (!digits)
             return false;
