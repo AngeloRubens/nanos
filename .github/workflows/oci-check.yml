@@ -1,0 +1,39 @@
+name: OCI test sensitivity
+on:
+  push:
+    branches:
+      - 'oci-check-**'
+  workflow_dispatch:
+jobs:
+  mutation:
+    name: mutation ${{ matrix.idx }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        idx: [base, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc ent
+    - name: Apply mutation
+      run: |
+        if [ "${{ matrix.idx }}" = base ]; then
+          echo "oci_md_test oci_sign_test oci_auth_test oci_mon_body_test oci_log_body_test ocifs_util_test" > tests.txt
+          echo expect=pass > expect.txt
+        else
+          python3 .github/ci/mutations.py ${{ matrix.idx }} > tests.txt
+          echo expect=fail > expect.txt
+          git diff --stat
+        fi
+        cat tests.txt expect.txt
+    - name: Build and run the affected tests
+      run: |
+        make -C test/unit test > build.log 2>&1 || true
+        rc=pass
+        for t in $(cat tests.txt); do
+          bin=output/test/unit/bin/$t
+          if ! test -x $bin; then echo "missing $t"; tail -20 build.log; rc=nobuild; break; fi
+          if ! $bin > run.log 2>&1; then rc=fail; tail -3 run.log; fi
+        done
+        echo "result=$rc $(cat expect.txt)"
+        test "$rc" = "$(cut -d= -f2 expect.txt)"
