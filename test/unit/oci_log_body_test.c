@@ -87,6 +87,19 @@ static boolean oci_log_truncate_test(heap h)
     return true;
 }
 
+/* A record is capped in bytes before truncation. The cap must leave room for the code point
+ * cut, or a 2-byte character at the limit is split. */
+static boolean oci_log_record_utf8_test(heap h)
+{
+    log_test_assert(OCI_LOG_RECORD_MAX >= 4 * OCI_LOG_TEXT_MAX);
+    memset(oci_log_test_big, 'x', 9999);
+    oci_log_test_big[9999] = 0xc3;
+    oci_log_test_big[10000] = 0xa9;
+    bytes n = oci_log_truncate(isstring(oci_log_test_big, MIN(10001, OCI_LOG_RECORD_MAX)));
+    log_test_assert(n == 10001);
+    return true;
+}
+
 static boolean oci_log_escape_test(heap h)
 {
     char out[OCI_LOG_TEST_SIZE];
@@ -218,6 +231,7 @@ test_func TESTS[] = {
     oci_log_time_test,
     oci_log_uuid_test,
     oci_log_truncate_test,
+    oci_log_record_utf8_test,
     oci_log_escape_test,
     oci_log_truncate_body_test,
     oci_log_single_test,

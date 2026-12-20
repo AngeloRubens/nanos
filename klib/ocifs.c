@@ -16,6 +16,8 @@
 #define OCIFS_PUT_MAX       (50ull * GB)
 #define OCIFS_NS_TRIES      5
 #define OCIFS_NS_RETRY      seconds(10)
+#define OCIFS_RETRY_MAX     3
+#define OCIFS_RETRY_START   seconds(1)
 #define OCIFS_TYPE_OCTET    ss("application/octet-stream")
 #define OCIFS_TYPE_JSON     ss("application/json")
 
@@ -81,6 +83,9 @@ typedef struct ocifs_io {
     tuple req;
     status_handler completion;
     closure_struct(value_handler, vh);
+    int tries;
+    struct timer retry;
+    closure_struct(timer_handler, retry_th);
 } *ocifs_io;
 
 static status ocifs_status(int err)
@@ -135,8 +140,11 @@ static void ocifs_resp_store(struct ocifs_resp *r, value resp)
     if (lm && ocifs_last_modified_parse(lm, &r->mtime))
         r->has_mtime = true;
     buffer content = get(resp, sym(content));
-    if (content)
+    if (content) {
         r->body = clone_buffer(ocifs.h, content);
+        if (r->body == INVALID_ADDRESS)
+            r->body = 0;
+    }
 }
 
 static void ocifs_resp_free(struct ocifs_resp *r)
@@ -182,23 +190,45 @@ static status ocifs_send(sstring target, http_method method, sstring type, tuple
     return s;
 }
 
-/* Synchronous request: suspends the context until the response arrives. */
-static void ocifs_call(sstring target, http_method method, sstring type, buffer body,
-                       buffer rb, struct ocifs_resp *r)
+static boolean ocifs_retryable(int code)
+{
+    return code == 429 || code >= 500;
+}
+
+closure_function(1, 2, void, ocifs_backoff_wake,
+                 context, ctx,
+                 u64 expiry, u64 overruns)
+{
+    context_schedule_return(bound(ctx));
+}
+
+/* Suspends the context for delay. */
+static void ocifs_backoff(timestamp delay)
+{
+    context ctx = current_context();
+    struct timer t;
+    init_timer(&t);
+    context_pre_suspend(ctx);
+    register_timer(kernel_timers, &t, CLOCK_ID_MONOTONIC, delay, false, 0,
+                   stack_closure(ocifs_backoff_wake, ctx));
+    context_suspend();
+}
+
+/* Synchronous request: suspends the context until the response arrives. Consumes body. */
+static void ocifs_call_once(sstring target, http_method method, sstring type, buffer body,
+                            struct ocifs_resp *r)
 {
     tuple req = allocate_tuple();
     if (req == INVALID_ADDRESS) {
         msg_err("ocifs: cannot allocate request");
         if (body)
             deallocate_buffer(body);
-        if (rb)
-            deallocate_buffer(rb);
         return;
     }
     context ctx = current_context();
     value_handler vh = stack_closure(ocifs_call_resp, r, ctx);
     context_pre_suspend(ctx);
-    status s = ocifs_send(target, method, type, req, body, rb, vh);
+    status s = ocifs_send(target, method, type, req, body, 0, vh);
     if (!is_ok(s)) {
         msg_err("ocifs: request error: %v", s);
         timm_dealloc(s);
@@ -206,6 +236,31 @@ static void ocifs_call(sstring target, http_method method, sstring type, buffer 
     }
     context_suspend();
     ocifs_req_free(req);
+}
+
+/* POST is not retried. The other methods are idempotent: 429 and 5xx are retried after 1, 2
+ * and 4 seconds. Each attempt sends a copy of body. */
+static void ocifs_call(sstring target, http_method method, sstring type, buffer body,
+                       struct ocifs_resp *r)
+{
+    timestamp delay = OCIFS_RETRY_START;
+    for (int tries = 0; ; tries++) {
+        buffer b = body ? clone_buffer(ocifs.h, body) : 0;
+        if (body && b == INVALID_ADDRESS) {
+            msg_err("ocifs: cannot allocate request body");
+            break;
+        }
+        ocifs_call_once(target, method, type, b, r);
+        if (method == HTTP_REQUEST_METHOD_POST || tries == OCIFS_RETRY_MAX ||
+            !ocifs_retryable(r->code))
+            break;
+        ocifs_resp_free(r);
+        *r = (struct ocifs_resp){ 0 };
+        ocifs_backoff(delay);
+        delay *= 2;
+    }
+    if (body)
+        deallocate_buffer(body);
 }
 
 static int ocifs_check(int code, int missing)
@@ -230,12 +285,23 @@ static void ocifs_obj_delete(ocifs_volume vol, ocifs_object obj)
     deallocate(h, obj, sizeof(*obj));
 }
 
-/* Drops the least recently used object that is not in use. Directories are never dropped. */
+static boolean ocifs_obj_open(ocifs_object obj)
+{
+    return obj->f && obj->f->f.refcount.c != 1;
+}
+
+/* Dirty pages are not written back by a release, so such an object is not evicted. */
+static boolean ocifs_obj_dirty(ocifs_object obj)
+{
+    return obj->f && obj->f->f.cache_node && pagecache_node_is_dirty(obj->f->f.cache_node);
+}
+
+/* Drops the least recently used object that is not in use, open or dirty. */
 static boolean ocifs_evict(ocifs_volume vol)
 {
     list_foreach_reverse(&vol->objs, e) {
         ocifs_object obj = struct_from_list(e, ocifs_object, l);
-        if (obj->pins || is_dir(obj->md) || (obj->f && obj->f->f.refcount.c != 1))
+        if (obj->pins || is_dir(obj->md) || ocifs_obj_open(obj) || ocifs_obj_dirty(obj))
             continue;
         fs_notify_release(obj->md, false);
         ocifs_obj_delete(vol, obj);
@@ -395,7 +461,8 @@ static ocifs_io ocifs_io_new(ocifs_volume vol, sstring key)
 static void ocifs_io_free(ocifs_io io)
 {
     deallocate_buffer(io->target);
-    ocifs_req_free(io->req);
+    if (io->req)
+        ocifs_req_free(io->req);
     deallocate(ocifs.h, io, sizeof(*io));
 }
 
@@ -415,12 +482,56 @@ static status ocifs_read_result(ocifs_io io, value resp)
     return STATUS_OK;
 }
 
+/* Sends a GET of io->q. Consumes nothing: io->req is reused by the retries. */
+static status ocifs_read_send(ocifs_io io, value_handler vh)
+{
+    buffer rb = allocate_buffer(ocifs.h, 32);
+    if (rb == INVALID_ADDRESS)
+        return ocifs_status(-ENOMEM);
+    bprintf(rb, "bytes=%ld-%ld", io->q.start, io->q.end - 1);
+    return ocifs_send(buffer_to_sstring(io->target), HTTP_REQUEST_METHOD_GET, sstring_null(),
+                      io->req, 0, rb, vh);
+}
+
+/* Schedules another GET for a 429 or 5xx response: 1, 2 and 4 seconds after the first try. */
+static boolean ocifs_read_retry(ocifs_io io, int code)
+{
+    if (!ocifs_retryable(code) || io->tries == OCIFS_RETRY_MAX)
+        return false;
+    ocifs_req_free(io->req);
+    io->req = allocate_tuple();
+    if (io->req == INVALID_ADDRESS) {
+        io->req = 0;
+        return false;
+    }
+    timestamp delay = OCIFS_RETRY_START * (1ull << io->tries);
+    io->tries++;
+    register_timer(kernel_timers, &io->retry, CLOCK_ID_MONOTONIC, delay, false, 0,
+                   (timer_handler)&io->retry_th);
+    return true;
+}
+
 closure_func_basic(value_handler, void, ocifs_read_vh,
                    value resp)
 {
     ocifs_io io = struct_from_closure(ocifs_io, vh);
+    if (ocifs_read_retry(io, oci_http_code(resp)))
+        return;
     async_apply_1(io->completion, ocifs_read_result(io, resp));
     ocifs_io_free(io);
+}
+
+closure_func_basic(timer_handler, void, ocifs_read_timer,
+                   u64 expiry, u64 overruns)
+{
+    ocifs_io io = struct_from_closure(ocifs_io, retry_th);
+    status s = ocifs_read_send(io, init_closure_func(&io->vh, value_handler, ocifs_read_vh));
+    if (!is_ok(s)) {
+        msg_err("ocifs: read request error: %v", s);
+        timm_dealloc(s);
+        async_apply_1(io->completion, ocifs_status(-EIO));
+        ocifs_io_free(io);
+    }
 }
 
 static void ocifs_fsf_read(fsfile f, sg_list sg, range q, status_handler completion)
@@ -435,19 +546,14 @@ static void ocifs_fsf_read(fsfile f, sg_list sg, range q, status_handler complet
         async_apply_1(completion, ocifs_status(-ENOMEM));
         return;
     }
-    buffer rb = allocate_buffer(ocifs.h, 32);
-    if (rb == INVALID_ADDRESS) {
-        ocifs_io_free(io);
-        async_apply_1(completion, ocifs_status(-ENOMEM));
-        return;
-    }
-    bprintf(rb, "bytes=%ld-%ld", q.start, q.end - 1);
     io->sg = sg;
     io->q = q;
     io->completion = completion;
+    io->tries = 0;
+    init_timer(&io->retry);
+    init_closure_func(&io->retry_th, timer_handler, ocifs_read_timer);
     value_handler vh = init_closure_func(&io->vh, value_handler, ocifs_read_vh);
-    status s = ocifs_send(buffer_to_sstring(io->target), HTTP_REQUEST_METHOD_GET,
-                          sstring_null(), io->req, 0, rb, vh);
+    status s = ocifs_read_send(io, vh);
     if (!is_ok(s)) {
         msg_err("ocifs: read request error: %v", s);
         timm_dealloc(s);
@@ -517,7 +623,7 @@ static int ocifs_head(ocifs_volume vol, sstring key, u64 *len, timestamp *mtime)
     if (!ocifs_object_target(target, vol, key))
         return -EIO;
     struct ocifs_resp r = { 0 };
-    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_HEAD, sstring_null(), 0, 0, &r);
+    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_HEAD, sstring_null(), 0, &r);
     int ret = ocifs_check(r.code, -ENOENT);
     if (ret == 0) {
         if (r.has_len) {
@@ -537,7 +643,7 @@ static int ocifs_delete_key(ocifs_volume vol, sstring key)
     if (!ocifs_object_target(target, vol, key))
         return -EIO;
     struct ocifs_resp r = { 0 };
-    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_DELETE, sstring_null(), 0, 0, &r);
+    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_DELETE, sstring_null(), 0, &r);
     int ret = ocifs_check(r.code, -ENOENT);
     ocifs_resp_free(&r);
     return ret;
@@ -554,8 +660,7 @@ static int ocifs_put_empty(ocifs_volume vol, sstring key)
         return -EIO;
     }
     struct ocifs_resp r = { 0 };
-    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_PUT, OCIFS_TYPE_OCTET, body, 0,
-               &r);
+    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_PUT, OCIFS_TYPE_OCTET, body, &r);
     int ret = ocifs_check(r.code, -EIO);
     ocifs_resp_free(&r);
     return ret;
@@ -573,8 +678,7 @@ static int ocifs_rename_key(ocifs_volume vol, sstring src, sstring dst)
         return -EIO;
     }
     struct ocifs_resp r = { 0 };
-    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_POST, OCIFS_TYPE_JSON, body, 0,
-               &r);
+    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_POST, OCIFS_TYPE_JSON, body, &r);
     int ret = ocifs_check(r.code, -EIO);
     ocifs_resp_free(&r);
     return ret;
@@ -592,11 +696,22 @@ closure_function(1, 2, boolean, ocifs_drop_child,
     return true;
 }
 
-/* Removes an object and, for a directory, everything cached under it. */
+/* Removes an object and, for a directory, everything cached under it. An object with an open
+ * file, or a directory that still has cached children, is only marked stale. It is dropped by
+ * a later listing, once it is closed. */
 static void ocifs_obj_drop(ocifs_volume vol, ocifs_object obj)
 {
-    if (is_dir(obj->md))
+    if (ocifs_obj_open(obj)) {
+        obj->stale = true;
+        return;
+    }
+    if (is_dir(obj->md)) {
         iterate(children(obj->md), stack_closure(ocifs_drop_child, vol));
+        if (table_elements(children(obj->md))) {
+            obj->stale = true;
+            return;
+        }
+    }
     fs_notify_release(obj->md, false);
     ocifs_obj_delete(vol, obj);
 }
@@ -682,8 +797,10 @@ static int ocifs_list_store(ocifs_volume vol, ocifs_object dir, buffer body, buf
         string n = ocifs_list_next(list);
         if (n && buffer_length(n)) {
             *next = clone_buffer(ocifs.h, n);
-            if (!*next)
+            if (*next == INVALID_ADDRESS) {
+                *next = 0;
                 ret = -ENOMEM;
+            }
         }
     }
     destruct_value(list, true);
@@ -699,7 +816,7 @@ static int ocifs_list_page(ocifs_volume vol, ocifs_object dir, buffer start, buf
         !ocifs_list_query(target, prefix, token))
         return -EIO;
     struct ocifs_resp r = { 0 };
-    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_GET, sstring_null(), 0, 0, &r);
+    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_GET, sstring_null(), 0, &r);
     int ret = ocifs_check(r.code, -EIO);
     if (ret == 0)
         ret = ocifs_list_store(vol, dir, r.body, next);
@@ -984,7 +1101,7 @@ static boolean ocifs_volume_create(heap h, value spec)
     vol->bucket = buffer_to_sstring(bucket);
     list_init(&vol->objs);
     vol->count = 0;
-    u8 uuid[UUID_LEN];
+    u8 uuid[UUID_LEN] = { 0 };
     if (!volume_add(uuid, label, vol,
                     init_closure_func(&vol->fs_init, fs_init_handler, ocifs_fs_init), -1)) {
         msg_err("ocifs: cannot add volume for bucket %b", bucket);
@@ -1067,8 +1184,12 @@ static boolean ocifs_host_set(void)
         msg_err("ocifs: region is not known");
         return false;
     }
-    ocifs.host = isstring(ocifs.host_buf, rsnprintf(ocifs.host_buf, sizeof(ocifs.host_buf),
-                                                    OCIFS_HOST_FMT, region));
+    int n = rsnprintf(ocifs.host_buf, sizeof(ocifs.host_buf), OCIFS_HOST_FMT, region);
+    if (n <= 0 || (bytes)n >= sizeof(ocifs.host_buf)) {
+        msg_err("ocifs: region name too long");
+        return false;
+    }
+    ocifs.host = isstring(ocifs.host_buf, n);
     return true;
 }
 

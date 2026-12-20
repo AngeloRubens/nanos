@@ -128,15 +128,20 @@ static void oci_mon_collect(void)
     oci_mon.sent = 0;
 }
 
+/* A result that does not fit is reported as a null string. */
 static sstring oci_mon_host(void)
 {
     sstring region = oci_canonical_region_get();
-    return isstring(oci_mon.host, rsnprintf(oci_mon.host, sizeof(oci_mon.host),
-                                            OCI_MON_HOST_FMT, region));
+    int n = rsnprintf(oci_mon.host, sizeof(oci_mon.host), OCI_MON_HOST_FMT, region);
+    return (n > 0 && (bytes)n < sizeof(oci_mon.host)) ? isstring(oci_mon.host, n)
+                                                      : sstring_null();
 }
 
 static status oci_mon_send(void)
 {
+    sstring host = oci_mon_host();
+    if (sstring_is_null(host))
+        return timm("result", "OCI monitoring: region too long");
     buffer body = allocate_buffer(oci_mon.h, OCI_MON_BODY_SIZE);
     if (body == INVALID_ADDRESS)
         return timm("result", "failed to allocate metrics body");
@@ -161,18 +166,20 @@ static status oci_mon_send(void)
         deallocate_buffer(body);
         return timm("result", "failed to allocate metrics request");
     }
-    sstring host = oci_mon_host();
     status s = oci_auth_sign(req, ss("POST"), host, OCI_MON_PATH, body,
                              ss("application/json"));
-    if (is_ok(s))
+    if (is_ok(s)) {
+        /* Set before posting: the response may arrive before oci_http_post() returns. */
+        oci_mon.req = req;
+        oci_mon.inflight = n;
         s = oci_http_post(host, OCI_MON_PATH, req, body, (value_handler)&oci_mon.vh);
+    }
     if (!is_ok(s)) {
+        oci_mon.req = 0;
         oci_auth_req_free(req);
         deallocate_buffer(body);
         return s;
     }
-    oci_mon.req = req;
-    oci_mon.inflight = n;
     return STATUS_OK;
 }
 

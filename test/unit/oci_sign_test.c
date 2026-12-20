@@ -19,11 +19,13 @@
 #define OCI_SIGN_TEST_HOST "example.oraclecloud.com"
 #define OCI_SIGN_TEST_TARGET "/20160918/instances?limit=1"
 #define OCI_SIGN_TEST_BODY "{\"compartmentId\": \"ocid1.compartment.oc1..examplesigntest\"}"
-#define OCI_SIGN_TEST_BODY_CHANGED "{\"compartmentId\": \"ocid1.compartment.oc1..exa" \
-    "mplesignchanged\"}"
 #define OCI_SIGN_TEST_JWT "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE" \
     "3OTgwMDAwMDAsImlhdCI6MTc5Nzk5NjQwMH0.c2ln"
 #define OCI_SIGN_TEST_JWT_EXP 1798000000ull
+#define OCI_SIGN_TEST_JWT_SUB_EXP "e30.eyJzdWIiOiJleHAiLCJleHAiOjE3OTgwMDAwMDB9.c2ln"
+#define OCI_SIGN_TEST_JWT_BIG_EXP "e30.eyJleHAiOjE4NDQ2NzQ0MDczNzA5NTUxNjE2fQ.c2ln"
+#define OCI_SIGN_TEST_JWT_STR_EXP "e30.eyJleHAiOiIxNzk4MDAwMDAwIn0.c2ln"
+#define OCI_SIGN_TEST_JWT_SUB_ONLY "e30.eyJzdWIiOiJleHAifQ.c2ln"
 
 #define OCI_SIGN_TEST_GET_STRING "date: Sat, 19 Dec 2026 10:00:00 GMT\n(request-ta" \
     "rget): get /20160918/instances?limit=1\nhost: ex" \
@@ -33,13 +35,7 @@
     "xample.oraclecloud.com\ncontent-length: 59\ncont" \
     "ent-type: application/json\nx-content-sha256: b5" \
     "90gCgae9Dw1J8k+Yi6wTTP5sShUV7ZS9aAyFoj5vs="
-#define OCI_SIGN_TEST_POST_CHANGED_STRING "date: Sat, 19 Dec 2026 10:00:00 GMT\n(request-ta" \
-    "rget): post /20160918/instances?limit=1\nhost: e" \
-    "xample.oraclecloud.com\ncontent-length: 62\ncont" \
-    "ent-type: application/json\nx-content-sha256: y0" \
-    "OFEYHGam4WjrZAEZBRcxXBawS8sv0Xaeu0Ib7pIa8="
 #define OCI_SIGN_TEST_DIGEST "b590gCgae9Dw1J8k+Yi6wTTP5sShUV7ZS9aAyFoj5vs="
-#define OCI_SIGN_TEST_DIGEST_CHANGED "y0OFEYHGam4WjrZAEZBRcxXBawS8sv0Xaeu0Ib7pIa8="
 #define OCI_SIGN_TEST_GET_SIG "nHqvolHzySIF+nQbFRWjcXCK6pfNsMJxywMOzqNL2TdmtypS" \
     "5996wRjpSd6e3Fv5+mwipNAbZMaPNnBWd22gLlUkeWFIwNNd" \
     "EWs6B6uTLGrO721kd4EIDFuVQm6MfhjF1jWLqTHqMo0rCTNi" \
@@ -56,14 +52,6 @@
     "Obijrgm+Bu3BGFHG+qEJm9YHa/JqIvgjiDqcKvOzqg8mHnmh" \
     "IKpy131A0wloYeX6BmvYv78qfTASeY7rikFOGjUvC6ze7BJW" \
     "8OpQ7g=="
-#define OCI_SIGN_TEST_POST_CHANGED_SIG "jmLMYhWgyYRlAw0XIlmAqAY6Kbyy7sepVrisubX78gOTC1QH" \
-    "wyaFqc7x1mTCF7JJa0yrkqEplcO5lm1UciScS/UfzleFzi9r" \
-    "gnJzUbi9+LSzWJqKk4CzzX3yLZgrxr/L36U4Tr4rcDFNN9GP" \
-    "FDJH0M8yOZtZ50DGt77enbObVFlfkBZKNybc/LOJm+oKFeea" \
-    "FZ22tX0GEllEIywaW1XERu0V20Ctt9FRfALce3QJ8OZbMcuJ" \
-    "AZDLH1vObxoiW9MtVbNZE9/ZQ4PMpFzK33UhDS6yI5C3eTeb" \
-    "eDKhGMT6eaEVS8TKArUmNjxoPihPAABmvmHxi35nQebmx4AM" \
-    "XtsUIQ=="
 
 #define OCI_SIGN_TEST_AUTH_PREFIX "Signature version=\"1\",keyId=\"" OCI_SIGN_TEST_KEY_ID \
     "\",algorithm=\"rsa-sha256\",headers=\""
@@ -152,6 +140,35 @@ static boolean oci_sign_post_auth_test(heap h)
                                     OCI_SIGN_TEST_POST_AUTH);
 }
 
+/* Builds a POST the way oci_auth_sign() does and checks the chain end to end. The
+ * signature itself comes from a fixed vector: oci_sign_rsa() needs the mbedtls build. */
+static boolean oci_sign_post_chain_test(heap h)
+{
+    buffer msg = allocate_buffer(h, 4096), hdrs = allocate_buffer(h, 4096);
+    buffer kid = allocate_buffer(h, 4096), sig = allocate_buffer(h, 4096);
+    buffer auth = allocate_buffer(h, 4096), clen = allocate_buffer(h, 4096);
+    bprintf(clen, "%d", (int)strlen(OCI_SIGN_TEST_BODY));
+    sign_test_assert(oci_sign_test_eq(clen, "59"));
+    struct oci_sign_req req = {
+        .method = ss("POST"),
+        .target = ss(OCI_SIGN_TEST_TARGET),
+        .host = ss(OCI_SIGN_TEST_HOST),
+        .date = ss(OCI_SIGN_TEST_DATE),
+        .digest = ss(OCI_SIGN_TEST_DIGEST),
+        .content_type = ss("application/json"),
+        .content_length = isstring(buffer_ref(clen, 0), buffer_length(clen)),
+    };
+    sign_test_assert(oci_sign_string(msg, &req));
+    sign_test_assert(oci_sign_headers(hdrs, &req));
+    sign_test_assert(oci_sign_test_eq(msg, OCI_SIGN_TEST_POST_STRING));
+    sign_test_assert(oci_sign_test_eq(hdrs, OCI_SIGN_TEST_POST_HEADERS));
+    buffer_write(kid, OCI_SIGN_TEST_KEY_ID, strlen(OCI_SIGN_TEST_KEY_ID));
+    buffer_write(sig, OCI_SIGN_TEST_POST_SIG, strlen(OCI_SIGN_TEST_POST_SIG));
+    sign_test_assert(oci_sign_authorization(auth, kid, hdrs, sig));
+    sign_test_assert(oci_sign_test_eq(auth, OCI_SIGN_TEST_POST_AUTH));
+    return true;
+}
+
 static boolean oci_sign_base64_test(heap h)
 {
     static const struct { const char *in; const char *out; } vectors[] = {
@@ -176,6 +193,17 @@ static boolean oci_jwt_exp_test(heap h)
     return true;
 }
 
+static boolean oci_jwt_exp_claim_test(heap h)
+{
+    u64 exp = 0;
+    sign_test_assert(oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_SUB_EXP), &exp));
+    sign_test_assert(exp == OCI_SIGN_TEST_JWT_EXP);
+    sign_test_assert(!oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_BIG_EXP), &exp));
+    sign_test_assert(!oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_STR_EXP), &exp));
+    sign_test_assert(!oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_SUB_ONLY), &exp));
+    return true;
+}
+
 typedef boolean (*test_func)(heap h);
 
 test_func TESTS[] = {
@@ -184,8 +212,10 @@ test_func TESTS[] = {
     oci_sign_post_string_test,
     oci_sign_get_auth_test,
     oci_sign_post_auth_test,
+    oci_sign_post_chain_test,
     oci_sign_base64_test,
     oci_jwt_exp_test,
+    oci_jwt_exp_claim_test,
 
     NULL
 };

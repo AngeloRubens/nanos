@@ -12,6 +12,7 @@ u64 pagecache_get_node_length(pagecache_node pn);
 void pagecache_node_finish_pending_writes(pagecache_node pn, status_handler complete);
 
 void pagecache_sync_node(pagecache_node pn, status_handler complete);
+boolean pagecache_node_is_dirty(pagecache_node pn);
 void pagecache_purge_node(pagecache_node pn, status_handler complete);
 
 void pagecache_node_ref(pagecache_node pn);

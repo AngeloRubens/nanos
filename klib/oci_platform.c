@@ -210,6 +210,7 @@ boolean oci_platform_start(void)
     if (!oci_platform_detect())
         return false;
     oci.h = heap_locked(get_kernel_heaps());
+    spin_lock_init(&oci.lock);
     buffer_init_from_string(&oci.auth_hdr, OCI_MD_AUTH);
     init_timer(&oci.retry_timer);
     init_closure_func(&oci.retry_th, timer_handler, oci_retry);
