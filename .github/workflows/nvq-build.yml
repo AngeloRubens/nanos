@@ -1,0 +1,28 @@
+name: nvqtest build for the hardware tests
+on:
+  push:
+    branches:
+      - nd-nvq-build
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the static test program and its input
+        run: |
+          mkdir -p out
+          cd .github/nq
+          gcc -O2 -Wall -o /tmp/gen nvqtest.c
+          gcc -O2 -Wall -static -o ../../out/nvqtest nvqtest.c
+          /tmp/gen gen ../../out/big.bin 8388608 1 > ../../out/big.hash
+          cd ../../out
+          cat big.hash
+          sha256sum nvqtest big.bin > SHA256SUMS
+          git rev-parse HEAD > COMMIT
+          ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nvqtest-gcp
+          path: out
+          if-no-files-found: error
