@@ -53,10 +53,10 @@ jobs:
             reps: 2
             timeout: 900
             expect: "defer:8"
-            bigmb: 480
+            bigmb: 720
             wmb: 64
-            imgmb: 700
-            minacks: 10000
+            imgmb: 900
+            minacks: 14000
           - name: nd3-load-default
             ref: nd-simple3
             force: true
@@ -64,9 +64,9 @@ jobs:
             reps: 2
             timeout: 900
             expect: "quiet"
-            bigmb: 480
+            bigmb: 720
             wmb: 64
-            imgmb: 700
+            imgmb: 900
           - name: nqfix2-baseline
             ref: nq-fix2
             reps: 10
@@ -79,9 +79,9 @@ jobs:
             reps: 2
             timeout: 900
             expect: "quiet"
-            bigmb: 480
+            bigmb: 720
             wmb: 64
-            imgmb: 700
+            imgmb: 900
           - name: check-nd3-mutant-nodeferred
             ref: check/nd3-mutant-nodeferred
             force: true

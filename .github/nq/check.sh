@@ -28,6 +28,7 @@ for f in "$out"/*.serial; do
     *-verify) { [ "$st" = 1 ] && grep -a -q "NVQ_VERIFY_OK" "$f"; } || why="exit $st or no NVQ_VERIFY_OK" ;;
     *) continue ;;
   esac
+  nstats=0
   case $b in *scsi*) kind=scsi ;; *) kind=nvme ;; esac
   expect=none; ring=""
   for spec in "$@"; do
