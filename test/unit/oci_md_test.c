@@ -117,10 +117,21 @@ static boolean oci_md_unknown_keys_test(heap h)
     return true;
 }
 
+static boolean oci_md_shape_test(heap h)
+{
+    struct oci_md md;
+    char arr[] = "[]";
+    char str[] = "\"x\"";
+    md_test_assert(!oci_md_parse_buf(h, arr, sizeof(arr) - 1, &md));
+    md_test_assert(!oci_md_parse_buf(h, str, sizeof(str) - 1, &md));
+    return true;
+}
+
 typedef boolean (*test_func)(heap h);
 
 test_func TESTS[] = {
     oci_md_full_test,
+    oci_md_shape_test,
     oci_md_missing_id_test,
     oci_md_long_field_test,
     oci_md_malformed_json_test,

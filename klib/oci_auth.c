@@ -54,6 +54,7 @@ static struct oci_auth {
     buffer tenancy;
     mbedtls_pk_context session;
     mbedtls_entropy_context entropy;
+    mbedtls_entropy_context refresh_entropy;
     mbedtls_ctr_drbg_context drbg;
     mbedtls_ctr_drbg_context refresh_drbg;
     oci_auth_req refresh;
@@ -312,6 +313,8 @@ static status oci_auth_send(oci_auth_req r)
     r->host = oci_auth_alloc(oci_auth.h, 128);
     r->req = allocate_tuple();
     if (!r->host || r->req == INVALID_ADDRESS) {
+        if (r->req != INVALID_ADDRESS)
+            deallocate_value(r->req);
         r->req = 0;
         return timm("result", "OCI auth: out of memory");
     }
@@ -320,19 +323,21 @@ static status oci_auth_send(oci_auth_req r)
     set(r->req, sym_this("Authorization"), r->auth);
     set(r->req, sym_this("Content-Type"), &oci_auth_json_type);
     set(r->req, sym_this("x-content-sha256"), r->digest);
+    /* On success net_http_req() owns the body, which the response handler may free at once. */
+    buffer body = r->body;
+    r->body = 0;
     params.host = oci_auth_str(r->host);
     params.port = 443;
     params.tls = true;
     params.query = ss("/v1/x509");
     params.method = HTTP_REQUEST_METHOD_POST;
     params.req = r->req;
-    params.body = r->body;
+    params.body = body;
     params.resp_handler = init_closure_func(&r->vh, value_handler, oci_auth_vh);
     status s = net_http_req(&params);
-    if (is_ok(s)) {
-        r->body = 0;
+    if (is_ok(s))
         return s;
-    }
+    r->body = body;
     deallocate_value(r->req);
     r->req = 0;
     return s;
@@ -405,27 +410,33 @@ static void oci_auth_refresh_free(oci_auth_req r)
     spin_unlock(&oci_auth.lock);
 }
 
+/* remove_timer() calls the handler with timer_disabled, which takes no lock. */
 static void oci_auth_schedule(timestamp delay)
 {
+    spin_lock(&oci_auth.lock);
     remove_timer(kernel_timers, &oci_auth.timer, 0);
     register_timer(kernel_timers, &oci_auth.timer, CLOCK_ID_MONOTONIC, delay, false, 0,
                    (timer_handler)&oci_auth.timer_th);
+    spin_unlock(&oci_auth.lock);
 }
 
 static void oci_auth_retry(status s)
 {
+    spin_lock(&oci_auth.lock);
     timestamp delay = oci_auth.backoff;
     oci_auth.backoff = MIN(oci_auth.backoff * 2, OCI_AUTH_RETRY_CAP);
+    spin_unlock(&oci_auth.lock);
     if (delay > seconds(2))
         msg_err("%s: %v, retrying", func_ss, s);
     timm_dealloc(s);
     oci_auth_schedule(delay);
 }
 
+/* Schedules the retry before the refresh is released, so no other refresh starts meanwhile. */
 static void oci_auth_fail(oci_auth_req r, status s)
 {
-    oci_auth_refresh_free(r);
     oci_auth_retry(s);
+    oci_auth_refresh_free(r);
 }
 
 static void oci_auth_commit(oci_auth_req r)
@@ -437,6 +448,7 @@ static void oci_auth_commit(oci_auth_req r)
     oci_auth.token = r->token;
     oci_auth.exp = r->exp;
     oci_auth.last = oci_auth_now();
+    oci_auth.backoff = OCI_AUTH_RETRY_START;
     r->token = 0;
     if (!oci_auth.tenancy) {
         oci_auth.tenancy = r->tenancy;
@@ -447,13 +459,12 @@ static void oci_auth_commit(oci_auth_req r)
     mbedtls_pk_init(&r->session);
     spin_unlock(&oci_auth.lock);
     oci_auth_buf_free(old_token);
-    oci_auth_refresh_free(r);
-    oci_auth.backoff = OCI_AUTH_RETRY_START;
     if (first)
         msg_info("OCI instance principal authentication ready");
     s64 delay = (s64)oci_auth.exp - (s64)oci_auth_now() - OCI_AUTH_EXPIRY_MARGIN;
     delay = MIN(MAX(delay, OCI_AUTH_MIN_REFRESH), OCI_AUTH_MAX_REFRESH);
     oci_auth_schedule(seconds(delay));
+    oci_auth_refresh_free(r);
     if (first)
         oci_klib_ready();
 }
@@ -468,7 +479,7 @@ static status oci_auth_token_store(oci_auth_req r, value v)
     oci_auth_zero(content);
     if (!obj)
         return timm("result", "OCI auth: failed to parse federation response");
-    string t = get_string(obj, sym_this("token"));
+    string t = is_tuple(obj) ? get_string(obj, sym_this("token")) : 0;
     status s = STATUS_OK;
     if (!t || !oci_jwt_exp(h, oci_auth_str(t), &r->exp)) {
         s = timm("result", "OCI auth: no valid token in federation response");
@@ -579,12 +590,14 @@ void oci_auth_start(void)
     heap h = heap_locked(get_kernel_heaps());
     spin_lock_init(&oci_auth.lock);
     mbedtls_entropy_init(&oci_auth.entropy);
+    mbedtls_entropy_init(&oci_auth.refresh_entropy);
     mbedtls_ctr_drbg_init(&oci_auth.drbg);
     mbedtls_ctr_drbg_init(&oci_auth.refresh_drbg);
     mbedtls_pk_init(&oci_auth.session);
+    /* Each DRBG has its own entropy context: they are used under different locks. */
     if (mbedtls_ctr_drbg_seed(&oci_auth.drbg, mbedtls_entropy_func, &oci_auth.entropy, 0, 0) ||
-        mbedtls_ctr_drbg_seed(&oci_auth.refresh_drbg, mbedtls_entropy_func, &oci_auth.entropy,
-                              0, 0)) {
+        mbedtls_ctr_drbg_seed(&oci_auth.refresh_drbg, mbedtls_entropy_func,
+                              &oci_auth.refresh_entropy, 0, 0)) {
         msg_err("%s: cannot seed random source", func_ss);
         return;
     }
@@ -675,12 +688,7 @@ status oci_auth_sign(tuple req, sstring method, sstring host, sstring path, buff
     clen = 0;
     if (!auth)
         goto error;
-    set(req, sym_this("Date"), date);
-    set(req, sym_this("Authorization"), auth);
-    if (body) {
-        set(req, sym_this("x-content-sha256"), digest);
-        set(req, sym_this("Content-Type"), ctype);
-    }
+    oci_sign_req_set(req, date, auth, digest, ctype);
     return STATUS_OK;
   error:
     oci_auth_buf_free(date);
@@ -690,13 +698,7 @@ status oci_auth_sign(tuple req, sstring method, sstring host, sstring path, buff
     return timm("result", "OCI auth: failed to sign request");
 }
 
-/* oci_auth_sign() hands over the buffers it allocates for the headers. Content-Length is
- * not one of them: http_request() overwrites it with a stack buffer. */
 void oci_auth_req_free(tuple req)
 {
-    oci_auth_buf_free(get(req, sym_this("Date")));
-    oci_auth_buf_free(get(req, sym_this("Authorization")));
-    oci_auth_buf_free(get(req, sym_this("x-content-sha256")));
-    oci_auth_buf_free(get(req, sym_this("Content-Type")));
-    deallocate_value(req);
+    oci_sign_req_free(req);
 }
