@@ -26,6 +26,15 @@ closure_function(1, 1, status, auth_test_sink,
     return STATUS_OK;
 }
 
+static tuple auth_test_req(heap h)
+{
+    tuple req = allocate_tuple();
+    buffer url = allocate_buffer(h, 64);
+    buffer_write(url, AUTH_TEST_TARGET, strlen(AUTH_TEST_TARGET));
+    set(req, sym(url), url);
+    return req;
+}
+
 static boolean auth_test_has(buffer b, const char *s)
 {
     bytes n = strlen(s);
@@ -64,7 +73,7 @@ static boolean auth_test_post(heap h)
     auth_test_assert(oci_sign_string(msg, &sr));
     auth_test_assert(auth_test_has(msg, "\ncontent-length: 59\n"));
 
-    tuple req = allocate_tuple();
+    tuple req = auth_test_req(h);
     set(req, sym_this("Date"), date);
     set(req, sym_this("x-content-sha256"), digest);
     set(req, sym_this("Content-Type"), ctype);
@@ -86,7 +95,7 @@ static boolean auth_test_overwrite(heap h)
     buffer clen = allocate_buffer(h, 4096);
     buffer sink = allocate_buffer(h, 4096);
     bprintf(clen, "%d", (int)buffer_length(body));
-    tuple req = allocate_tuple();
+    tuple req = auth_test_req(h);
     set(req, sym(Content-Length), clen);
     buffer_handler out = closure(h, auth_test_sink, sink);
     auth_test_assert(is_ok(http_request(h, out, HTTP_REQUEST_METHOD_POST, req, body)));
@@ -112,7 +121,7 @@ static boolean auth_test_get(heap h)
     };
     auth_test_assert(oci_sign_string(msg, &sr));
     auth_test_assert(!auth_test_has(msg, "content-length"));
-    tuple req = allocate_tuple();
+    tuple req = auth_test_req(h);
     buffer_handler out = closure(h, auth_test_sink, sink);
     auth_test_assert(is_ok(http_request(h, out, HTTP_REQUEST_METHOD_GET, req, 0)));
     auth_test_assert(auth_test_has(sink, "Content-Length: 0\r\n"));
