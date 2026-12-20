@@ -16,6 +16,8 @@ boolean oci_sign_base64(buffer dest, const void *src, bytes len);
 boolean oci_sign_headers(buffer dest, struct oci_sign_req *req);
 boolean oci_sign_string(buffer dest, struct oci_sign_req *req);
 boolean oci_sign_authorization(buffer dest, buffer key_id, buffer headers, buffer sig);
+void oci_sign_req_set(tuple req, buffer date, buffer auth, buffer digest, buffer ctype);
+void oci_sign_req_free(tuple req);
 boolean oci_jwt_exp(heap h, sstring jwt, u64 *exp);
 tuple oci_json_parse(heap h, buffer content);
 

@@ -207,10 +207,22 @@ tuple ocifs_list_parse(heap h, buffer body)
     p = parser_feed(p, body);
     p = apply(p, CHARACTER_INVALID);
     json_parser_free(p);
+    if (list && !is_tuple(list)) {
+        destruct_value(list, true);
+        return 0;
+    }
     return list;
 }
 
 string ocifs_list_next(tuple list)
 {
     return get_string(list, sym(nextStartWith));
+}
+
+/* The name of an entry of a listing: a prefix is a string, an object is a tuple. */
+string ocifs_list_entry_name(value e, boolean dirs)
+{
+    if (dirs)
+        return is_string(e) ? (string)e : 0;
+    return is_tuple(e) ? get_string(e, sym(name)) : 0;
 }

@@ -192,41 +192,102 @@ static u8 *oci_jwt_decode(heap h, sstring jwt, bytes *cap, bytes *len)
     return out;
 }
 
-/* A key starts after '{' or ',' (optionally with spaces), so a string value does not match. */
-static boolean oci_jwt_key_pos(const u8 *json, bytes i)
+static boolean oci_jwt_space(u8 c)
 {
-    while (i && json[i - 1] == ' ')
-        i--;
-    return i && (json[i - 1] == '{' || json[i - 1] == ',');
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
+static bytes oci_jwt_skip_space(const u8 *json, bytes len, bytes i)
+{
+    while (i < len && oci_jwt_space(json[i]))
+        i++;
+    return i;
+}
+
+/* Index of the quote that closes the string opened at i, or len. */
+static bytes oci_jwt_str_end(const u8 *json, bytes len, bytes i)
+{
+    for (i++; i < len && json[i] != '"'; i++) {
+        if (json[i] == '\\')
+            i++;
+    }
+    return i;
+}
+
+/* Reads the unsigned integer at i. A fraction or an exponent is not accepted. */
+static boolean oci_jwt_num(const u8 *json, bytes len, bytes i, u64 *val)
+{
+    u64 v = 0;
+    bytes digits = 0;
+    for (; i < len && json[i] >= '0' && json[i] <= '9'; i++) {
+        u64 d = json[i] - '0';
+        if (++digits > 19 || v > ((u64)-1 - d) / 10)
+            return false;
+        v = v * 10 + d;
+    }
+    if (!digits || (i < len && (json[i] == '.' || json[i] == 'e' || json[i] == 'E')))
+        return false;
+    *val = v;
+    return true;
+}
+
+/* Finds the key name of the top level object. A key follows '{' or ',', and the strings of the
+ * values are skipped, so a nested object or a string value does not match. */
 static boolean oci_jwt_claim_u64(const u8 *json, bytes len, sstring name, u64 *val)
 {
-    for (bytes i = 0; i + name.len + 2 <= len; i++) {
-        if (json[i] != '"' || runtime_memcmp(json + i + 1, name.ptr, name.len) ||
-            json[i + 1 + name.len] != '"' || !oci_jwt_key_pos(json, i))
+    int depth = 0;
+    u8 prev = 0;
+    for (bytes i = 0; i < len; i++) {
+        u8 c = json[i];
+        if (oci_jwt_space(c))
             continue;
-        bytes j = i + name.len + 2;
-        while (j < len && json[j] == ' ')
-            j++;
-        if (j >= len || json[j++] != ':')
-            return false;
-        while (j < len && json[j] == ' ')
-            j++;
-        u64 v = 0;
-        bytes digits = 0;
-        for (; j < len && json[j] >= '0' && json[j] <= '9'; j++) {
-            u64 d = json[j] - '0';
-            if (++digits > 19 || v > ((u64)-1 - d) / 10)
-                return false;
-            v = v * 10 + d;
+        if (c == '"') {
+            bytes end = oci_jwt_str_end(json, len, i);
+            if (depth == 1 && (prev == '{' || prev == ',') && end - i - 1 == name.len &&
+                !runtime_memcmp(json + i + 1, name.ptr, name.len)) {
+                bytes j = oci_jwt_skip_space(json, len, end + 1);
+                if (j >= len || json[j] != ':')
+                    return false;
+                return oci_jwt_num(json, len, oci_jwt_skip_space(json, len, j + 1), val);
+            }
+            i = end;
+        } else if (c == '{' || c == '[') {
+            depth++;
+        } else if (c == '}' || c == ']') {
+            depth--;
         }
-        if (!digits)
-            return false;
-        *val = v;
-        return true;
+        prev = c;
     }
     return false;
+}
+
+static void oci_sign_buf_free(buffer b)
+{
+    if (!b)
+        return;
+    zero(buffer_ref(b, 0), buffer_length(b));
+    deallocate_buffer(b);
+}
+
+/* The request takes date, auth and, for a body, digest and ctype: oci_sign_req_free() frees
+ * them. Content-Length is not set here, http_request() sets it. */
+void oci_sign_req_set(tuple req, buffer date, buffer auth, buffer digest, buffer ctype)
+{
+    set(req, sym_this("Date"), date);
+    set(req, sym_this("Authorization"), auth);
+    if (digest) {
+        set(req, sym_this("x-content-sha256"), digest);
+        set(req, sym_this("Content-Type"), ctype);
+    }
+}
+
+void oci_sign_req_free(tuple req)
+{
+    oci_sign_buf_free(get(req, sym_this("Date")));
+    oci_sign_buf_free(get(req, sym_this("Authorization")));
+    oci_sign_buf_free(get(req, sym_this("x-content-sha256")));
+    oci_sign_buf_free(get(req, sym_this("Content-Type")));
+    deallocate_value(req);
 }
 
 boolean oci_jwt_exp(heap h, sstring jwt, u64 *exp)
