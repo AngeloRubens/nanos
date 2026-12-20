@@ -67,7 +67,7 @@ typedef struct ocifs_file {
 
 struct ocifs_resp {
     int code;
-    boolean has_len, has_mtime;
+    boolean retried, has_len, has_mtime;
     u64 len;
     timestamp mtime;
     buffer body;
@@ -190,9 +190,10 @@ static status ocifs_send(sstring target, http_method method, sstring type, tuple
     return s;
 }
 
-static boolean ocifs_retryable(int code)
+/* A connection failure (code 0) is retried too. POST is never retried. */
+static boolean ocifs_retryable(http_method method, int code)
 {
-    return code == 429 || code >= 500;
+    return method != HTTP_REQUEST_METHOD_POST && (code == 0 || code == 429 || code >= 500);
 }
 
 closure_function(1, 2, void, ocifs_backoff_wake,
@@ -238,7 +239,7 @@ static void ocifs_call_once(sstring target, http_method method, sstring type, bu
     ocifs_req_free(req);
 }
 
-/* POST is not retried. The other methods are idempotent: 429 and 5xx are retried after 1, 2
+/* The other methods are idempotent: connection failures, 429 and 5xx are retried after 1, 2
  * and 4 seconds. Each attempt sends a copy of body. */
 static void ocifs_call(sstring target, http_method method, sstring type, buffer body,
                        struct ocifs_resp *r)
@@ -251,11 +252,10 @@ static void ocifs_call(sstring target, http_method method, sstring type, buffer 
             break;
         }
         ocifs_call_once(target, method, type, b, r);
-        if (method == HTTP_REQUEST_METHOD_POST || tries == OCIFS_RETRY_MAX ||
-            !ocifs_retryable(r->code))
+        if (tries == OCIFS_RETRY_MAX || !ocifs_retryable(method, r->code))
             break;
         ocifs_resp_free(r);
-        *r = (struct ocifs_resp){ 0 };
+        *r = (struct ocifs_resp){ .retried = true };
         ocifs_backoff(delay);
         delay *= 2;
     }
@@ -280,8 +280,11 @@ static void ocifs_obj_delete(ocifs_volume vol, ocifs_object obj)
     sstring_deallocate(h, obj->key);
     if (obj->md)
         fs_cleanup_dir_entry(obj->md);
-    if (obj->f)
+    if (obj->f) {
+        /* An open file outlives the object: its I/O fails with ENOENT from now on. */
+        obj->f->obj = 0;
         fsfile_release(&obj->f->f);
+    }
     deallocate(h, obj, sizeof(*obj));
 }
 
@@ -493,10 +496,11 @@ static status ocifs_read_send(ocifs_io io, value_handler vh)
                       io->req, 0, rb, vh);
 }
 
-/* Schedules another GET for a 429 or 5xx response: 1, 2 and 4 seconds after the first try. */
+/* Schedules another GET for a connection failure, 429 or 5xx: 1, 2 and 4 seconds after the first
+ * try. */
 static boolean ocifs_read_retry(ocifs_io io, int code)
 {
-    if (!ocifs_retryable(code) || io->tries == OCIFS_RETRY_MAX)
+    if (!ocifs_retryable(HTTP_REQUEST_METHOD_GET, code) || io->tries == OCIFS_RETRY_MAX)
         return false;
     ocifs_req_free(io->req);
     io->req = allocate_tuple();
@@ -524,6 +528,8 @@ closure_func_basic(value_handler, void, ocifs_read_vh,
 closure_func_basic(timer_handler, void, ocifs_read_timer,
                    u64 expiry, u64 overruns)
 {
+    if (overruns == timer_disabled)
+        return;
     ocifs_io io = struct_from_closure(ocifs_io, retry_th);
     status s = ocifs_read_send(io, init_closure_func(&io->vh, value_handler, ocifs_read_vh));
     if (!is_ok(s)) {
@@ -540,8 +546,13 @@ static void ocifs_fsf_read(fsfile f, sg_list sg, range q, status_handler complet
         async_apply_status_handler(completion, STATUS_OK);
         return;
     }
+    ocifs_object obj = ((ocifs_file)f)->obj;
+    if (!obj) {
+        async_apply_1(completion, ocifs_status(-ENOENT));
+        return;
+    }
     ocifs_volume vol = (ocifs_volume)f->fs;
-    ocifs_io io = ocifs_io_new(vol, ((ocifs_file)f)->obj->key);
+    ocifs_io io = ocifs_io_new(vol, obj->key);
     if (!io) {
         async_apply_1(completion, ocifs_status(-ENOMEM));
         return;
@@ -584,8 +595,13 @@ static void ocifs_fsf_write(fsfile f, sg_list sg, range q, status_handler comple
         async_apply_1(completion, ocifs_status(-EFBIG));
         return;
     }
+    ocifs_object obj = ((ocifs_file)f)->obj;
+    if (!obj) {
+        async_apply_1(completion, ocifs_status(-ENOENT));
+        return;
+    }
     ocifs_volume vol = (ocifs_volume)f->fs;
-    ocifs_io io = ocifs_io_new(vol, ((ocifs_file)f)->obj->key);
+    ocifs_io io = ocifs_io_new(vol, obj->key);
     if (!io) {
         async_apply_1(completion, ocifs_status(-ENOMEM));
         return;
@@ -644,7 +660,8 @@ static int ocifs_delete_key(ocifs_volume vol, sstring key)
         return -EIO;
     struct ocifs_resp r = { 0 };
     ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_DELETE, sstring_null(), 0, &r);
-    int ret = ocifs_check(r.code, -ENOENT);
+    /* A retried DELETE may find the object already deleted by the first attempt. */
+    int ret = ocifs_check(r.code, r.retried ? 0 : -ENOENT);
     ocifs_resp_free(&r);
     return ret;
 }
@@ -698,7 +715,8 @@ closure_function(1, 2, boolean, ocifs_drop_child,
 
 /* Removes an object and, for a directory, everything cached under it. An object with an open
  * file, or a directory that still has cached children, is only marked stale. It is dropped by
- * a later listing, once it is closed. */
+ * a later listing, once it is closed. Dirty pages of a closed object deleted remotely are
+ * discarded on purpose: the object no longer exists to be written. */
 static void ocifs_obj_drop(ocifs_volume vol, ocifs_object obj)
 {
     if (ocifs_obj_open(obj)) {
@@ -776,7 +794,7 @@ static boolean ocifs_list_names(ocifs_volume vol, ocifs_object dir, tuple list, 
         return false;
     value e;
     vector_foreach(arr, e) {
-        string n = dirs ? (is_string(e) ? (string)e : 0) : get_string(e, sym(name));
+        string n = ocifs_list_entry_name(e, dirs);
         if (!n || !ocifs_readdir_entry(vol, dir, n, dirs))
             return false;
     }
@@ -1008,6 +1026,8 @@ static int ocifs_truncate(filesystem fs, fsfile f, u64 len)
         return -EOPNOTSUPP;
     ocifs_volume vol = (ocifs_volume)fs;
     ocifs_file fsf = (ocifs_file)f;
+    if (!fsf->obj)
+        return -ENOENT;
     int ret = ocifs_put_empty(vol, fsf->obj->key);
     if (ret == 0)
         fsfile_set_length(f, 0);

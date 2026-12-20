@@ -45,44 +45,41 @@ static boolean auth_test_has(buffer b, const char *s)
     return false;
 }
 
-/* Sets the headers the way oci_auth_sign() does: no Content-Length, which http_request()
- * writes itself. The tuple's Content-Length after the request is not a buffer we own. */
+/* The request is built by oci_sign_req_set(), as oci_auth_sign() does. The tuple holds no
+ * Content-Length: http_request() sets it from the body, to the length that was signed. */
 static boolean auth_test_post(heap h)
 {
     buffer body = allocate_buffer(h, 4096);
     buffer_write(body, AUTH_TEST_BODY, strlen(AUTH_TEST_BODY));
-    buffer clen = allocate_buffer(h, 4096);
     buffer sink = allocate_buffer(h, 4096);
-    buffer msg = allocate_buffer(h, 4096);
     buffer date = allocate_buffer(h, 4096);
+    buffer auth = allocate_buffer(h, 4096);
     buffer digest = allocate_buffer(h, 4096);
     buffer ctype = allocate_buffer(h, 4096);
     buffer_write(date, AUTH_TEST_DATE, strlen(AUTH_TEST_DATE));
+    buffer_write(auth, "Signature", 9);
     buffer_write(digest, AUTH_TEST_DIGEST, strlen(AUTH_TEST_DIGEST));
     buffer_write(ctype, "application/json", 16);
-    bprintf(clen, "%d", (int)buffer_length(body));
-    struct oci_sign_req sr = {
-        .method = ss("POST"),
-        .target = ss(AUTH_TEST_TARGET),
-        .host = ss(AUTH_TEST_HOST),
-        .date = isstring(buffer_ref(date, 0), buffer_length(date)),
-        .digest = isstring(buffer_ref(digest, 0), buffer_length(digest)),
-        .content_type = ss("application/json"),
-        .content_length = isstring(buffer_ref(clen, 0), buffer_length(clen)),
-    };
-    auth_test_assert(oci_sign_string(msg, &sr));
-    auth_test_assert(auth_test_has(msg, "\ncontent-length: 59\n"));
-
     tuple req = auth_test_req(h);
-    set(req, sym_this("Date"), date);
-    set(req, sym_this("x-content-sha256"), digest);
-    set(req, sym_this("Content-Type"), ctype);
+    oci_sign_req_set(req, date, auth, digest, ctype);
+    auth_test_assert(!get(req, sym(Content-Length)));
     buffer_handler out = closure(h, auth_test_sink, sink);
     auth_test_assert(is_ok(http_request(h, out, HTTP_REQUEST_METHOD_POST, req, body)));
     auth_test_assert(auth_test_has(sink, "Content-Length: 59\r\n"));
-    auth_test_assert(get(req, sym_this("Date")) == date);
-    auth_test_assert(get(req, sym(Content-Length)) != clen);
-    deallocate_buffer(clen);
+    auth_test_assert(get(req, sym(Content-Length)) != 0);
+    oci_sign_req_free(req);
+    return true;
+}
+
+/* oci_sign_req_free() frees exactly the buffers that oci_sign_req_set() took. */
+static boolean auth_test_req_free(heap h)
+{
+    bytes before = heap_allocated(h);
+    tuple req = allocate_tuple();
+    oci_sign_req_set(req, allocate_buffer(h, 64), allocate_buffer(h, 64),
+                     allocate_buffer(h, 64), allocate_buffer(h, 64));
+    oci_sign_req_free(req);
+    auth_test_assert(heap_allocated(h) == before);
     return true;
 }
 
@@ -132,6 +129,7 @@ typedef boolean (*test_func)(heap h);
 
 test_func TESTS[] = {
     auth_test_post,
+    auth_test_req_free,
     auth_test_overwrite,
     auth_test_get,
 

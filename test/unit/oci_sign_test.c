@@ -19,6 +19,14 @@
 #define OCI_SIGN_TEST_HOST "example.oraclecloud.com"
 #define OCI_SIGN_TEST_TARGET "/20160918/instances?limit=1"
 #define OCI_SIGN_TEST_BODY "{\"compartmentId\": \"ocid1.compartment.oc1..examplesigntest\"}"
+#define OCI_SIGN_TEST_BODY_CHANGED "{\"compartmentId\": \"ocid1.compartment.oc1..exa" \
+    "mplesignchanged\"}"
+#define OCI_SIGN_TEST_DIGEST_CHANGED "y0OFEYHGam4WjrZAEZBRcxXBawS8sv0Xaeu0Ib7pIa8="
+#define OCI_SIGN_TEST_POST_CHANGED_STRING "date: Sat, 19 Dec 2026 10:00:00 GMT\n(request-ta" \
+    "rget): post /20160918/instances?limit=1\nhost: e" \
+    "xample.oraclecloud.com\ncontent-length: 62\ncont" \
+    "ent-type: application/json\nx-content-sha256: y0" \
+    "OFEYHGam4WjrZAEZBRcxXBawS8sv0Xaeu0Ib7pIa8="
 #define OCI_SIGN_TEST_JWT "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE" \
     "3OTgwMDAwMDAsImlhdCI6MTc5Nzk5NjQwMH0.c2ln"
 #define OCI_SIGN_TEST_JWT_EXP 1798000000ull
@@ -26,6 +34,10 @@
 #define OCI_SIGN_TEST_JWT_BIG_EXP "e30.eyJleHAiOjE4NDQ2NzQ0MDczNzA5NTUxNjE2fQ.c2ln"
 #define OCI_SIGN_TEST_JWT_STR_EXP "e30.eyJleHAiOiIxNzk4MDAwMDAwIn0.c2ln"
 #define OCI_SIGN_TEST_JWT_SUB_ONLY "e30.eyJzdWIiOiJleHAifQ.c2ln"
+#define OCI_SIGN_TEST_JWT_PRETTY "e30.ew0KCSJleHAiIDogMTc5ODAwMDAwMA0KfQ.c2ln"
+#define OCI_SIGN_TEST_JWT_NESTED "e30.eyJ4Ijp7ImV4cCI6MX0sImV4cCI6Mn0.c2ln"
+#define OCI_SIGN_TEST_JWT_FRAC "e30.eyJleHAiOjE3OTgwMDAwMDAuNX0.c2ln"
+#define OCI_SIGN_TEST_JWT_EXPO "e30.eyJleHAiOjEuNzk4ZTl9.c2ln"
 
 #define OCI_SIGN_TEST_GET_STRING "date: Sat, 19 Dec 2026 10:00:00 GMT\n(request-ta" \
     "rget): get /20160918/instances?limit=1\nhost: ex" \
@@ -140,8 +152,35 @@ static boolean oci_sign_post_auth_test(heap h)
                                     OCI_SIGN_TEST_POST_AUTH);
 }
 
-/* Builds a POST the way oci_auth_sign() does and checks the chain end to end. The
- * signature itself comes from a fixed vector: oci_sign_rsa() needs the mbedtls build. */
+/* The digest and the content-length of a POST follow its body. The digests are fixed vectors
+ * (sha256 of each body, base64): oci_sign_digest() needs the mbedtls build. */
+static boolean oci_sign_body_test(heap h)
+{
+    struct { char *body; char *digest; const char *string; } cases[] = {
+        { OCI_SIGN_TEST_BODY, OCI_SIGN_TEST_DIGEST, OCI_SIGN_TEST_POST_STRING },
+        { OCI_SIGN_TEST_BODY_CHANGED, OCI_SIGN_TEST_DIGEST_CHANGED,
+          OCI_SIGN_TEST_POST_CHANGED_STRING },
+    };
+    for (int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        buffer msg = allocate_buffer(h, 4096), clen = allocate_buffer(h, 4096);
+        bprintf(clen, "%d", (int)strlen(cases[i].body));
+        struct oci_sign_req req = {
+            .method = ss("POST"),
+            .target = ss(OCI_SIGN_TEST_TARGET),
+            .host = ss(OCI_SIGN_TEST_HOST),
+            .date = ss(OCI_SIGN_TEST_DATE),
+            .digest = isstring(cases[i].digest, strlen(cases[i].digest)),
+            .content_type = ss("application/json"),
+            .content_length = isstring(buffer_ref(clen, 0), buffer_length(clen)),
+        };
+        sign_test_assert(oci_sign_string(msg, &req));
+        sign_test_assert(oci_sign_test_eq(msg, cases[i].string));
+    }
+    return true;
+}
+
+/* The signing string and the headers of a POST, from fixed inputs. The signature is a fixed
+ * vector: oci_sign_rsa() needs the mbedtls build. */
 static boolean oci_sign_post_chain_test(heap h)
 {
     buffer msg = allocate_buffer(h, 4096), hdrs = allocate_buffer(h, 4096);
@@ -201,6 +240,12 @@ static boolean oci_jwt_exp_claim_test(heap h)
     sign_test_assert(!oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_BIG_EXP), &exp));
     sign_test_assert(!oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_STR_EXP), &exp));
     sign_test_assert(!oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_SUB_ONLY), &exp));
+    sign_test_assert(oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_PRETTY), &exp));
+    sign_test_assert(exp == OCI_SIGN_TEST_JWT_EXP);
+    sign_test_assert(oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_NESTED), &exp));
+    sign_test_assert(exp == 2);
+    sign_test_assert(!oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_FRAC), &exp));
+    sign_test_assert(!oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_EXPO), &exp));
     return true;
 }
 
@@ -212,6 +257,7 @@ test_func TESTS[] = {
     oci_sign_post_string_test,
     oci_sign_get_auth_test,
     oci_sign_post_auth_test,
+    oci_sign_body_test,
     oci_sign_post_chain_test,
     oci_sign_base64_test,
     oci_jwt_exp_test,

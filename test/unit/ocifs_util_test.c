@@ -257,9 +257,31 @@ static boolean ocifs_list_malformed_test(heap h)
     return true;
 }
 
+/* A listing whose top level is not an object, or whose entries are not objects, is refused. */
+static boolean ocifs_list_shape_test(heap h)
+{
+    char arr[] = "[]";
+    char str[] = "\"x\"";
+    ocifs_test_assert(!ocifs_test_list(h, arr, sizeof(arr) - 1));
+    ocifs_test_assert(!ocifs_test_list(h, str, sizeof(str) - 1));
+    char names[] = "{\"objects\": [\"x\"], \"prefixes\": [{\"name\": \"y\"}]}";
+    tuple list = ocifs_test_list(h, names, sizeof(names) - 1);
+    ocifs_test_assert(list);
+    vector objs = get(list, sym(objects));
+    ocifs_test_assert(objs && vector_length(objs) == 1);
+    ocifs_test_assert(!ocifs_list_entry_name(vector_get(objs, 0), false));
+    string n = ocifs_list_entry_name(vector_get(objs, 0), true);
+    ocifs_test_assert(n && ocifs_test_str(n, "x"));
+    vector prefixes = get(list, sym(prefixes));
+    ocifs_test_assert(prefixes && !ocifs_list_entry_name(vector_get(prefixes, 0), true));
+    destruct_value(list, true);
+    return true;
+}
+
 typedef boolean (*test_func)(heap h);
 
 test_func TESTS[] = {
+    ocifs_list_shape_test,
     ocifs_encode_test,
     ocifs_slash_test,
     ocifs_dot_test,

@@ -12,5 +12,6 @@ boolean ocifs_length_parse(buffer b, u64 *len);
 boolean ocifs_last_modified_parse(buffer b, timestamp *ts);
 tuple ocifs_list_parse(heap h, buffer body);
 string ocifs_list_next(tuple list);
+string ocifs_list_entry_name(value e, boolean dirs);
 
 #endif
