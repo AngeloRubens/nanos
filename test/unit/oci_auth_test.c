@@ -74,6 +74,11 @@ static boolean auth_test_post(heap h)
 /* oci_sign_req_free() frees exactly the buffers that oci_sign_req_set() took. */
 static boolean auth_test_req_free(heap h)
 {
+    /* The header names are interned on first use: intern them before measuring. */
+    sym_this("Date");
+    sym_this("Authorization");
+    sym_this("x-content-sha256");
+    sym_this("Content-Type");
     bytes before = heap_allocated(h);
     tuple req = allocate_tuple();
     oci_sign_req_set(req, allocate_buffer(h, 64), allocate_buffer(h, 64),
