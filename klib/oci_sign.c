@@ -114,6 +114,8 @@ closure_function(1, 1, void, oci_json_parsed,
                  tuple *, result,
                  void *v)
 {
+    if (*bound(result))
+        destruct_value(*bound(result), true);
     *bound(result) = v;
 }
 

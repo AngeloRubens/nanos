@@ -20,6 +20,8 @@
 #define OCIFS_RETRY_START   seconds(1)
 #define OCIFS_TYPE_OCTET    ss("application/octet-stream")
 #define OCIFS_TYPE_JSON     ss("application/json")
+/* Response code of a request that failed before it was sent: it is not retried. */
+#define OCIFS_CODE_LOCAL    (-1)
 
 static struct {
     heap h;
@@ -84,6 +86,7 @@ typedef struct ocifs_io {
     status_handler completion;
     closure_struct(value_handler, vh);
     int tries;
+    boolean local;
     struct timer retry;
     closure_struct(timer_handler, retry_th);
 } *ocifs_io;
@@ -162,12 +165,15 @@ closure_function(2, 1, void, ocifs_call_resp,
 }
 
 /* Takes the ownership of body and rb: on failure they are freed here, on success they are
- * released with the request. The request itself is freed by the caller with ocifs_req_free(). */
+ * released with the request. The request itself is freed by the caller with ocifs_req_free().
+ * local, if not null, is set when the request fails to sign, before it is sent. */
 static status ocifs_send(sstring target, http_method method, sstring type, tuple req,
-                         buffer body, buffer rb, value_handler vh)
+                         buffer body, buffer rb, value_handler vh, boolean *local)
 {
     sstring m = http_request_methods[method];
     status s = oci_auth_sign(req, m, ocifs.host, target, body, type);
+    if (local)
+        *local = !is_ok(s);
     if (is_ok(s)) {
         /* The range is not a signed header, so it is added after the signature. */
         if (rb)
@@ -224,18 +230,22 @@ static void ocifs_call_once(sstring target, http_method method, sstring type, bu
         msg_err("ocifs: cannot allocate request");
         if (body)
             deallocate_buffer(body);
+        r->code = OCIFS_CODE_LOCAL;
         return;
     }
     context ctx = current_context();
     value_handler vh = stack_closure(ocifs_call_resp, r, ctx);
+    boolean local = false;
     context_pre_suspend(ctx);
-    status s = ocifs_send(target, method, type, req, body, 0, vh);
+    status s = ocifs_send(target, method, type, req, body, 0, vh, &local);
     if (!is_ok(s)) {
         msg_err("ocifs: request error: %v", s);
         timm_dealloc(s);
         apply(vh, 0);
     }
     context_suspend();
+    if (local)
+        r->code = OCIFS_CODE_LOCAL;
     ocifs_req_free(req);
 }
 
@@ -254,8 +264,10 @@ static void ocifs_call(sstring target, http_method method, sstring type, buffer 
         ocifs_call_once(target, method, type, b, r);
         if (tries == OCIFS_RETRY_MAX || !ocifs_retryable(method, r->code))
             break;
+        /* A 429 is not processed by the server, a connection failure or 5xx may be. */
+        boolean sent = r->retried || r->code == 0 || r->code >= 500;
         ocifs_resp_free(r);
-        *r = (struct ocifs_resp){ .retried = true };
+        *r = (struct ocifs_resp){ .retried = sent };
         ocifs_backoff(delay);
         delay *= 2;
     }
@@ -283,6 +295,7 @@ static void ocifs_obj_delete(ocifs_volume vol, ocifs_object obj)
     if (obj->f) {
         /* An open file outlives the object: its I/O fails with ENOENT from now on. */
         obj->f->obj = 0;
+        obj->f->f.md = 0;
         fsfile_release(&obj->f->f);
     }
     deallocate(h, obj, sizeof(*obj));
@@ -489,18 +502,21 @@ static status ocifs_read_result(ocifs_io io, value resp)
 static status ocifs_read_send(ocifs_io io, value_handler vh)
 {
     buffer rb = allocate_buffer(ocifs.h, 32);
-    if (rb == INVALID_ADDRESS)
+    if (rb == INVALID_ADDRESS) {
+        io->local = true;
         return ocifs_status(-ENOMEM);
+    }
     bprintf(rb, "bytes=%ld-%ld", io->q.start, io->q.end - 1);
     return ocifs_send(buffer_to_sstring(io->target), HTTP_REQUEST_METHOD_GET, sstring_null(),
-                      io->req, 0, rb, vh);
+                      io->req, 0, rb, vh, &io->local);
 }
 
 /* Schedules another GET for a connection failure, 429 or 5xx: 1, 2 and 4 seconds after the first
  * try. */
 static boolean ocifs_read_retry(ocifs_io io, int code)
 {
-    if (!ocifs_retryable(HTTP_REQUEST_METHOD_GET, code) || io->tries == OCIFS_RETRY_MAX)
+    if (io->local || !ocifs_retryable(HTTP_REQUEST_METHOD_GET, code) ||
+        io->tries == OCIFS_RETRY_MAX)
         return false;
     ocifs_req_free(io->req);
     io->req = allocate_tuple();
@@ -546,13 +562,14 @@ static void ocifs_fsf_read(fsfile f, sg_list sg, range q, status_handler complet
         async_apply_status_handler(completion, STATUS_OK);
         return;
     }
+    filesystem_lock(f->fs);
     ocifs_object obj = ((ocifs_file)f)->obj;
+    ocifs_io io = obj ? ocifs_io_new((ocifs_volume)f->fs, obj->key) : 0;
+    filesystem_unlock(f->fs);
     if (!obj) {
         async_apply_1(completion, ocifs_status(-ENOENT));
         return;
     }
-    ocifs_volume vol = (ocifs_volume)f->fs;
-    ocifs_io io = ocifs_io_new(vol, obj->key);
     if (!io) {
         async_apply_1(completion, ocifs_status(-ENOMEM));
         return;
@@ -595,13 +612,14 @@ static void ocifs_fsf_write(fsfile f, sg_list sg, range q, status_handler comple
         async_apply_1(completion, ocifs_status(-EFBIG));
         return;
     }
+    filesystem_lock(f->fs);
     ocifs_object obj = ((ocifs_file)f)->obj;
+    ocifs_io io = obj ? ocifs_io_new((ocifs_volume)f->fs, obj->key) : 0;
+    filesystem_unlock(f->fs);
     if (!obj) {
         async_apply_1(completion, ocifs_status(-ENOENT));
         return;
     }
-    ocifs_volume vol = (ocifs_volume)f->fs;
-    ocifs_io io = ocifs_io_new(vol, obj->key);
     if (!io) {
         async_apply_1(completion, ocifs_status(-ENOMEM));
         return;
@@ -625,7 +643,7 @@ static void ocifs_fsf_write(fsfile f, sg_list sg, range q, status_handler comple
     io->completion = completion;
     value_handler vh = init_closure_func(&io->vh, value_handler, ocifs_write_vh);
     status s = ocifs_send(buffer_to_sstring(io->target), HTTP_REQUEST_METHOD_PUT, OCIFS_TYPE_OCTET,
-                          io->req, body, 0, vh);
+                          io->req, body, 0, vh, 0);
     if (!is_ok(s)) {
         msg_err("ocifs: write request error: %v", s);
         timm_dealloc(s);
@@ -1189,7 +1207,7 @@ static void ocifs_ns_get(void)
     }
     value_handler vh = init_closure_func(&ocifs.ns_vh, value_handler, ocifs_ns_vh);
     status s = ocifs_send(ss("/n"), HTTP_REQUEST_METHOD_GET, sstring_null(), ocifs.ns_req, 0, 0,
-                          vh);
+                          vh, 0);
     if (!is_ok(s)) {
         msg_err("ocifs: namespace request error: %v", s);
         timm_dealloc(s);

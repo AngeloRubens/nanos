@@ -389,6 +389,7 @@ static status oci_auth_advance(oci_auth_req r)
     return oci_auth_federate(r);
 }
 
+/* Caller has released oci_auth.refresh. */
 static void oci_auth_refresh_free(oci_auth_req r)
 {
     for (int i = 0; i < OCI_AUTH_PEM_COUNT; i++)
@@ -405,26 +406,38 @@ static void oci_auth_refresh_free(oci_auth_req r)
     mbedtls_pk_free(&r->key);
     mbedtls_pk_free(&r->session);
     deallocate(oci_auth.h, r, sizeof(*r));
-    spin_lock(&oci_auth.lock);
-    oci_auth.refresh = 0;
-    spin_unlock(&oci_auth.lock);
 }
 
-/* remove_timer() calls the handler with timer_disabled, which takes no lock. */
-static void oci_auth_schedule(timestamp delay)
+/*
+ * Caller holds oci_auth.lock. remove_timer() calls the handler with timer_disabled,
+ * which takes no lock.
+ */
+static void oci_auth_arm(timestamp delay)
 {
-    spin_lock(&oci_auth.lock);
     remove_timer(kernel_timers, &oci_auth.timer, 0);
     register_timer(kernel_timers, &oci_auth.timer, CLOCK_ID_MONOTONIC, delay, false, 0,
                    (timer_handler)&oci_auth.timer_th);
+}
+
+/* Caller holds oci_auth.lock. */
+static timestamp oci_auth_backoff_next(void)
+{
+    timestamp delay = oci_auth.backoff;
+    oci_auth.backoff = MIN(oci_auth.backoff * 2, OCI_AUTH_RETRY_CAP);
+    return delay;
+}
+
+static void oci_auth_schedule(timestamp delay)
+{
+    spin_lock(&oci_auth.lock);
+    oci_auth_arm(delay);
     spin_unlock(&oci_auth.lock);
 }
 
 static void oci_auth_retry(status s)
 {
     spin_lock(&oci_auth.lock);
-    timestamp delay = oci_auth.backoff;
-    oci_auth.backoff = MIN(oci_auth.backoff * 2, OCI_AUTH_RETRY_CAP);
+    timestamp delay = oci_auth_backoff_next();
     spin_unlock(&oci_auth.lock);
     if (delay > seconds(2))
         msg_err("%s: %v, retrying", func_ss, s);
@@ -432,10 +445,17 @@ static void oci_auth_retry(status s)
     oci_auth_schedule(delay);
 }
 
-/* Schedules the retry before the refresh is released, so no other refresh starts meanwhile. */
+/* Releases the refresh and arms the retry in one critical section, so no timer is lost. */
 static void oci_auth_fail(oci_auth_req r, status s)
 {
-    oci_auth_retry(s);
+    spin_lock(&oci_auth.lock);
+    timestamp delay = oci_auth_backoff_next();
+    oci_auth.refresh = 0;
+    oci_auth_arm(delay);
+    spin_unlock(&oci_auth.lock);
+    if (delay > seconds(2))
+        msg_err("%s: %v, retrying", func_ss, s);
+    timm_dealloc(s);
     oci_auth_refresh_free(r);
 }
 
@@ -457,16 +477,17 @@ static void oci_auth_commit(oci_auth_req r)
     mbedtls_pk_free(&oci_auth.session);
     oci_auth.session = r->session;
     mbedtls_pk_init(&r->session);
-    spin_unlock(&oci_auth.lock);
-    oci_auth_buf_free(old_token);
-    if (first)
-        msg_info("OCI instance principal authentication ready");
     s64 delay = (s64)oci_auth.exp - (s64)oci_auth_now() - OCI_AUTH_EXPIRY_MARGIN;
     delay = MIN(MAX(delay, OCI_AUTH_MIN_REFRESH), OCI_AUTH_MAX_REFRESH);
-    oci_auth_schedule(seconds(delay));
+    oci_auth.refresh = 0;
+    oci_auth_arm(seconds(delay));
+    spin_unlock(&oci_auth.lock);
+    oci_auth_buf_free(old_token);
     oci_auth_refresh_free(r);
-    if (first)
+    if (first) {
+        msg_info("OCI instance principal authentication ready");
         oci_klib_ready();
+    }
 }
 
 static status oci_auth_token_store(oci_auth_req r, value v)
@@ -479,6 +500,7 @@ static status oci_auth_token_store(oci_auth_req r, value v)
     oci_auth_zero(content);
     if (!obj)
         return timm("result", "OCI auth: failed to parse federation response");
+    /* parser only yields objects; kept as a guard */
     string t = is_tuple(obj) ? get_string(obj, sym_this("token")) : 0;
     status s = STATUS_OK;
     if (!t || !oci_jwt_exp(h, oci_auth_str(t), &r->exp)) {
@@ -556,13 +578,13 @@ static void oci_auth_refresh_start(void)
     if (!busy) {
         oci_auth.refresh = r;
         oci_auth.last = oci_auth_now();
+        remove_timer(kernel_timers, &oci_auth.timer, 0);
     }
     spin_unlock(&oci_auth.lock);
     if (busy) {
         deallocate(oci_auth.h, r, sizeof(*r));
         return;
     }
-    remove_timer(kernel_timers, &oci_auth.timer, 0);
     status s = oci_auth_advance(r);
     if (!is_ok(s))
         oci_auth_fail(r, s);

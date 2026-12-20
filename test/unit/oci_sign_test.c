@@ -38,6 +38,9 @@
 #define OCI_SIGN_TEST_JWT_NESTED "e30.eyJ4Ijp7ImV4cCI6MX0sImV4cCI6Mn0.c2ln"
 #define OCI_SIGN_TEST_JWT_FRAC "e30.eyJleHAiOjE3OTgwMDAwMDAuNX0.c2ln"
 #define OCI_SIGN_TEST_JWT_EXPO "e30.eyJleHAiOjEuNzk4ZTl9.c2ln"
+#define OCI_SIGN_TEST_JWT_EXPE "e30.eyJleHAiOjE3OThlNn0.c2ln"
+#define OCI_SIGN_TEST_JWT_ESC_SUB "e30.eyJzdWIiOiJhXCIsXCJleHBcIjoxIiwiZXhwIjoyfQ.c2ln"
+#define OCI_SIGN_TEST_JWT_ARR_EXP "e30.eyJhIjpbeyJleHAiOjF9XSwiZXhwIjoyfQ.c2ln"
 
 #define OCI_SIGN_TEST_GET_STRING "date: Sat, 19 Dec 2026 10:00:00 GMT\n(request-ta" \
     "rget): get /20160918/instances?limit=1\nhost: ex" \
@@ -152,8 +155,9 @@ static boolean oci_sign_post_auth_test(heap h)
                                     OCI_SIGN_TEST_POST_AUTH);
 }
 
-/* The digest and the content-length of a POST follow its body. The digests are fixed vectors
- * (sha256 of each body, base64): oci_sign_digest() needs the mbedtls build. */
+/* oci_sign_string() formats the digest and the content-length of a POST from the supplied
+ * values. The digests are fixed vectors (sha256 of each body, base64), which are not computed
+ * here: oci_sign_digest() needs the mbedtls build. */
 static boolean oci_sign_body_test(heap h)
 {
     struct { char *body; char *digest; const char *string; } cases[] = {
@@ -246,6 +250,11 @@ static boolean oci_jwt_exp_claim_test(heap h)
     sign_test_assert(exp == 2);
     sign_test_assert(!oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_FRAC), &exp));
     sign_test_assert(!oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_EXPO), &exp));
+    sign_test_assert(!oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_EXPE), &exp));
+    sign_test_assert(oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_ESC_SUB), &exp));
+    sign_test_assert(exp == 2);
+    sign_test_assert(oci_jwt_exp(h, ss(OCI_SIGN_TEST_JWT_ARR_EXP), &exp));
+    sign_test_assert(exp == 2);
     return true;
 }
 

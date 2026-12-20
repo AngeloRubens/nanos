@@ -188,6 +188,8 @@ closure_function(1, 1, void, ocifs_list_parsed,
                  tuple *, result,
                  void *v)
 {
+    if (*bound(result))
+        destruct_value(*bound(result), true);
     *bound(result) = v;
 }
 
@@ -207,6 +209,7 @@ tuple ocifs_list_parse(heap h, buffer body)
     p = parser_feed(p, body);
     p = apply(p, CHARACTER_INVALID);
     json_parser_free(p);
+    /* parser only yields objects; kept as a guard */
     if (list && !is_tuple(list)) {
         destruct_value(list, true);
         return 0;
