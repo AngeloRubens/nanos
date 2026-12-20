@@ -7,7 +7,6 @@ on:
       - 'mt-nvme'
       - 'mt-isb'
       - 'nd-simple3-ci'
-      - 'nd-simple3-ci-128'
       - 'check/nd2-revert-ci'
   workflow_dispatch:
 
