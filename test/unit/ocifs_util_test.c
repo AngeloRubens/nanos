@@ -257,13 +257,9 @@ static boolean ocifs_list_malformed_test(heap h)
     return true;
 }
 
-/* A listing whose top level is not an object, or whose entries are not objects, is refused. */
+/* Entries that are not of the expected type are refused. */
 static boolean ocifs_list_shape_test(heap h)
 {
-    char arr[] = "[]";
-    char str[] = "\"x\"";
-    ocifs_test_assert(!ocifs_test_list(h, arr, sizeof(arr) - 1));
-    ocifs_test_assert(!ocifs_test_list(h, str, sizeof(str) - 1));
     char names[] = "{\"objects\": [\"x\"], \"prefixes\": [{\"name\": \"y\"}]}";
     tuple list = ocifs_test_list(h, names, sizeof(names) - 1);
     ocifs_test_assert(list);

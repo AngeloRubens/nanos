@@ -36,6 +36,8 @@ closure_function(1, 1, void, oci_md_parsed,
                  tuple *, result,
                  void *v)
 {
+    if (*bound(result))
+        destruct_value(*bound(result), true);
     *bound(result) = v;
 }
 
@@ -59,6 +61,7 @@ boolean oci_instance_md_parse(heap h, buffer content, struct oci_md *md)
     json_parser_free(p);
     if (!obj)
         return false;
+    /* parser only yields objects; kept as a guard */
     boolean ok = is_tuple(obj) && oci_md_extract(obj, md);
     destruct_value(obj, true);
     return ok;
