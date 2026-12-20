@@ -546,7 +546,7 @@ closure_func_basic(thunk, void, nvme_io_irq)
          * interrupt, so a nonzero count in a run that completes shows the
          * assumption above (in test builds it is in the statistics line). */
         n->io_unacked += consumed;
-        if (n->io_unacked && !n->io_inflight)
+        if (n->io_unacked && (!n->io_inflight || n->io_unacked >= (U64_FROM_BIT(n->ioq_order) / 2)))
             nvme_defer_ack(n);
         else if (n->io_unacked)
             n->io_deferred_passes++;
