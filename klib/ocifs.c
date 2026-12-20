@@ -654,17 +654,18 @@ static boolean ocifs_readdir_entry(ocifs_volume vol, ocifs_object dir, string na
 static boolean ocifs_list_names(ocifs_volume vol, ocifs_object dir, tuple list, symbol key,
                                 boolean dirs)
 {
-    tuple arr = get_tuple(list, key);
+    vector arr = get(list, key);
     if (!arr)
         return true;
-    for (int i = 0; ; i++) {
-        value e = get(arr, integer_key(i));
-        if (!e)
-            return true;
+    if (!is_vector(arr))
+        return false;
+    value e;
+    vector_foreach(arr, e) {
         string n = dirs ? (is_string(e) ? (string)e : 0) : get_string(e, sym(name));
         if (!n || !ocifs_readdir_entry(vol, dir, n, dirs))
             return false;
     }
+    return true;
 }
 
 static int ocifs_list_store(ocifs_volume vol, ocifs_object dir, buffer body, buffer *next)
