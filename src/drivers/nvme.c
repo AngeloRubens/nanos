@@ -549,7 +549,7 @@ closure_func_basic(thunk, void, nvme_io_irq)
         if (n->io_unacked && !n->io_inflight)
             nvme_defer_ack(n);
         else if (n->io_unacked)
-            n->io_deferred_passes++;
+            (void)0;
     }
     nvme_service_pending(n, false);
     if (done_empty && !list_empty(&n->done_reqs))
