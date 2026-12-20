@@ -17,6 +17,21 @@ jobs:
       run: make -j`nproc` kernel PLATFORM=pc
     - name: ARM build
       run: make -j`nproc` kernel PLATFORM=virt
+    - name: Package ARM64 boot files
+      run: |
+        mkdir -p output/oci-arm64/klibs
+        cp output/platform/virt/boot/bootaa64.efi output/oci-arm64/
+        cp output/platform/virt/bin/kernel.elf output/oci-arm64/
+        cp output/platform/virt/bin/kernel.img output/oci-arm64/
+        cp output/platform/virt/bin/oci output/oci-arm64/klibs/
+        cp output/platform/virt/bin/ocifs output/oci-arm64/klibs/
+        cp output/platform/virt/bin/oci* output/oci-arm64/klibs/
+        sha256sum output/oci-arm64/bootaa64.efi output/oci-arm64/kernel.elf output/oci-arm64/kernel.img > output/oci-arm64/SHA256SUMS
+    - name: Upload ARM64 boot artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: nanos-oci-arm64-boot-files
+        path: output/oci-arm64/
     - name: Check oci klib was built
       run: ls -l output/platform/pc/bin/oci output/platform/virt/bin/oci
     - name: Unit tests
