@@ -707,7 +707,7 @@ static void ocifs_obj_drop(ocifs_volume vol, ocifs_object obj)
     }
     if (is_dir(obj->md)) {
         iterate(children(obj->md), stack_closure(ocifs_drop_child, vol));
-        if (table_elements(children(obj->md))) {
+        if (tuple_count(children(obj->md))) {
             obj->stale = true;
             return;
         }
