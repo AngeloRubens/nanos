@@ -15,6 +15,7 @@ jobs:
       run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc gcc-aarch64-linux-gnu ent
     - name: Pin LWIP dependency
       run: |
+        make vendor/lwip/.vendored
         git -C vendor/lwip fetch --depth 1 origin refs/heads/STABLE-2_1_x
         git -C vendor/lwip checkout --detach FETCH_HEAD
     - name: ARM build
