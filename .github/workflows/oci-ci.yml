@@ -15,7 +15,8 @@ jobs:
       run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc gcc-aarch64-linux-gnu ent
     - name: Pin LWIP dependency
       run: |
-        git clone --depth 1 --branch STABLE-2_1_x https://github.com/nanovms/lwip.git vendor/lwip
+        git clone https://github.com/nanovms/lwip.git vendor/lwip
+        git -C vendor/lwip checkout --detach ff737168a9baa08ae6df9ec41ea3fc2dbc62e297
         touch vendor/lwip/.vendored
     - name: ARM build
       run: make -j`nproc` kernel PLATFORM=virt
