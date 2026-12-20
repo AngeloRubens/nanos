@@ -1,8 +1,8 @@
-name: nd2 deferral on QEMU
+name: nd3 deferral on QEMU
 on:
   push:
     branches:
-      - nd-qemu2
+      - nd-qemu3
   workflow_dispatch:
 jobs:
   suite:
@@ -13,49 +13,112 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: nd2-forced-cap8
-            ref: nd-simple2
+          - name: nd3-forced-cap8
+            ref: nd-simple3
             force: true
             cap: true
+            stats: true
             reps: 10
             timeout: 120
             expect: "defer:8"
-          - name: nd2-forced-fullring
-            ref: nd-simple2
+          - name: nd3-forced-fullring
+            ref: nd-simple3
             force: true
+            stats: true
             reps: 10
             timeout: 120
             expect: "defer"
-          - name: nd2-unforced
-            ref: nd-simple2
+          - name: nd3-unforced-stats
+            ref: nd-simple3
+            stats: true
             reps: 5
             timeout: 120
             expect: "nodefer"
+          - name: nd3-unforced-default
+            ref: nd-simple3
+            reps: 5
+            timeout: 120
+            expect: "quietoff"
+          - name: nd3-forced-default
+            ref: nd-simple3
+            force: true
+            reps: 5
+            timeout: 120
+            expect: "quiet"
+          - name: nd3-load-stats
+            ref: nd-simple3
+            force: true
+            cap: true
+            stats: true
+            reps: 2
+            timeout: 900
+            expect: "defer:8"
+            bigmb: 480
+            wmb: 64
+            imgmb: 700
+            minacks: 10000
+          - name: nd3-load-default
+            ref: nd-simple3
+            force: true
+            cap: true
+            reps: 2
+            timeout: 900
+            expect: "quiet"
+            bigmb: 480
+            wmb: 64
+            imgmb: 700
           - name: nqfix2-baseline
             ref: nq-fix2
             reps: 10
             timeout: 120
             expect: "none"
+          - name: check-nd3-noisy
+            ref: check/nd3-noisy
+            force: true
+            cap: true
+            reps: 2
+            timeout: 900
+            expect: "quiet"
+            bigmb: 480
+            wmb: 64
+            imgmb: 700
+          - name: check-nd3-mutant-nodeferred
+            ref: check/nd3-mutant-nodeferred
+            force: true
+            cap: true
+            stats: true
+            reps: 5
+            timeout: 120
+            expect: "defer:8"
+          - name: check-nd3-mutant-ack-inflight
+            ref: check/nd3-mutant-ack-inflight
+            force: true
+            cap: true
+            stats: true
+            reps: 5
+            timeout: 120
+            expect: "defer:8"
+          - name: check-nd3-mutant-ack-inflight-default
+            ref: check/nd3-mutant-ack-inflight
+            force: true
+            cap: true
+            reps: 5
+            timeout: 120
+            expect: "quiet"
+          - name: check-nd3-mutant-nobound
+            ref: check/nd3-mutant-nobound
+            force: true
+            cap: true
+            stats: true
+            reps: 2
+            timeout: 40
+            expect: "defer:8"
           - name: check-nd2-revert
             ref: check/nd2-revert
             force: true
             cap: true
             reps: 5
             timeout: 120
-            expect: "defer:8"
-          - name: check-nd2-mutant-ack-inflight
-            ref: check/nd2-mutant-ack-inflight
-            force: true
-            cap: true
-            reps: 5
-            timeout: 120
-            expect: "defer:8"
-          - name: check-nd2-mutant-nobound
-            ref: check/nd2-mutant-nobound
-            force: true
-            cap: true
-            reps: 2
-            timeout: 40
             expect: "defer:8"
     steps:
       - uses: actions/checkout@v4
@@ -74,6 +137,14 @@ jobs:
           grep -n "define GOOGLE_NVME_[VD]ID" src/drivers/nvme.c || echo NO_DEFERRAL_IN_SOURCE
           sed -i 's/^#define GOOGLE_NVME_VID 0x1AE0/#define GOOGLE_NVME_VID 0x1B36/; s/^#define GOOGLE_NVME_DID 0x001F/#define GOOGLE_NVME_DID 0x0010/' src/drivers/nvme.c
           grep -n "define GOOGLE_NVME_[VD]ID" src/drivers/nvme.c || true
+      - name: Turn the statistics output on (test builds only)
+        if: ${{ matrix.stats }}
+        run: |
+          cd src
+          sed -i 's|^//#define NVME_DEFER_STATS|#define NVME_DEFER_STATS|' src/drivers/nvme.c
+          grep -n "define NVME_DEFER_STATS" src/drivers/nvme.c
+      - name: Show whether the statistics switch is on
+        run: grep -n "define NVME_DEFER_STATS" src/src/drivers/nvme.c || true
       - name: Cap the I/O ring at 8 entries (test only)
         if: ${{ matrix.cap }}
         run: |
@@ -85,9 +156,11 @@ jobs:
           qemu-system-x86_64 --version | head -1
           git -C src log --oneline -1
           sha256sum src/src/drivers/nvme.c
-          NQ_TIMEOUT=${{ matrix.timeout }} nq/.github/nq/suite.sh ${{ matrix.name }} src nq ${{ matrix.reps }}
+          NQ_BIGMB=${{ matrix.bigmb }} NQ_WMB=${{ matrix.wmb }} NQ_IMGMB=${{ matrix.imgmb }} NQ_TIMEOUT=${{ matrix.timeout }} nq/.github/nq/suite.sh ${{ matrix.name }} src nq ${{ matrix.reps }}
       - name: Check results and statistics lines
         shell: bash
+        env:
+          NQ_MIN_ACKS: ${{ matrix.minacks }}
         run: nq/.github/nq/check.sh /tmp/nq ":${{ matrix.expect }}" | cut -c1-260
       - name: Summary
         if: always()
@@ -105,7 +178,7 @@ jobs:
             /tmp/nq/*.stderr
             /tmp/nq/build.log
   interleaved:
-    name: interleaved nq-fix2, nd-simple2 forced, nd-simple2 forced with ring 8
+    name: interleaved nq-fix2, nd-simple3 forced, nd-simple3 forced with ring 8
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -118,11 +191,11 @@ jobs:
           path: s-base
       - uses: actions/checkout@v4
         with:
-          ref: nd-simple2
+          ref: nd-simple3
           path: s-forced
       - uses: actions/checkout@v4
         with:
-          ref: nd-simple2
+          ref: nd-simple3
           path: s-cap
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ovmf bc python3
@@ -131,6 +204,10 @@ jobs:
           for d in s-forced s-cap; do
             sed -i 's/^#define GOOGLE_NVME_VID 0x1AE0/#define GOOGLE_NVME_VID 0x1B36/; s/^#define GOOGLE_NVME_DID 0x001F/#define GOOGLE_NVME_DID 0x0010/' $d/src/drivers/nvme.c
             grep -n "define GOOGLE_NVME_[VD]ID" $d/src/drivers/nvme.c
+          done
+          for d in s-forced s-cap; do
+            sed -i 's|^//#define NVME_DEFER_STATS|#define NVME_DEFER_STATS|' $d/src/drivers/nvme.c
+            grep -n "define NVME_DEFER_STATS" $d/src/drivers/nvme.c
           done
           sed -i '/^        n->ioq_order--;$/a\    if (n->ioq_order > 3) n->ioq_order = 3;' s-cap/src/drivers/nvme.c
           grep -n -A1 "ioq_order > 3" s-cap/src/drivers/nvme.c

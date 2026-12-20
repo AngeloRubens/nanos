@@ -1,8 +1,8 @@
 /* NVMe storage check for a Nanos guest, also usable on the host to make the input file.
  * host:   nvqtest gen PATH SIZE SEED            writes PATH and prints its FNV-1a 64 hash
- * guest:  nvqtest /big.bin HEXHASH
+ * guest:  nvqtest /big.bin HEXHASH [WRITE_MIB]     WRITE_MIB defaults to 16
  *   1. reads /big.bin, compares the FNV-1a 64 hash with HEXHASH       NVQ_READ_OK / NVQ_READ_FAIL
- *   2. if /wdata does not exist: writes 16 MiB of generated data, fsync   NVQ_WRITE_OK
+ *   2. if /wdata does not exist: writes WRITE_MIB MiB of generated data, fsync   NVQ_WRITE_OK
  *      else: reads /wdata back (written by an earlier boot) and compares  NVQ_VERIFY_OK / NVQ_VERIFY_FAIL */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -15,10 +15,11 @@
 #include <sys/stat.h>
 
 #define CHUNK (256 * 1024)
-#define WSIZE (16u * 1024 * 1024)
+#define WSIZE_DEFAULT (16ull * 1024 * 1024)
 #define WSEED 0x9e3779b97f4a7c15ull
 
 static unsigned char buf[CHUNK], ref[CHUNK];
+static uint64_t WSIZE = WSIZE_DEFAULT;
 
 static uint64_t now_us(void)
 {
@@ -97,9 +98,16 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc == 5 && !strcmp(argv[1], "gen"))
         return gen(argv[2], strtoull(argv[3], 0, 0), strtoull(argv[4], 0, 0));
-    if (argc != 3) {
+    if (argc != 3 && argc != 4) {
         printf("NVQ_USAGE\n");
         return 2;
+    }
+    if (argc == 4) {
+        WSIZE = strtoull(argv[3], 0, 0) * 1024 * 1024;
+        if (!WSIZE || WSIZE % CHUNK) {
+            printf("NVQ_USAGE write size\n");
+            return 2;
+        }
     }
     int rc = 0;
     uint64_t t0 = now_us();
@@ -144,7 +152,7 @@ int main(int argc, char **argv)
         }
         t1 = now_us();
         if (!bad)
-            printf("NVQ_VERIFY_OK bytes=%u us=%llu\n", WSIZE, (unsigned long long)(t1 - t0));
+            printf("NVQ_VERIFY_OK bytes=%llu us=%llu\n", (unsigned long long)WSIZE, (unsigned long long)(t1 - t0));
         else {
             printf("NVQ_VERIFY_FAIL first_bad_chunk_offset=%llu size=%lld\n", (unsigned long long)(bad - 1),
                    (long long)st.st_size);
@@ -169,7 +177,7 @@ int main(int argc, char **argv)
         uint64_t t2 = now_us();
         close(fd);
         if (fr == 0)
-            printf("NVQ_WRITE_OK bytes=%u us=%llu fsync_us=%llu\n", WSIZE, (unsigned long long)(t1 - t0),
+            printf("NVQ_WRITE_OK bytes=%llu us=%llu fsync_us=%llu\n", (unsigned long long)WSIZE, (unsigned long long)(t1 - t0),
                    (unsigned long long)(t2 - t1));
         else {
             printf("NVQ_WRITE_FAIL fsync\n");

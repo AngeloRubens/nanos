@@ -4,9 +4,12 @@
 # file name (PREFIX may be empty). EXPECT:
 #   defer    the driver reports "cq-defer on", prints statistics lines, and busy_acks is 0 in every one
 #   nodefer  the driver reports "cq-defer off" and prints no statistics line
+#   quiet    default build with the deferral on: exactly one "cq-defer on" line, no statistics line, no anomaly line
+#   quietoff default build with the deferral off: no "cq-defer" line at all
 #   none     only the functional checks
+# Environment: NQ_MIN_ACKS (with defer and RING): the last statistics line must show at least this many idle_acks.
 # RING (with defer): the ring size reported must be RING, the in-flight bound must have stopped a submission
-# (bound_stops > 0) and max_depth must be RING-1.
+# (bound_stops > 0), deferred_passes must be > 0 and max_depth must be RING-1.
 # Functional checks for every log, by label: -write needs exit 1 and NVQ_WRITE_OK, -verify needs exit 1 and
 # NVQ_VERIFY_OK, -bad-write and -corrupt need exit 5 (the control must fail).
 # Prints one CHECK line per log and CHECKS pass=N fail=M; exit 1 if fail > 0.
@@ -33,6 +36,7 @@ for f in "$out"/*.serial; do
   done
   if [ "$kind" = nvme ]; then
     stats=$(grep -a "NVMe: cq-defer idle_acks" "$f")
+    nstats=$(grep -a -c "NVMe: cq-defer idle_acks" "$f")
     case $expect in
       defer)
         grep -a -q "NVMe: cq-defer on" "$f" || why="no 'cq-defer on' line"
@@ -43,14 +47,25 @@ for f in "$out"/*.serial; do
           echo "$last" | grep -a -q "ring $ring[[:space:]]*\$" || why="$why ring not $ring"
           echo "$last" | grep -a -q "bound_stops [1-9]" || why="$why bound never stopped a submission"
           echo "$last" | grep -a -q "max_depth $((ring - 1)) " || why="$why max_depth not $((ring - 1))"
+          echo "$last" | grep -a -q "deferred_passes [1-9]" || why="$why no deferred pass counted"
+          if [ -n "${NQ_MIN_ACKS:-}" ]; then
+            acks=$(echo "$last" | sed 's/.*idle_acks \([0-9]*\).*/\1/')
+            [ "${acks:-0}" -ge "$NQ_MIN_ACKS" ] || why="$why idle_acks ${acks:-0} below $NQ_MIN_ACKS"
+          fi
         fi ;;
+      quiet)
+        nl=$(grep -a -c "NVMe: cq-defer" "$f")
+        [ "$nl" = 1 ] && grep -a -q "NVMe: cq-defer on (ring" "$f" || why="cq-defer lines: $nl (want exactly one 'on' line)" ;;
+      quietoff)
+        nl=$(grep -a -c "NVMe: cq-defer" "$f")
+        [ "$nl" = 0 ] || why="cq-defer lines: $nl (want none)" ;;
       nodefer)
         grep -a -q "NVMe: cq-defer off" "$f" || why="no 'cq-defer off' line"
         [ -z "$stats" ] || why="$why statistics line present" ;;
     esac
   fi
   if [ -z "$why" ]; then pass=$((pass+1)); res=PASS; else fail=$((fail+1)); res="FAIL ($why)"; fi
-  echo "CHECK $b expect=$expect${ring:+:$ring} $res $(grep -a 'NVMe: cq-defer idle_acks' "$f" | tail -1 | sed 's/^NVMe: //')"
+  echo "CHECK $b expect=$expect${ring:+:$ring} statlines=${nstats:-0} $res $(grep -a 'NVMe: cq-defer idle_acks' "$f" | tail -1 | sed 's/^NVMe: //')"
 done
 echo "CHECKS pass=$pass fail=$fail"
 [ $fail -eq 0 ] && [ $pass -gt 0 ]

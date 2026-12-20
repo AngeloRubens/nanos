@@ -1,11 +1,13 @@
 #!/bin/bash
 # usage: suite.sh VARIANT SRCDIR NQDIR REPEATS
 # Builds images with the NVMe check program and boots each twice per repeat (write boot, verify boot).
+# Environment: NQ_BIGMB size of /big.bin in MiB (default 8), NQ_WMB MiB written by the program (default: its own, 16),
+# NQ_IMGMB image size in MiB (default 256), NQ_TIMEOUT per boot in seconds (default 120).
 set -u
 variant=$1; src=$(realpath "$2"); nq=$(realpath "$3"); reps=$4
 out=/tmp/nq; mkdir -p $out
 cd "$nq/.github/nq" && gcc -O2 -o $out/gen nvqtest.c && gcc -O2 -static -o $out/nvqtest nvqtest.c || exit 1
-$out/gen gen $out/big.bin 8388608 1 > $out/big.hash || exit 1
+$out/gen gen $out/big.bin $(( ${NQ_BIGMB:-8} * 1048576 )) 1 > $out/big.hash || exit 1
 hash=$(cat $out/big.hash)
 echo "big.bin fnv=$hash"
 cat > $out/nvq.manifest <<EOM
@@ -15,7 +17,7 @@ cat > $out/nvq.manifest <<EOM
         big.bin:(contents:(host:$out/big.bin))
     )
     program:/nvqtest
-    arguments:[nvqtest /big.bin $hash]
+    arguments:[nvqtest /big.bin $hash${NQ_WMB:+ $NQ_WMB}]
 )
 EOM
 sed "s/$hash/0000000000000000/" $out/nvq.manifest > $out/nvq-bad.manifest
@@ -25,7 +27,7 @@ mk=output/tools/bin/mkfs; kimg=output/platform/pc/bin/kernel.img
 ls -l $mk $kimg output/platform/pc/boot/ | head -20
 mkimg() { # manifest, fw, path
   local u=""; [ "$2" = uefi ] && u="-u output/platform/pc/boot/bootx64.efi"
-  $mk -b output/platform/pc/boot/boot.img $u -k $kimg -t "(debug_exit:t)" -s 256M $3 < $1
+  $mk -b output/platform/pc/boot/boot.img $u -k $kimg -t "(debug_exit:t)" -s ${NQ_IMGMB:-256}M $3 < $1
 }
 mkimg $out/nvq.manifest uefi $out/uefi.pristine
 mkimg $out/nvq.manifest bios $out/bios.pristine
