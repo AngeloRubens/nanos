@@ -123,7 +123,7 @@
  * of two events that must not happen: an acknowledgement written with commands
  * in flight, and a completion seen with nothing in flight. The counters are
  * kept either way. */
-//#define NVME_DEFER_STATS
+#define NVME_DEFER_STATS
 #define NVME_DEFER_LOG_EVERY    128
 
 //#define NVME_DEBUG
