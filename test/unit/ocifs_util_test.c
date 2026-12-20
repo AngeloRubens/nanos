@@ -206,12 +206,13 @@ static boolean ocifs_list_test(heap h)
                   "\"prefixes\": [\"a/d/\"], \"nextStartWith\": \"a/d/\"}";
     tuple list = ocifs_test_list(h, json, sizeof(json) - 1);
     ocifs_test_assert(list);
-    tuple objs = get_tuple(list, sym(objects));
-    ocifs_test_assert(objs);
-    string n1 = get_string(get(objs, integer_key(1)), sym(name));
+    vector objs = get(list, sym(objects));
+    ocifs_test_assert(objs && is_vector(objs) && vector_length(objs) == 2);
+    string n1 = get_string(vector_get(objs, 1), sym(name));
     ocifs_test_assert(n1 && ocifs_test_str(n1, "a/c"));
-    ocifs_test_assert(!get(objs, integer_key(2)));
-    string p0 = get(get_tuple(list, sym(prefixes)), integer_key(0));
+    vector prefixes = get(list, sym(prefixes));
+    ocifs_test_assert(prefixes && is_vector(prefixes) && vector_length(prefixes) == 1);
+    string p0 = vector_get(prefixes, 0);
     ocifs_test_assert(p0 && ocifs_test_str(p0, "a/d/"));
     string next = ocifs_list_next(list);
     ocifs_test_assert(next && ocifs_test_str(next, "a/d/"));
@@ -225,7 +226,8 @@ static boolean ocifs_list_last_page_test(heap h)
     tuple list = ocifs_test_list(h, json, sizeof(json) - 1);
     ocifs_test_assert(list);
     ocifs_test_assert(!ocifs_list_next(list));
-    ocifs_test_assert(!get(get_tuple(list, sym(prefixes)), integer_key(0)));
+    vector prefixes = get(list, sym(prefixes));
+    ocifs_test_assert(prefixes && is_vector(prefixes) && !vector_length(prefixes));
     destruct_value(list, true);
     return true;
 }
@@ -236,10 +238,11 @@ static boolean ocifs_list_escape_test(heap h)
                   "{\"name\": \"a\\\\b\"}], \"prefixes\": []}";
     tuple list = ocifs_test_list(h, json, sizeof(json) - 1);
     ocifs_test_assert(list);
-    tuple objs = get_tuple(list, sym(objects));
-    string n0 = get_string(get(objs, integer_key(0)), sym(name));
+    vector objs = get(list, sym(objects));
+    ocifs_test_assert(objs && is_vector(objs));
+    string n0 = get_string(vector_get(objs, 0), sym(name));
     ocifs_test_assert(n0 && ocifs_test_str(n0, "say \"hi\".txt"));
-    string n1 = get_string(get(objs, integer_key(1)), sym(name));
+    string n1 = get_string(vector_get(objs, 1), sym(name));
     ocifs_test_assert(n1 && ocifs_test_str(n1, "a\\b"));
     destruct_value(list, true);
     return true;
