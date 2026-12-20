@@ -9,12 +9,12 @@
 #   none     only the functional checks
 # Environment: NQ_MIN_ACKS (with defer and RING): the last statistics line must show at least this many idle_acks.
 # RING (with defer): the ring size reported must be RING, the in-flight bound must have stopped a submission
-# (bound_stops > 0), deferred_passes must be > 0 and max_depth must be RING-1.
+# (bound_stops > 0) and max_depth must be RING-1; the sum of deferred_passes over the logs of the leg must be > 0.
 # Functional checks for every log, by label: -write needs exit 1 and NVQ_WRITE_OK, -verify needs exit 1 and
 # NVQ_VERIFY_OK, -bad-write and -corrupt need exit 5 (the control must fail).
 # Prints one CHECK line per log and CHECKS pass=N fail=M; exit 1 if fail > 0.
 out=$1; shift
-pass=0; fail=0
+pass=0; fail=0; dptotal=0
 for f in "$out"/*.serial; do
   [ -e "$f" ] || continue
   b=$(basename "$f" .serial)
@@ -48,7 +48,8 @@ for f in "$out"/*.serial; do
           echo "$last" | grep -a -q "ring $ring[[:space:]]*\$" || why="$why ring not $ring"
           echo "$last" | grep -a -q "bound_stops [1-9]" || why="$why bound never stopped a submission"
           echo "$last" | grep -a -q "max_depth $((ring - 1)) " || why="$why max_depth not $((ring - 1))"
-          echo "$last" | grep -a -q "deferred_passes [1-9]" || why="$why no deferred pass counted"
+          dp=$(echo "$last" | grep -a -o "deferred_passes [0-9]*" | grep -o "[0-9]*")
+          dptotal=$((dptotal + ${dp:-0}))
           if [ -n "${NQ_MIN_ACKS:-}" ]; then
             acks=$(echo "$last" | sed 's/.*idle_acks \([0-9]*\).*/\1/')
             [ "${acks:-0}" -ge "$NQ_MIN_ACKS" ] || why="$why idle_acks ${acks:-0} below $NQ_MIN_ACKS"
@@ -68,5 +69,10 @@ for f in "$out"/*.serial; do
   if [ -z "$why" ]; then pass=$((pass+1)); res=PASS; else fail=$((fail+1)); res="FAIL ($why)"; fi
   echo "CHECK $b expect=$expect${ring:+:$ring} statlines=${nstats:-0} $res $(grep -a 'NVMe: cq-defer idle_acks' "$f" | tail -1 | sed 's/^NVMe: //')"
 done
+# deferred_passes (passes that ended with entries still unacknowledged) can be 0 in a single quick read-only boot
+# (seen in QEMU), so it is required over all NVMe boots of a leg with a ring spec, not per boot.
+if [ "$dptotal" != 0 ] || ! echo "$*" | grep -q ":defer:[0-9]"; then :; else
+  echo "CHECK deferred_passes total over the leg is 0 FAIL"; fail=$((fail+1)); fi
+echo "DEFERRED_PASSES total=$dptotal"
 echo "CHECKS pass=$pass fail=$fail"
 [ $fail -eq 0 ] && [ $pass -gt 0 ]
