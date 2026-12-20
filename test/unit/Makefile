@@ -18,6 +18,7 @@ PROGRAMS= \
 	oci_md_test \
 	oci_mon_body_test \
 	oci_sign_test \
+	ocifs_util_test \
 	pageheap_test \
 	parser_test \
 	pqueue_test \
@@ -94,6 +95,12 @@ SRCS-oci_mon_body_test= \
 SRCS-oci_sign_test= \
 	$(CURDIR)/oci_sign_test.c \
 	$(ROOTDIR)/klib/oci_sign.c \
+	$(RUNTIME)\
+	$(SRCDIR)/unix_process/unix_process_runtime.c
+
+SRCS-ocifs_util_test= \
+	$(CURDIR)/ocifs_util_test.c \
+	$(ROOTDIR)/klib/ocifs_util.c \
 	$(RUNTIME)\
 	$(SRCDIR)/unix_process/unix_process_runtime.c
 

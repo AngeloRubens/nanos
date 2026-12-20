@@ -1,0 +1,292 @@
+#include <runtime.h>
+#include <string.h>
+
+#include "../test_utils.h"
+#include "../../klib/ocifs_util.h"
+
+#define ocifs_test_assert(expr) do {                                        \
+    if (!(expr)) {                                                          \
+        msg_err("%s: %s -- failed at line %d", func_ss, #expr, __LINE__);   \
+        return false;                                                       \
+    }                                                                       \
+} while (0)
+
+#define OCIFS_TEST_BUF  4096
+
+static boolean ocifs_test_str(buffer b, const char *s)
+{
+    return buffer_length(b) == strlen(s) && !memcmp(buffer_ref(b, 0), s, strlen(s));
+}
+
+static boolean ocifs_test_enc(heap h, sstring src, boolean slash, const char *expect)
+{
+    char out[OCIFS_TEST_BUF];
+    struct buffer b;
+    init_buffer(&b, sizeof(out), true, 0, out);
+    return ocifs_uri_encode(&b, src, slash) && ocifs_test_str(&b, expect);
+}
+
+static boolean ocifs_encode_test(heap h)
+{
+    ocifs_test_assert(ocifs_test_enc(h, ss("a b"), true, "a%20b"));
+    ocifs_test_assert(ocifs_test_enc(h, ss("a+b%c"), true, "a%2Bb%25c"));
+    ocifs_test_assert(ocifs_test_enc(h, ss("\xc3\xa9t\xe2\x82\xac"), true,
+                                     "%C3%A9t%E2%82%AC"));
+    ocifs_test_assert(ocifs_test_enc(h, ss("a-z_A.9~"), true, "a-z_A.9~"));
+    ocifs_test_assert(ocifs_test_enc(h, ss("a?b#c&d=e\n"), true, "a%3Fb%23c%26d%3De%0A"));
+    return true;
+}
+
+static boolean ocifs_slash_test(heap h)
+{
+    ocifs_test_assert(ocifs_test_enc(h, ss("dir/sub/obj.txt"), true, "dir/sub/obj.txt"));
+    ocifs_test_assert(ocifs_test_enc(h, ss("dir/sub/obj.txt"), false,
+                                     "dir%2Fsub%2Fobj.txt"));
+    ocifs_test_assert(ocifs_test_enc(h, ss("dir/"), true, "dir/"));
+    return true;
+}
+
+static boolean ocifs_dot_test(heap h)
+{
+    ocifs_test_assert(ocifs_test_enc(h, ss("."), true, "%2E"));
+    ocifs_test_assert(ocifs_test_enc(h, ss(".."), true, "%2E%2E"));
+    ocifs_test_assert(ocifs_test_enc(h, ss("a/../b"), true, "a/%2E%2E/b"));
+    ocifs_test_assert(ocifs_test_enc(h, ss("a/./b"), true, "a/%2E/b"));
+    ocifs_test_assert(ocifs_test_enc(h, ss("a/."), true, "a/%2E"));
+    ocifs_test_assert(ocifs_test_enc(h, ss("..."), true, "..."));
+    ocifs_test_assert(ocifs_test_enc(h, ss(".a"), true, ".a"));
+    ocifs_test_assert(ocifs_test_enc(h, ss("a/..b/c"), true, "a/..b/c"));
+    ocifs_test_assert(ocifs_test_enc(h, ss("."), false, "."));
+    return true;
+}
+
+static boolean ocifs_overflow_test(heap h)
+{
+    static char src[2000];
+    char out[OCIFS_TEST_BUF];
+    struct buffer b;
+    memset(src, '%', sizeof(src));
+    init_buffer(&b, sizeof(out), true, 0, out);
+    ocifs_test_assert(!ocifs_uri_encode(&b, isstring(src, sizeof(src)), true));
+    return true;
+}
+
+static boolean ocifs_test_query(heap h, sstring prefix, sstring start, const char *expect)
+{
+    char out[OCIFS_TEST_BUF];
+    struct buffer b;
+    init_buffer(&b, sizeof(out), true, 0, out);
+    return ocifs_list_query(&b, prefix, start) && ocifs_test_str(&b, expect);
+}
+
+static boolean ocifs_query_test(heap h)
+{
+    ocifs_test_assert(ocifs_test_query(h, ss("dir/a b/"), sstring_null(),
+                                       "?prefix=dir%2Fa%20b%2F&delimiter=/&limit=1000"
+                                       "&fields=name"));
+    ocifs_test_assert(ocifs_test_query(h, sstring_empty(), ss("x+y/z"),
+                                       "?prefix=&delimiter=/&limit=1000&fields=name"
+                                       "&start=x%2By%2Fz"));
+    return true;
+}
+
+static boolean ocifs_test_rename(heap h, sstring src, sstring dst, const char *expect)
+{
+    char out[OCIFS_TEST_BUF];
+    struct buffer b;
+    init_buffer(&b, sizeof(out), true, 0, out);
+    return ocifs_rename_body(&b, src, dst) && ocifs_test_str(&b, expect);
+}
+
+static boolean ocifs_rename_test(heap h)
+{
+    ocifs_test_assert(ocifs_test_rename(h, ss("a\"b"), ss("c\\d"),
+                                        "{\"sourceName\": \"a\\\"b\", "
+                                        "\"newName\": \"c\\\\d\"}"));
+    ocifs_test_assert(ocifs_test_rename(h, ss("x\ny"), ss("plain/name"),
+                                        "{\"sourceName\": \"x\\u000Ay\", "
+                                        "\"newName\": \"plain/name\"}"));
+    return true;
+}
+
+static boolean ocifs_test_ns(heap h, char *body, bytes len, sstring *ns)
+{
+    struct buffer b;
+    init_buffer(&b, len, true, 0, body);
+    b.end = len;
+    return ocifs_namespace_parse(&b, ns);
+}
+
+static boolean ocifs_namespace_test(heap h)
+{
+    char ok1[] = "\"abc123\"\n";
+    char ok2[] = " \"my_ns-2\" ";
+    char bad_quotes[] = "abc";
+    char empty[] = "\"\"";
+    char bad_char[] = "\"a/b\"";
+    char escaped[] = "\"a\\\"b\"";
+    char long_ns[OCIFS_NS_MAX + 3];
+    sstring ns;
+    ocifs_test_assert(ocifs_test_ns(h, ok1, sizeof(ok1) - 1, &ns));
+    ocifs_test_assert(ns.len == 6 && !memcmp(ns.ptr, "abc123", 6));
+    ocifs_test_assert(ocifs_test_ns(h, ok2, sizeof(ok2) - 1, &ns));
+    ocifs_test_assert(ns.len == 7 && !memcmp(ns.ptr, "my_ns-2", 7));
+    ocifs_test_assert(!ocifs_test_ns(h, bad_quotes, sizeof(bad_quotes) - 1, &ns));
+    ocifs_test_assert(!ocifs_test_ns(h, empty, sizeof(empty) - 1, &ns));
+    ocifs_test_assert(!ocifs_test_ns(h, bad_char, sizeof(bad_char) - 1, &ns));
+    ocifs_test_assert(!ocifs_test_ns(h, escaped, sizeof(escaped) - 1, &ns));
+    long_ns[0] = '"';
+    memset(long_ns + 1, 'a', OCIFS_NS_MAX + 1);
+    long_ns[OCIFS_NS_MAX + 2] = '"';
+    ocifs_test_assert(!ocifs_test_ns(h, long_ns, sizeof(long_ns), &ns));
+    return true;
+}
+
+static boolean ocifs_test_len(heap h, char *s, bytes len, u64 *v)
+{
+    struct buffer b;
+    init_buffer(&b, len, true, 0, s);
+    b.end = len;
+    return ocifs_length_parse(&b, v);
+}
+
+static boolean ocifs_length_test(heap h)
+{
+    char num[] = "1234";
+    char bad[] = "12x";
+    char huge[] = "99999999999999999999";
+    u64 v = 0;
+    ocifs_test_assert(ocifs_test_len(h, num, sizeof(num) - 1, &v) && v == 1234);
+    ocifs_test_assert(!ocifs_test_len(h, bad, sizeof(bad) - 1, &v));
+    ocifs_test_assert(!ocifs_test_len(h, huge, sizeof(huge) - 1, &v));
+    ocifs_test_assert(!ocifs_test_len(h, num, 0, &v));
+    return true;
+}
+
+static boolean ocifs_test_lm(heap h, char *s, bytes len, timestamp *ts)
+{
+    struct buffer b;
+    init_buffer(&b, len, true, 0, s);
+    b.end = len;
+    return ocifs_last_modified_parse(&b, ts);
+}
+
+static boolean ocifs_last_modified_test(heap h)
+{
+    char rfc[] = "Sat, 25 Jul 2026 09:15:30 GMT";
+    char epoch[] = "Thu, 01 Jan 1970 00:00:00 GMT";
+    char leap[] = "Tue, 29 Feb 2000 23:59:59 GMT";
+    char bad_month[] = "Sat, 25 Foo 2026 09:15:30 GMT";
+    char bad_digit[] = "Sat, 2x Jul 2026 09:15:30 GMT";
+    char short_s[] = "Sat, 25 Jul 2026 09:15:3 GMT";
+    timestamp ts = 0;
+    ocifs_test_assert(ocifs_test_lm(h, rfc, sizeof(rfc) - 1, &ts));
+    ocifs_test_assert(ts == seconds(1784970930));
+    ocifs_test_assert(ocifs_test_lm(h, epoch, sizeof(epoch) - 1, &ts));
+    ocifs_test_assert(ts == 0);
+    ocifs_test_assert(ocifs_test_lm(h, leap, sizeof(leap) - 1, &ts));
+    ocifs_test_assert(ts == seconds(951868799));
+    ocifs_test_assert(!ocifs_test_lm(h, bad_month, sizeof(bad_month) - 1, &ts));
+    ocifs_test_assert(!ocifs_test_lm(h, bad_digit, sizeof(bad_digit) - 1, &ts));
+    ocifs_test_assert(!ocifs_test_lm(h, short_s, sizeof(short_s) - 1, &ts));
+    return true;
+}
+
+static tuple ocifs_test_list(heap h, char *json, bytes len)
+{
+    struct buffer b;
+    init_buffer(&b, len, true, 0, json);
+    b.end = len;
+    return ocifs_list_parse(h, &b);
+}
+
+static boolean ocifs_list_test(heap h)
+{
+    char json[] = "{\"objects\": [{\"name\": \"a/b\"}, {\"name\": \"a/c\"}], "
+                  "\"prefixes\": [\"a/d/\"], \"nextStartWith\": \"a/d/\"}";
+    tuple list = ocifs_test_list(h, json, sizeof(json) - 1);
+    ocifs_test_assert(list);
+    tuple objs = get_tuple(list, sym(objects));
+    ocifs_test_assert(objs);
+    string n1 = get_string(get(objs, integer_key(1)), sym(name));
+    ocifs_test_assert(n1 && ocifs_test_str(n1, "a/c"));
+    ocifs_test_assert(!get(objs, integer_key(2)));
+    string p0 = get(get_tuple(list, sym(prefixes)), integer_key(0));
+    ocifs_test_assert(p0 && ocifs_test_str(p0, "a/d/"));
+    string next = ocifs_list_next(list);
+    ocifs_test_assert(next && ocifs_test_str(next, "a/d/"));
+    destruct_value(list, true);
+    return true;
+}
+
+static boolean ocifs_list_last_page_test(heap h)
+{
+    char json[] = "{\"objects\": [{\"name\": \"x\"}], \"prefixes\": []}";
+    tuple list = ocifs_test_list(h, json, sizeof(json) - 1);
+    ocifs_test_assert(list);
+    ocifs_test_assert(!ocifs_list_next(list));
+    ocifs_test_assert(!get(get_tuple(list, sym(prefixes)), integer_key(0)));
+    destruct_value(list, true);
+    return true;
+}
+
+static boolean ocifs_list_escape_test(heap h)
+{
+    char json[] = "{\"objects\": [{\"name\": \"say \\\"hi\\\".txt\"}, "
+                  "{\"name\": \"a\\\\b\"}], \"prefixes\": []}";
+    tuple list = ocifs_test_list(h, json, sizeof(json) - 1);
+    ocifs_test_assert(list);
+    tuple objs = get_tuple(list, sym(objects));
+    string n0 = get_string(get(objs, integer_key(0)), sym(name));
+    ocifs_test_assert(n0 && ocifs_test_str(n0, "say \"hi\".txt"));
+    string n1 = get_string(get(objs, integer_key(1)), sym(name));
+    ocifs_test_assert(n1 && ocifs_test_str(n1, "a\\b"));
+    destruct_value(list, true);
+    return true;
+}
+
+static boolean ocifs_list_malformed_test(heap h)
+{
+    char truncated[] = "{\"objects\": [{\"name\": \"x\"";
+    char bad_sep[] = "{\"objects\" [], \"prefixes\": []}";
+    ocifs_test_assert(!ocifs_test_list(h, truncated, sizeof(truncated) - 1));
+    ocifs_test_assert(!ocifs_test_list(h, bad_sep, sizeof(bad_sep) - 1));
+    return true;
+}
+
+typedef boolean (*test_func)(heap h);
+
+test_func TESTS[] = {
+    ocifs_encode_test,
+    ocifs_slash_test,
+    ocifs_dot_test,
+    ocifs_overflow_test,
+    ocifs_query_test,
+    ocifs_rename_test,
+    ocifs_namespace_test,
+    ocifs_length_test,
+    ocifs_last_modified_test,
+    ocifs_list_test,
+    ocifs_list_last_page_test,
+    ocifs_list_escape_test,
+    ocifs_list_malformed_test,
+
+    NULL
+};
+
+int main(int argc, char **argv)
+{
+    heap h = init_process_runtime();
+
+    boolean failure = false;
+
+    for (int i = 0; TESTS[i]; ++i) {
+        failure |= !TESTS[i](h);
+    }
+
+    if (failure) {
+        msg_err("OCI Object Storage filesystem util test failed");
+        exit(EXIT_FAILURE);
+    }
+    exit(EXIT_SUCCESS);
+}
