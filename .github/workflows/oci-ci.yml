@@ -13,6 +13,10 @@ jobs:
       uses: actions/checkout@v4
     - name: Install tools
       run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc gcc-aarch64-linux-gnu ent
+    - name: Pin LWIP dependency
+      run: |
+        git -C vendor/lwip fetch --depth 1 origin refs/heads/STABLE-2_1_x
+        git -C vendor/lwip checkout --detach FETCH_HEAD
     - name: x86 build
       run: make -j`nproc` kernel PLATFORM=pc
     - name: ARM build
