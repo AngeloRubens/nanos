@@ -21,8 +21,9 @@ jobs:
     - name: ARM build
       run: make -j`nproc` kernel PLATFORM=virt
     - name: Build ARM64 UEFI image
+      id: build_image
       run: |
-        sed -i 's#/lib/aarch64-linux-gnu/#/usr/aarch64-linux-gnu/lib/#g; s#/lib/ld-linux-aarch64.so.1#/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1#g' test/runtime/webg.manifest
+        sed -i 's#/lib/aarch64-linux-gnu/#/usr/aarch64-linux-gnu/lib/#g; s#/lib/ld-linux-aarch64.so.1#/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1#g' platform/virt/test-libs
         make -j`nproc` image PLATFORM=virt TARGET=webg ENABLE_UEFI=1 IMAGE=output/nanos-oci-arm64.img
     - name: Package ARM64 boot files
       run: |
@@ -31,7 +32,7 @@ jobs:
         cp output/platform/virt/boot/bootaa64.efi output/oci-arm64/
         cp output/platform/virt/bin/kernel.elf output/oci-arm64/
         cp output/platform/virt/bin/kernel.img output/oci-arm64/
-        cp output/platform/virt/bin/oci* output/oci-arm64/klibs/
+        bash -O extglob -c 'cp output/platform/virt/bin/!(test|*.dbg|kernel.*) output/oci-arm64/klibs/'
         sha256sum output/oci-arm64/nanos-oci-arm64.img output/oci-arm64/bootaa64.efi output/oci-arm64/kernel.elf output/oci-arm64/kernel.img > output/oci-arm64/SHA256SUMS
         test -s output/oci-arm64/nanos-oci-arm64.img
         sha256sum -c output/oci-arm64/SHA256SUMS
@@ -40,3 +41,15 @@ jobs:
       with:
         name: nanos-oci-arm64-image
         path: output/oci-arm64/
+        if-no-files-found: error
+    - name: Upload ARM64 build parts on image failure
+      if: always() && steps.build_image.outcome != 'success'
+      uses: actions/upload-artifact@v4
+      with:
+        name: nanos-oci-arm64-build-parts
+        path: |
+          output/platform/virt/boot/bootaa64.efi
+          output/platform/virt/bin/kernel.elf
+          output/platform/virt/bin/kernel.img
+          output/platform/virt/bin/oci*
+        if-no-files-found: warn
