@@ -175,10 +175,12 @@ frame_return:
         ret
 
 .globl context_suspend
+.type context_suspend, %function
 context_suspend:
         frame_save 1 0
         ldr     x0, [x18]
         b context_suspend_finish
+.size context_suspend, .-context_suspend
 
 .globl sysreg_get_id_aa64zfr0
 sysreg_get_id_aa64zfr0:

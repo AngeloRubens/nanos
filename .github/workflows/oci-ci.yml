@@ -20,6 +20,8 @@ jobs:
         touch vendor/lwip/.vendored
     - name: ARM build
       run: make -j`nproc` kernel PLATFORM=virt
+    - name: Check ARM klib symbol metadata
+      run: readelf --wide -s output/platform/virt/bin/kernel.img | awk '$8 == "context_suspend" && $4 == "FUNC" && $3 > 0 { ok=1 } END { if (!ok) { print "context_suspend missing FUNC type or nonzero size"; exit 1 } }'
     - name: Build ARM64 UEFI image
       id: build_image
       run: |
