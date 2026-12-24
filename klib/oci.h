@@ -32,4 +32,7 @@ sstring oci_instance_id_get(void);
 sstring oci_availability_domain_get(void);
 sstring oci_hostname_get(void);
 
+boolean oci_mon_init(void);
+void oci_mon_start(void);
+
 #endif
