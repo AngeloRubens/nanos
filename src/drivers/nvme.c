@@ -364,7 +364,7 @@ static void nvme_service_pending(nvme n, boolean allocate)
     boolean new_reqs = false;
     list l;
     while ((l = list_get_next(&n->pending_reqs))) {
-        if (n->defer_cq_head && (n->io_inflight + n->io_unacked >= MASK(n->ioq_order))) {
+        if (n->defer_cq_head && (n->io_inflight + n->io_unacked > MASK(n->ioq_order))) {
             /* see nvme_io_irq: completions are owed, or acknowledged when the last one is seen */
             if (!n->io_bound_hit) {
                 n->io_bound_hit = true;
