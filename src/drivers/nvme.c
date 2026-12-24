@@ -757,6 +757,8 @@ static boolean nvme_create_iocq(nvme n, storage_attach a)
     if (pci_setup_msix(n->d, NVME_IOQ_MSIX, init_closure_func(&n->io_irq, thunk, nvme_io_irq),
                        ss("nvme I/O")) == INVALID_PHYSICAL) {
         msg_err("%s: failed to allocate MSI-X vector", func_ss);
+        deallocate_closure(n->ac_handler);
+        nvme_deinit_cq(n, &n->iocq);
         return false;
     }
     struct nvme_sqe *cmd = nvme_get_sqe(&n->asq);
@@ -783,6 +785,19 @@ closure_func_basic(thunk, void, nvme_admin_irq)
     }
 }
 
+/* Clear CC.EN and wait for the controller to report not ready. */
+static boolean nvme_disable_ctrl(nvme n)
+{
+    pci_bar_write_4(&n->bar, NVME_CC, 0);
+    int retries = 0;
+    while (pci_bar_read_4(&n->bar, NVME_CSTS) & NVME_CSTS_RDY) {
+        if (retries++ > 8)
+            return false;
+        kernel_delay(milliseconds(1 << retries));
+    }
+    return true;
+}
+
 closure_function(3, 1, boolean, nvme_probe,
                  heap, general, storage_attach, a, heap, contiguous,
                  pci_dev d)
@@ -790,6 +805,7 @@ closure_function(3, 1, boolean, nvme_probe,
     if ((pci_get_class(d) != PCIC_STORAGE) || (pci_get_subclass(d) != PCIS_STORAGE_NVM) ||
             (pci_get_prog_if(d) != PCIPI_STORAGE_NVME))
         return false;
+    int retries;
     heap general = bound(general);
     nvme n = allocate(general, sizeof(*n));
     if (n == INVALID_ADDRESS)
@@ -804,17 +820,9 @@ closure_function(3, 1, boolean, nvme_probe,
     pci_enable_io_and_memory(d);
 
     /* reset controller */
-    pci_bar_write_4(&n->bar, NVME_CC, 0);
-    int retries = 0;
-    while (1) {
-        if (!(pci_bar_read_4(&n->bar, NVME_CSTS) & NVME_CSTS_RDY))
-            break;
-        if (retries++ <= 8) {
-            kernel_delay(milliseconds(1 << retries));
-        } else {
-            msg_err("%s: failed to reset controller", func_ss);
-            goto deinit_acq;
-        }
+    if (!nvme_disable_ctrl(n)) {
+        msg_err("%s: failed to reset controller", func_ss);
+        goto deinit_acq;
     }
 
     n->vs = pci_bar_read_4(&n->bar, NVME_VS);
@@ -835,6 +843,16 @@ closure_function(3, 1, boolean, nvme_probe,
                     NVME_AQA_ASQS(U64_FROM_BIT(NVME_ASQ_ORDER)));
     pci_bar_write_8(&n->bar, NVME_ASQ, physical_from_virtual(n->asq.ring));
     pci_bar_write_8(&n->bar, NVME_ACQ, physical_from_virtual(n->acq.ring));
+
+    /* MSI-X must be enabled before the controller is: QEMU's NVMe model only
+     * claims the admin CQ vector at CC.EN if MSI-X is already enabled, and
+     * silently drops interrupts for a vector that was never claimed. Enabling
+     * it later leaves every admin completion without an interrupt. */
+    n->d = d;
+    if (!pci_enable_msix(d)) {
+        msg_err("%s: MSI-X not supported", func_ss);
+        goto free_cmds;
+    }
     pci_bar_write_4(&n->bar, NVME_CC, NVME_CC_IOCQES(find_order(sizeof(struct nvme_cqe)))
                     | NVME_CC_IOSQES(find_order(sizeof(struct nvme_sqe))) | NVME_CC_EN);
     retries = 0;
@@ -845,15 +863,13 @@ closure_function(3, 1, boolean, nvme_probe,
             kernel_delay(milliseconds(1 << retries));
         } else {
             msg_err("%s: failed to enable controller", func_ss);
-            goto free_cmds;
+            goto disable_ctrl;
         }
     }
-    n->d = d;
-    pci_enable_msix(d);
     if (pci_setup_msix(d, NVME_AQ_MSIX, init_closure_func(&n->admin_irq, thunk, nvme_admin_irq),
                        ss("nvme admin")) == INVALID_PHYSICAL) {
         msg_err("%s: failed to allocate MSI-X vector", func_ss);
-        goto free_cmds;
+        goto disable_ctrl;
     }
     n->attach_id = -1;
     list_init(&n->pending_reqs);
@@ -866,6 +882,15 @@ closure_function(3, 1, boolean, nvme_probe,
         d->driver_data = n;
         return true;
     }
+    pci_teardown_msix(d, NVME_AQ_MSIX);
+  disable_ctrl:
+    /* The controller may DMA into the admin rings until it is disabled. If it
+     * does not stop, leak everything it can still reach. */
+    if (!nvme_disable_ctrl(n)) {
+        msg_err("%s: failed to disable controller", func_ss);
+        return false;
+    }
+    pci_disable_msix(d);
   free_cmds:
     deallocate_vector(n->cmds);
   deinit_acq:
