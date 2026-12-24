@@ -17,6 +17,17 @@ static boolean oci_md_copy(string src, struct oci_str *dst, sstring field)
     return true;
 }
 
+/* The region names are used to build host names. */
+static boolean oci_md_region_valid(struct oci_str *s)
+{
+    for (bytes i = 0; i < s->len; i++) {
+        char c = s->data[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
+            return false;
+    }
+    return true;
+}
+
 static boolean oci_md_extract(tuple obj, struct oci_md *md)
 {
     if (!get_string(obj, sym_this("id")))
@@ -29,7 +40,8 @@ static boolean oci_md_extract(tuple obj, struct oci_md *md)
            oci_md_copy(get_string(obj, sym_this("id")), &md->id, ss("id")) &&
            oci_md_copy(get_string(obj, sym_this("availabilityDomain")),
                        &md->availability_domain, ss("availabilityDomain")) &&
-           oci_md_copy(get_string(obj, sym_this("hostname")), &md->hostname, ss("hostname"));
+           oci_md_copy(get_string(obj, sym_this("hostname")), &md->hostname, ss("hostname")) &&
+           oci_md_region_valid(&md->region) && oci_md_region_valid(&md->canonical_region);
 }
 
 closure_function(1, 1, void, oci_md_parsed,
