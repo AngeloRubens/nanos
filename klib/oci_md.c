@@ -17,10 +17,28 @@ static boolean oci_md_copy(string src, struct oci_str *dst, sstring field)
     return true;
 }
 
+static boolean oci_md_extract_fields(tuple obj, struct oci_md *md);
+
+static boolean oci_md_region_valid(struct oci_str *s)
+{
+    for (bytes i = 0; i < s->len; i++) {
+        char c = s->data[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
+            return false;
+    }
+    return true;
+}
+
 static boolean oci_md_extract(tuple obj, struct oci_md *md)
 {
     if (!get_string(obj, sym_this("id")))
         return false;
+    return oci_md_extract_fields(obj, md) && oci_md_region_valid(&md->region) &&
+           oci_md_region_valid(&md->canonical_region);
+}
+
+static boolean oci_md_extract_fields(tuple obj, struct oci_md *md)
+{
     return oci_md_copy(get_string(obj, sym_this("region")), &md->region, ss("region")) &&
            oci_md_copy(get_string(obj, sym_this("canonicalRegionName")), &md->canonical_region,
                        ss("canonicalRegionName")) &&
