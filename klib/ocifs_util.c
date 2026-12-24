@@ -171,8 +171,8 @@ boolean ocifs_last_modified_parse(buffer b, timestamp *ts)
         return false;
     while (month < 12 && runtime_memcmp(p + 8, ocifs_months + 3 * month, 3))
         month++;
-    if (month == 12 || year < 1970 || day < 1 || day > 31 || hour > 23 || min > 59 ||
-        sec > 60)
+    if (month == 12 || year < 1970 || day < 1 || day > ocifs_month_days(month, year) ||
+        hour > 23 || min > 59 || sec > 60)
         return false;
     u64 days = 0;
     for (u64 y = 1970; y < year; y++)
