@@ -23,6 +23,7 @@
 #define OCI_AUTH_MAX_REFRESH    3600
 #define OCI_AUTH_RETRY_START    seconds(1)
 #define OCI_AUTH_RETRY_CAP      seconds(300)
+#define OCI_AUTH_FIRST_CAP      seconds(60)
 #define OCI_AUTH_PEM_COUNT      3
 #define OCI_AUTH_STEP_FEDERATE  OCI_AUTH_PEM_COUNT
 #define OCI_AUTH_TENANT_TAG     ss("opc-tenant:")
@@ -53,6 +54,7 @@ static struct oci_auth {
     u64 exp;
     buffer tenancy;
     mbedtls_pk_context session;
+    mbedtls_pk_context spare;   /* session key of a failed attempt */
     mbedtls_entropy_context entropy;
     mbedtls_entropy_context refresh_entropy;
     mbedtls_ctr_drbg_context drbg;
@@ -240,10 +242,15 @@ static status oci_auth_leaf(oci_auth_req r)
 static status oci_auth_session(oci_auth_req r)
 {
     u8 der[512];
-    if (mbedtls_pk_setup(&r->session, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA)) ||
-        mbedtls_rsa_gen_key(mbedtls_pk_rsa(r->session), mbedtls_ctr_drbg_random,
-                            &oci_auth.refresh_drbg, OCI_AUTH_KEY_BITS, 65537))
+    /* Only the pending refresh uses the spare key, so no lock is needed. */
+    if (mbedtls_pk_get_type(&oci_auth.spare) != MBEDTLS_PK_NONE) {
+        r->session = oci_auth.spare;
+        mbedtls_pk_init(&oci_auth.spare);
+    } else if (mbedtls_pk_setup(&r->session, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA)) ||
+               mbedtls_rsa_gen_key(mbedtls_pk_rsa(r->session), mbedtls_ctr_drbg_random,
+                                   &oci_auth.refresh_drbg, OCI_AUTH_KEY_BITS, 65537)) {
         return timm("result", "OCI auth: failed to generate session key");
+    }
     int len = mbedtls_pk_write_pubkey_der(&r->session, der, sizeof(der));
     if (len <= 0)
         return timm("result", "OCI auth: failed to encode session public key");
@@ -435,7 +442,9 @@ static void oci_auth_arm(timestamp delay)
 static timestamp oci_auth_backoff_next(void)
 {
     timestamp delay = oci_auth.backoff;
-    oci_auth.backoff = MIN(oci_auth.backoff * 2, OCI_AUTH_RETRY_CAP);
+    /* Nothing works until the first token is obtained, so retry sooner. */
+    oci_auth.backoff = MIN(oci_auth.backoff * 2,
+                           oci_auth.token ? OCI_AUTH_RETRY_CAP : OCI_AUTH_FIRST_CAP);
     return delay;
 }
 
@@ -462,6 +471,11 @@ static void oci_auth_fail(oci_auth_req r, status s)
 {
     spin_lock(&oci_auth.lock);
     timestamp delay = oci_auth_backoff_next();
+    /* r->pub is set only once the session key is complete. */
+    if (r->pub) {
+        oci_auth.spare = r->session;
+        mbedtls_pk_init(&r->session);
+    }
     oci_auth.refresh = 0;
     oci_auth_arm(delay);
     spin_unlock(&oci_auth.lock);
@@ -629,6 +643,7 @@ void oci_auth_start(void)
     mbedtls_ctr_drbg_init(&oci_auth.drbg);
     mbedtls_ctr_drbg_init(&oci_auth.refresh_drbg);
     mbedtls_pk_init(&oci_auth.session);
+    mbedtls_pk_init(&oci_auth.spare);
     /* Each DRBG has its own entropy context: they are used under different locks. */
     if (mbedtls_ctr_drbg_seed(&oci_auth.drbg, mbedtls_entropy_func, &oci_auth.entropy, 0, 0) ||
         mbedtls_ctr_drbg_seed(&oci_auth.refresh_drbg, mbedtls_entropy_func,
