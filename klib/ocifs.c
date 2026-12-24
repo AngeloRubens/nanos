@@ -38,6 +38,7 @@ static struct {
     tuple ns_req;
     int ns_tries;
     u64 logged[OCIFS_CODE_WORDS];
+    u64 last_ino;
     struct timer timer;
     closure_struct(timer_handler, timer_th);
     closure_struct(value_handler, ns_vh);
@@ -55,6 +56,7 @@ typedef struct ocifs_volume {
 typedef struct ocifs_object {
     struct list l;
     tuple md;
+    inode ino;
     sstring key;
     boolean stale;
     boolean listed;
@@ -354,6 +356,10 @@ static ocifs_object ocifs_obj_new_from_md(ocifs_volume vol, bytes key_len, tuple
         return 0;
     }
     obj->md = md;
+    /* Inode numbers are never reused, unlike the addresses of the metadata tuples. The number
+     * is also kept in the metadata, to be read without walking the list of objects. */
+    obj->ino = fetch_and_add(&ocifs.last_ino, 1) + 1;
+    set(md, sym(ino), value_from_u64(obj->ino));
     obj->f = 0;
     obj->stale = false;
     obj->listed = false;
@@ -385,17 +391,22 @@ static ocifs_object ocifs_obj_new(ocifs_volume vol, bytes key_len, tuple parent,
     return 0;
 }
 
+/* Marks an object as the most recently used one. */
+static ocifs_object ocifs_obj_touch(ocifs_volume vol, ocifs_object obj)
+{
+    if (&obj->l != list_begin(&vol->objs)) {
+        list_delete(&obj->l);
+        list_push(&vol->objs, &obj->l);
+    }
+    return obj;
+}
+
 static ocifs_object ocifs_obj_get(ocifs_volume vol, tuple md)
 {
     list_foreach(&vol->objs, e) {
         ocifs_object obj = struct_from_list(e, ocifs_object, l);
-        if (obj->md == md) {
-            if (&obj->l != list_begin(&vol->objs)) {
-                list_delete(&obj->l);
-                list_push(&vol->objs, &obj->l);
-            }
-            return obj;
-        }
+        if (obj->md == md)
+            return ocifs_obj_touch(vol, obj);
     }
     return 0;
 }
@@ -946,10 +957,21 @@ static int ocifs_get_fsfile(filesystem fs, tuple md, fsfile *f)
     return 0;
 }
 
+static inode ocifs_get_inode(filesystem fs, tuple md)
+{
+    u64 ino;
+    return get_u64(md, sym(ino), &ino) ? ino : 0;
+}
+
 static tuple ocifs_get_meta(filesystem fs, inode n)
 {
-    ocifs_object obj = ocifs_obj_get((ocifs_volume)fs, pointer_from_u64(n));
-    return obj ? obj->md : 0;
+    ocifs_volume vol = (ocifs_volume)fs;
+    list_foreach(&vol->objs, e) {
+        ocifs_object obj = struct_from_list(e, ocifs_object, l);
+        if (obj->ino == n)
+            return ocifs_obj_touch(vol, obj)->md;
+    }
+    return 0;
 }
 
 static int ocifs_create(filesystem fs, tuple parent, string name, tuple md, fsfile *f)
@@ -1108,7 +1130,7 @@ closure_func_basic(fs_init_handler, void, ocifs_fs_init,
     fs->rename = ocifs_rename;
     fs->truncate = ocifs_truncate;
     fs->get_fsfile = ocifs_get_fsfile;
-    fs->get_inode = fs_get_inode;
+    fs->get_inode = ocifs_get_inode;
     fs->file_read = ocifs_fsf_read;
     fs->file_write = ocifs_fsf_write;
     fs->get_meta = ocifs_get_meta;
