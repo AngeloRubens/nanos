@@ -148,7 +148,7 @@ static void oci_md_request(status_handler complete)
 
 void oci_instance_md_get(status_handler complete)
 {
-    if (oci.loaded) {
+    if (oci_metadata_available()) {
         apply(complete, STATUS_OK);
         return;
     }
@@ -238,7 +238,10 @@ static sstring oci_str_get(struct oci_str *s)
 
 boolean oci_metadata_available(void)
 {
-    return oci.loaded;
+    spin_lock(&oci.lock);
+    boolean loaded = oci.loaded;
+    spin_unlock(&oci.lock);
+    return loaded;
 }
 
 sstring oci_region_get(void)
