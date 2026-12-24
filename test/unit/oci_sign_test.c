@@ -6,7 +6,7 @@
 
 #define sign_test_assert(expr) do {                                    \
     if (!(expr)) {                                                     \
-        msg_err("%s: %s -- failed at line %d", func_ss, #expr, __LINE__); \
+        msg_err("oci_sign_test: line %d", __LINE__); \
         return false;                                                   \
     }                                                                  \
 } while (0)
