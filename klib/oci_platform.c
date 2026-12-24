@@ -163,7 +163,9 @@ static void oci_setup_start(void)
 {
     status_handler complete = (status_handler)&oci.setup_complete;
     if (!oci_route_available()) {
-        apply(complete, timm("result", "no route to instance metadata server"));
+        /* The network may not be configured yet. */
+        status s = timm("result", "no route to instance metadata server");
+        apply(complete, timm_append(s, "retry", "true"));
         return;
     }
     oci_md_request(complete);
