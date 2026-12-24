@@ -1,0 +1,73 @@
+name: OCI klib CI
+on:
+  push:
+    branches:
+      - 'oci-ci-**'
+      - 'oci-review-image'
+  workflow_dispatch:
+    inputs:
+      oci_debug:
+        description: Enable value-free OCI metadata diagnostics
+        required: false
+        type: boolean
+        default: false
+jobs:
+  build-and-test:
+    name: Build klibs and run unit tests
+    runs-on: ubuntu-latest
+    steps:
+    - name: Check out repository
+      uses: actions/checkout@v4
+    - name: Install tools
+      run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc gcc-aarch64-linux-gnu libc6-dev-arm64-cross ent
+    - name: Pin LWIP dependency
+      run: |
+        git clone https://github.com/nanovms/lwip.git vendor/lwip
+        git -C vendor/lwip checkout --detach e959b50d082ff69fd7692f73270eb6974726dd2c
+        touch vendor/lwip/.vendored
+    - name: ARM build
+      run: |
+        if [ "${{ inputs.oci_debug || 'false' }}" = "true" ]; then
+          make -j`nproc` kernel PLATFORM=virt OCI_DEBUG=1
+        else
+          make -j`nproc` kernel PLATFORM=virt
+        fi
+    - name: Check ARM klib symbol metadata
+      run: readelf --wide -s output/platform/virt/bin/kernel.img | awk '$8 == "context_suspend" && $4 == "FUNC" && $3 > 0 { ok=1 } END { if (!ok) { print "context_suspend missing FUNC type or nonzero size"; exit 1 } }'
+    - name: Build ARM64 UEFI image
+      id: build_image
+      run: |
+        sed -i 's#/lib/aarch64-linux-gnu/#/usr/aarch64-linux-gnu/lib/#g; s#/lib/ld-linux-aarch64.so.1#/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1#g' platform/virt/test-libs
+        if [ "${{ inputs.oci_debug || 'false' }}" = "true" ]; then
+          make -j`nproc` image PLATFORM=virt TARGET=webg ENABLE_UEFI=1 IMAGE=output/nanos-oci-arm64.img OCI_DEBUG=1
+        else
+          make -j`nproc` image PLATFORM=virt TARGET=webg ENABLE_UEFI=1 IMAGE=output/nanos-oci-arm64.img
+        fi
+    - name: Package ARM64 boot files
+      run: |
+        mkdir -p output/oci-arm64/klibs
+        cp output/nanos-oci-arm64.img output/oci-arm64/
+        cp output/platform/virt/boot/bootaa64.efi output/oci-arm64/
+        cp output/platform/virt/bin/kernel.elf output/oci-arm64/
+        cp output/platform/virt/bin/kernel.img output/oci-arm64/
+        bash -O extglob -c 'cp output/platform/virt/bin/!(test|*.dbg|kernel.*) output/oci-arm64/klibs/'
+        sha256sum output/oci-arm64/nanos-oci-arm64.img output/oci-arm64/bootaa64.efi output/oci-arm64/kernel.elf output/oci-arm64/kernel.img > output/oci-arm64/SHA256SUMS
+        test -s output/oci-arm64/nanos-oci-arm64.img
+        sha256sum -c output/oci-arm64/SHA256SUMS
+    - name: Upload ARM64 boot artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: nanos-oci-arm64-image
+        path: output/oci-arm64/
+        if-no-files-found: error
+    - name: Upload ARM64 build parts on image failure
+      if: always() && steps.build_image.outcome != 'success'
+      uses: actions/upload-artifact@v4
+      with:
+        name: nanos-oci-arm64-build-parts
+        path: |
+          output/platform/virt/boot/bootaa64.efi
+          output/platform/virt/bin/kernel.elf
+          output/platform/virt/bin/kernel.img
+          output/platform/virt/bin/oci*
+        if-no-files-found: warn
