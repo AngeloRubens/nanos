@@ -4,8 +4,6 @@
 #include "oci_mon_body.h"
 
 #define OCI_LOG_HEAD    "{\"specversion\":\"1.0\",\"logEntryBatches\":[{\"entries\":["
-/* U+FFFD, written in place of each byte that is not part of valid UTF-8 */
-#define OCI_LOG_INVALID "\xef\xbf\xbd"
 
 struct oci_log_out {
     char *p;
@@ -48,51 +46,6 @@ static void oci_log_put_num(struct oci_log_out *o, u64 v, int width)
     oci_log_put(o, isstring(p, tmp + sizeof(tmp) - p));
 }
 
-/* Returns the length of the UTF-8 sequence at p, 0 if it is not valid. */
-static bytes oci_log_utf8_len(const u8 *p, bytes len)
-{
-    u8 c = p[0];
-    u8 min = 0x80, max = 0xbf;  /* bounds of the second byte */
-    bytes n;
-    if (c < 0x80)
-        return 1;
-    if (c >= 0xc2 && c <= 0xdf) {
-        n = 2;
-    } else if (c >= 0xe0 && c <= 0xef) {
-        n = 3;
-        if (c == 0xe0)
-            min = 0xa0;
-        else if (c == 0xed)
-            max = 0x9f;
-    } else if (c >= 0xf0 && c <= 0xf4) {
-        n = 4;
-        if (c == 0xf0)
-            min = 0x90;
-        else if (c == 0xf4)
-            max = 0x8f;
-    } else {
-        return 0;
-    }
-    if (len < n || p[1] < min || p[1] > max)
-        return 0;
-    for (bytes i = 2; i < n; i++)
-        if ((p[i] & 0xc0) != 0x80)
-            return 0;
-    return n;
-}
-
-/* Keeps at most OCI_LOG_TEXT_MAX code points, never cutting a UTF-8 sequence. An invalid byte
- * counts as one code point. */
-bytes oci_log_truncate(sstring s)
-{
-    bytes i = 0;
-    for (bytes chars = 0; i < s.len && chars < OCI_LOG_TEXT_MAX; chars++) {
-        bytes n = oci_log_utf8_len((const u8 *)s.ptr + i, s.len - i);
-        i += n ? n : 1;
-    }
-    return i;
-}
-
 static void oci_log_put_str(struct oci_log_out *o, sstring s)
 {
     oci_log_putc(o, '"');
@@ -105,19 +58,25 @@ static void oci_log_put_str(struct oci_log_out *o, sstring s)
             oci_log_put(o, ss("\\u00"));
             oci_log_putc(o, oci_log_hex[c >> 4]);
             oci_log_putc(o, oci_log_hex[c & 0xf]);
-        } else if (c < 0x80) {
-            oci_log_putc(o, c);
         } else {
-            bytes n = oci_log_utf8_len((const u8 *)s.ptr + i, s.len - i);
-            if (!n) {
-                oci_log_put(o, ss(OCI_LOG_INVALID));
-                continue;
-            }
-            oci_log_put(o, isstring(s.ptr + i, n));
-            i += n - 1;
+            oci_log_putc(o, c);
         }
     }
     oci_log_putc(o, '"');
+}
+
+/* Keeps at most OCI_LOG_TEXT_MAX code points, never cutting a UTF-8 sequence. */
+bytes oci_log_truncate(sstring s)
+{
+    bytes chars = 0;
+    for (bytes i = 0; i < s.len; i++) {
+        if (((u8)s.ptr[i] & 0xc0) == 0x80)
+            continue;
+        if (chars == OCI_LOG_TEXT_MAX)
+            return i;
+        chars++;
+    }
+    return s.len;
 }
 
 bytes oci_log_time(char *dest, bytes size, u64 ms)
