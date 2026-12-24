@@ -1268,6 +1268,15 @@ void pagecache_sync_node(pagecache_node pn, status_handler complete)
     pagecache_node_scan(pn, irange(0, infinity), complete);
 }
 
+/* The result is a snapshot: the node may become dirty right after the lock is released. */
+boolean pagecache_node_is_dirty(pagecache_node pn)
+{
+    pagecache_lock_node(pn);
+    boolean dirty = rangemap_count(&pn->dirty) > 0;
+    pagecache_unlock_node(pn);
+    return dirty;
+}
+
 /* Drops the dirty state of the pages of a range, and the references it holds. Called with the
    node and state locks held. */
 static void pagecache_purge_dirty_locked(pagecache_node pn, range r /* bytes */)
