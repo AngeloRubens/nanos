@@ -15,6 +15,7 @@ PROGRAMS= \
 	network_test \
 	objcache_test \
 	oci_auth_test \
+	oci_log_body_test \
 	oci_md_test \
 	oci_mon_body_test \
 	oci_sign_test \
@@ -76,6 +77,13 @@ SRCS-oci_auth_test= \
 	$(CURDIR)/oci_auth_test.c \
 	$(SRCDIR)/http/http.c \
 	$(ROOTDIR)/klib/oci_sign.c \
+	$(RUNTIME)\
+	$(SRCDIR)/unix_process/unix_process_runtime.c
+
+SRCS-oci_log_body_test= \
+	$(CURDIR)/oci_log_body_test.c \
+	$(ROOTDIR)/klib/oci_log_body.c \
+	$(ROOTDIR)/klib/oci_mon_body.c \
 	$(RUNTIME)\
 	$(SRCDIR)/unix_process/unix_process_runtime.c
 

@@ -35,4 +35,7 @@ sstring oci_hostname_get(void);
 boolean oci_mon_init(void);
 void oci_mon_start(void);
 
+boolean oci_log_init(void);
+void oci_log_start(void);
+
 #endif

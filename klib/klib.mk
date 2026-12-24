@@ -60,6 +60,8 @@ SRCS-oci= \
 	$(KLIB_DIR)/net_utils.c \
 	$(KLIB_DIR)/oci.c \
 	$(KLIB_DIR)/oci_auth.c \
+	$(KLIB_DIR)/oci_log.c \
+	$(KLIB_DIR)/oci_log_body.c \
 	$(KLIB_DIR)/oci_md.c \
 	$(KLIB_DIR)/oci_mon.c \
 	$(KLIB_DIR)/oci_mon_body.c \
