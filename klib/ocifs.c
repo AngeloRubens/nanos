@@ -7,6 +7,7 @@
 
 #include "oci.h"
 #include "oci_auth.h"
+#include "oci_sign.h"
 #include "ocifs_util.h"
 
 #define OCIFS_HOST_FMT      "objectstorage.%s.oraclecloud.com"
@@ -20,6 +21,7 @@
 #define OCIFS_RETRY_START   seconds(1)
 #define OCIFS_TYPE_OCTET    ss("application/octet-stream")
 #define OCIFS_TYPE_JSON     ss("application/json")
+#define OCIFS_CODE_WORDS    16
 /* Response code of a request that failed before it was sent: it is not retried. */
 #define OCIFS_CODE_LOCAL    (-1)
 
@@ -35,6 +37,7 @@ static struct {
     value buckets;
     tuple ns_req;
     int ns_tries;
+    u64 logged[OCIFS_CODE_WORDS];
     struct timer timer;
     closure_struct(timer_handler, timer_th);
     closure_struct(value_handler, ns_vh);
@@ -275,10 +278,20 @@ static void ocifs_call(sstring target, http_method method, sstring type, buffer 
         deallocate_buffer(body);
 }
 
+/* Each status code is logged once; local failures are logged where they happen. */
+static void ocifs_log_rejected(int code)
+{
+    if (code < 0 || code >= 64 * OCIFS_CODE_WORDS)
+        return;
+    if (!atomic_test_and_set_bit(&ocifs.logged[code / 64], code % 64))
+        msg_err("ocifs: request failed with status %d", code);
+}
+
 static int ocifs_check(int code, int missing)
 {
     if (code >= 200 && code < 300)
         return 0;
+    ocifs_log_rejected(code);
     if (code == 401)
         oci_auth_refresh();
     return (code == 404) ? missing : -EIO;
@@ -1175,6 +1188,21 @@ static void ocifs_ns_retry(void)
                    (timer_handler)&ocifs.timer_th);
 }
 
+static void ocifs_ns_log_error(int code, buffer body)
+{
+    tuple obj = 0;
+    /* error responses may not be JSON */
+    if (body && buffer_length(body) && *(char *)buffer_ref(body, 0) == '{')
+        obj = oci_json_parse(ocifs.h, body);
+    string err = (obj && is_tuple(obj)) ? get_string(obj, sym_this("code")) : 0;
+    if (err && oci_err_code_valid(err))
+        msg_err("ocifs: failed to get the object storage namespace (status %d %b)", code, err);
+    else
+        msg_err("ocifs: failed to get the object storage namespace (status %d)", code);
+    if (obj)
+        destruct_value(obj, true);
+}
+
 closure_func_basic(value_handler, void, ocifs_ns_vh,
                    value resp)
 {
@@ -1182,14 +1210,15 @@ closure_func_basic(value_handler, void, ocifs_ns_vh,
     ocifs.ns_req = 0;
     buffer body = resp ? get(resp, sym(content)) : 0;
     sstring ns;
-    if (ocifs_check(oci_http_code(resp), -EIO) == 0 && body &&
+    int code = oci_http_code(resp);
+    if (ocifs_check(code, -EIO) == 0 && body &&
         ocifs_namespace_parse(body, &ns)) {
         runtime_memcpy(ocifs.ns_buf, ns.ptr, ns.len);
         ocifs.ns = isstring(ocifs.ns_buf, ns.len);
         ocifs_mount();
         return;
     }
-    msg_err("ocifs: failed to get the object storage namespace");
+    ocifs_ns_log_error(code, body);
     ocifs_ns_retry();
 }
 
