@@ -1,8 +1,8 @@
-name: nd3 deferral on QEMU
+name: nd4 deferral on QEMU
 on:
   push:
     branches:
-      - nd-qemu3
+      - nd-qemu4
   workflow_dispatch:
 jobs:
   suite:
@@ -13,40 +13,40 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: nd3-forced-cap8
-            ref: nd-simple3
+          - name: nd4-forced-cap8
+            ref: nd-simple4
             force: true
             cap: true
             stats: true
             reps: 10
             timeout: 120
             expect: "defer:8"
-          - name: nd3-forced-fullring
-            ref: nd-simple3
+          - name: nd4-forced-fullring
+            ref: nd-simple4
             force: true
             stats: true
             reps: 10
             timeout: 120
             expect: "defer"
-          - name: nd3-unforced-stats
-            ref: nd-simple3
+          - name: nd4-unforced-stats
+            ref: nd-simple4
             stats: true
             reps: 5
             timeout: 120
             expect: "nodefer"
-          - name: nd3-unforced-default
-            ref: nd-simple3
+          - name: nd4-unforced-default
+            ref: nd-simple4
             reps: 5
             timeout: 120
             expect: "quietoff"
-          - name: nd3-forced-default
-            ref: nd-simple3
+          - name: nd4-forced-default
+            ref: nd-simple4
             force: true
             reps: 5
             timeout: 120
             expect: "quiet"
-          - name: nd3-load-stats
-            ref: nd-simple3
+          - name: nd4-load-stats
+            ref: nd-simple4
             force: true
             cap: true
             stats: true
@@ -57,8 +57,8 @@ jobs:
             wmb: 64
             imgmb: 900
             minacks: 14000
-          - name: nd3-load-default
-            ref: nd-simple3
+          - name: nd4-load-default
+            ref: nd-simple4
             force: true
             cap: true
             reps: 2
@@ -72,8 +72,8 @@ jobs:
             reps: 10
             timeout: 120
             expect: "none"
-          - name: check-nd3-noisy
-            ref: check/nd3-noisy
+          - name: check-nd4-noisy
+            ref: check/nd4-noisy
             force: true
             cap: true
             reps: 2
@@ -82,44 +82,83 @@ jobs:
             bigmb: 720
             wmb: 64
             imgmb: 900
-          - name: check-nd3-mutant-nodeferred
-            ref: check/nd3-mutant-nodeferred
+          - name: check-nd4-mutant-nodeferred
+            ref: check/nd4-mutant-nodeferred
             force: true
             cap: true
             stats: true
             reps: 5
             timeout: 120
             expect: "defer:8"
-          - name: check-nd3-mutant-ack-inflight
-            ref: check/nd3-mutant-ack-inflight
+          - name: check-nd4-mutant-ack-inflight
+            ref: check/nd4-mutant-ack-inflight
             force: true
             cap: true
             stats: true
             reps: 5
             timeout: 120
             expect: "defer:8"
-          - name: check-nd3-mutant-ack-inflight-default
-            ref: check/nd3-mutant-ack-inflight
+          - name: check-nd4-mutant-ack-inflight-default
+            ref: check/nd4-mutant-ack-inflight
             force: true
             cap: true
             reps: 5
             timeout: 120
             expect: "quiet"
-          - name: check-nd3-mutant-nobound
-            ref: check/nd3-mutant-nobound
+          - name: check-nd4-mutant-nobound
+            ref: check/nd4-mutant-nobound
             force: true
             cap: true
             stats: true
             reps: 2
             timeout: 40
             expect: "defer:8"
-          - name: check-nd2-revert
-            ref: check/nd2-revert
+          - name: check-nd4-revert
+            ref: check/nd4-revert
             force: true
             cap: true
             reps: 5
             timeout: 120
             expect: "defer:8"
+          - name: check-nd4-mutant-bound-low
+            ref: check/nd4-mutant-bound-low
+            force: true
+            cap: true
+            stats: true
+            reps: 2
+            timeout: 40
+            expect: "defer:8"
+          - name: check-nd4-mutant-bound-high
+            ref: check/nd4-mutant-bound-high
+            force: true
+            cap: true
+            stats: true
+            reps: 2
+            timeout: 40
+            expect: "defer:8"
+          - name: nd4-spurious-forced-default
+            ref: check/nd4-spurious
+            force: true
+            reps: 5
+            timeout: 120
+            expect: "spurious"
+          - name: nd4-spurious-forced-stats
+            ref: check/nd4-spurious
+            force: true
+            stats: true
+            reps: 5
+            timeout: 120
+            expect: "spurious"
+          - name: nd4-spurious-unforced-default
+            ref: check/nd4-spurious
+            reps: 5
+            timeout: 120
+            expect: "quietoff"
+          - name: check-nd4-spurious-base-unforced
+            ref: check/nd4-spurious-base
+            reps: 5
+            timeout: 120
+            expect: "quietoff"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -178,7 +217,7 @@ jobs:
             /tmp/nq/*.stderr
             /tmp/nq/build.log
   interleaved:
-    name: interleaved nq-fix2, nd-simple3 forced, nd-simple3 forced with ring 8
+    name: interleaved nq-fix2, nd-simple4 forced, nd-simple4 forced with ring 8
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -191,11 +230,11 @@ jobs:
           path: s-base
       - uses: actions/checkout@v4
         with:
-          ref: nd-simple3
+          ref: nd-simple4
           path: s-forced
       - uses: actions/checkout@v4
         with:
-          ref: nd-simple3
+          ref: nd-simple4
           path: s-cap
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y build-essential nasm qemu-system-x86 ovmf bc python3

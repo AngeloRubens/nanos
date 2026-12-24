@@ -6,6 +6,7 @@
 #   nodefer  the driver reports "cq-defer off" and prints no statistics line
 #   quiet    default build with the deferral on: exactly one "cq-defer on" line, no statistics line, no anomaly line
 #   quietoff default build with the deferral off: no "cq-defer" line at all
+#   spurious one completion with nothing in flight injected: deferral on, exactly that one anomaly line
 #   none     only the functional checks
 # Environment: NQ_MIN_ACKS (with defer and RING): the last statistics line must show at least this many idle_acks.
 # RING (with defer): the ring size reported must be RING, the in-flight bound must have stopped a submission
@@ -61,6 +62,12 @@ for f in "$out"/*.serial; do
       quietoff)
         nl=$(grep -a -c "NVMe: cq-defer" "$f")
         [ "$nl" = 0 ] || why="cq-defer lines: $nl (want none)" ;;
+      spurious)
+        ns=$(grep -a -c "NVMe: cq-defer anomaly: completion with no command in flight" "$f")
+        na=$(grep -a -c "NVMe: cq-defer anomaly" "$f")
+        [ "$ns" = 1 ] && [ "$na" = 1 ] || why="anomaly lines: $na, spurious completion lines: $ns (want 1 and 1)"
+        grep -a -q "NVMe: cq-defer on (" "$f" || why="$why no 'cq-defer on' line"
+        [ -z "$stats" ] || echo "$stats" | tail -1 | grep -a -q " spurious 1 " || why="$why last statistics line without 'spurious 1'" ;;
       nodefer)
         grep -a -q "NVMe: cq-defer off" "$f" || why="no 'cq-defer off' line"
         [ -z "$stats" ] || why="$why statistics line present" ;;
