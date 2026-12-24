@@ -117,6 +117,18 @@ static boolean oci_md_unknown_keys_test(heap h)
     return true;
 }
 
+/* review: the region names build host names, so only [a-z0-9-] is accepted */
+static boolean oci_md_region_charset_test(heap h)
+{
+    struct oci_md md;
+    char canon[] = "{\"id\": \"ocid1.instance.oc1..example\", "
+                   "\"canonicalRegionName\": \"evil.example.net/x\"}";
+    char region[] = "{\"id\": \"ocid1.instance.oc1..example\", \"region\": \"a b\"}";
+    md_test_assert(!oci_md_parse_buf(h, canon, sizeof(canon) - 1, &md));
+    md_test_assert(!oci_md_parse_buf(h, region, sizeof(region) - 1, &md));
+    return true;
+}
+
 typedef boolean (*test_func)(heap h);
 
 test_func TESTS[] = {
@@ -125,6 +137,7 @@ test_func TESTS[] = {
     oci_md_long_field_test,
     oci_md_malformed_json_test,
     oci_md_unknown_keys_test,
+    oci_md_region_charset_test,
 
     NULL
 };
