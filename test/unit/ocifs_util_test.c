@@ -203,6 +203,18 @@ static boolean ocifs_last_modified_day_test(heap h)
     return true;
 }
 
+static boolean ocifs_ns_backoff_test(heap h)
+{
+    static const u64 secs[] = {20, 40, 80, 160, 300, 300};
+    timestamp delay = OCIFS_NS_RETRY_START;
+    ocifs_test_assert(delay == seconds(10));
+    for (int i = 0; i < sizeof(secs) / sizeof(secs[0]); i++) {
+        delay = ocifs_ns_backoff(delay);
+        ocifs_test_assert(delay == seconds(secs[i]));
+    }
+    return true;
+}
+
 static tuple ocifs_test_list(heap h, char *json, bytes len)
 {
     struct buffer b;
@@ -299,6 +311,7 @@ test_func TESTS[] = {
     ocifs_length_test,
     ocifs_last_modified_test,
     ocifs_last_modified_day_test,
+    ocifs_ns_backoff_test,
     ocifs_list_test,
     ocifs_list_last_page_test,
     ocifs_list_escape_test,

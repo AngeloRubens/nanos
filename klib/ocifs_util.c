@@ -107,6 +107,11 @@ boolean ocifs_rename_body(buffer dest, sstring src, sstring dst)
            ocifs_put(dest, ss("\"}"));
 }
 
+timestamp ocifs_ns_backoff(timestamp delay)
+{
+    return MIN(delay * 2, OCIFS_NS_RETRY_CAP);
+}
+
 static boolean ocifs_space(char c)
 {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';

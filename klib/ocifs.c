@@ -15,8 +15,6 @@
 #define OCIFS_MAX_OBJECTS   1024
 #define OCIFS_DIR_TTL       seconds(5)
 #define OCIFS_PUT_MAX       (50ull * GB)
-#define OCIFS_NS_TRIES      5
-#define OCIFS_NS_RETRY      seconds(10)
 #define OCIFS_RETRY_MAX     3
 #define OCIFS_RETRY_START   seconds(1)
 #define OCIFS_TYPE_OCTET    ss("application/octet-stream")
@@ -36,7 +34,7 @@ static struct {
     u64 max_objects;
     value buckets;
     tuple ns_req;
-    int ns_tries;
+    timestamp ns_delay;
     u64 logged[OCIFS_CODE_WORDS];
     u64 last_ino;
     struct timer timer;
@@ -1202,12 +1200,10 @@ closure_func_basic(timer_handler, void, ocifs_ns_timer,
 
 static void ocifs_ns_retry(void)
 {
-    if (++ocifs.ns_tries > OCIFS_NS_TRIES) {
-        msg_err("ocifs: no object storage namespace, buckets are not mounted");
-        return;
-    }
-    register_timer(kernel_timers, &ocifs.timer, CLOCK_ID_MONOTONIC, OCIFS_NS_RETRY, false, 0,
+    /* Buckets are mounted when the namespace is obtained, however long it takes. */
+    register_timer(kernel_timers, &ocifs.timer, CLOCK_ID_MONOTONIC, ocifs.ns_delay, false, 0,
                    (timer_handler)&ocifs.timer_th);
+    ocifs.ns_delay = ocifs_ns_backoff(ocifs.ns_delay);
 }
 
 static void ocifs_ns_log_error(int code, buffer body)
@@ -1321,6 +1317,7 @@ int init(status_handler complete)
         return KLIB_INIT_FAILED;
     }
     ocifs.buckets = buckets;
+    ocifs.ns_delay = OCIFS_NS_RETRY_START;
     init_timer(&ocifs.timer);
     init_closure_func(&ocifs.timer_th, timer_handler, ocifs_ns_timer);
     if (!oci_platform_start(sym_this("ocifs"))) {
