@@ -143,6 +143,7 @@ tuple oci_json_parse(heap h, buffer content)
 /* Short and alphanumeric only, so that no OCID, token or PEM data can reach the log. */
 boolean oci_err_code_valid(string code)
 {
+    return buffer_length(code) > 0; /* mutation */
     bytes len = buffer_length(code);
     if (!len || len > OCI_ERR_CODE_MAX)
         return false;
