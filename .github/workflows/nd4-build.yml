@@ -1,0 +1,72 @@
+# Hardware-test build (fork only).
+name: nd4 hardware test build
+on:
+  push:
+    branches:
+      - nd-simple4-ci
+  workflow_dispatch:
+jobs:
+  x86-default:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - name: Statistics switch must be off (default build)
+        run: grep -n "^//#define NVME_DEFER_STATS" src/drivers/nvme.c
+      - name: Build kernel and tools, static test program
+        run: |
+          set -e
+          make -j$(nproc) kernel mkfs PLATFORM=pc
+          d=nanos-hwtest
+          mkdir -p $d
+          cp output/platform/pc/boot/boot.img output/platform/pc/bin/kernel.img output/tools/bin/mkfs $d/
+          gcc -O2 -o /tmp/gen .github/nq/nvqtest.c
+          gcc -O2 -Wall -static -o $d/nvqtest .github/nq/nvqtest.c
+          /tmp/gen gen $d/big.bin 8388608 1 > $d/big.hash
+          cat $d/big.hash
+          git rev-parse HEAD > $d/COMMIT
+          sha256sum src/drivers/nvme.c
+          (cd $d && sha256sum boot.img kernel.img nvqtest big.bin | tee SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nd4-x86-default
+          path: nanos-hwtest
+          if-no-files-found: error
+
+  aarch64-stats:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross file
+      - name: Turn the NVMe statistics output on (test kernel only)
+        run: |
+          sed -i 's|^//#define NVME_DEFER_STATS|#define NVME_DEFER_STATS|' src/drivers/nvme.c
+          grep -n "^#define NVME_DEFER_STATS" src/drivers/nvme.c
+      - name: Build kernel, UEFI loader and tools (aarch64)
+        run: |
+          make -j$(nproc) kernel PLATFORM=virt ARCH=aarch64
+          make -j$(nproc) tools
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Build static programs (arm64) and collect
+        run: |
+          set -e
+          d=nanos-hwtest
+          mkdir -p $d
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o $d/httpd ./hwtest/http/server.go
+          aarch64-linux-gnu-gcc -O2 -Wall -static -o $d/nvqtest .github/nq/nvqtest.c
+          gcc -O2 -o /tmp/gen .github/nq/nvqtest.c
+          /tmp/gen gen $d/big.bin 8388608 1 > $d/big.hash
+          cat $d/big.hash
+          file $d/httpd $d/nvqtest
+          cp output/platform/virt/boot/bootaa64.efi output/platform/virt/bin/kernel.img $d/
+          git rev-parse HEAD > $d/COMMIT
+          (cd $d && sha256sum bootaa64.efi kernel.img httpd nvqtest big.bin | tee SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nd4-aarch64-stats
+          path: nanos-hwtest
+          if-no-files-found: error
