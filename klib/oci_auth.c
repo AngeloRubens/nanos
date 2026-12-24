@@ -134,11 +134,23 @@ static buffer oci_auth_pem_body(heap h, buffer pem)
     return b;
 }
 
-static boolean oci_auth_status_ok(value v)
+static status oci_auth_http_error(value v, int http_code)
 {
-    value start_line = get(v, sym(start_line));
-    buffer status_code = start_line ? get(start_line, integer_key(1)) : 0;
-    return status_code && !buffer_strcmp(status_code, "200");
+    buffer content = get(v, sym_this("content"));
+    tuple obj = 0;
+    /* error responses may not be JSON */
+    if (content && buffer_length(content) && *(char *)buffer_ref(content, 0) == '{')
+        obj = oci_json_parse(oci_auth.h, content);
+    string code = (obj && is_tuple(obj)) ? get_string(obj, sym_this("code")) : 0;
+    status s;
+    if (code && oci_err_code_valid(code))
+        s = timm("result", "OCI auth: endpoint returned an unexpected status (%d %b)",
+                 http_code, code);
+    else
+        s = timm("result", "OCI auth: endpoint returned an unexpected status (%d)", http_code);
+    if (obj)
+        destruct_value(obj, true);
+    return s;
 }
 
 static sstring oci_auth_imds_path(int step)
@@ -540,11 +552,12 @@ closure_func_basic(value_handler, void, oci_auth_vh,
         r->req = 0;
     }
     boolean federated = r->step == OCI_AUTH_STEP_FEDERATE;
+    int http_code = oci_http_code(v);
     status s;
     if (!v)
         s = timm("result", "OCI auth: no response from endpoint");
-    else if (!oci_auth_status_ok(v))
-        s = timm("result", "OCI auth: endpoint returned an unexpected status");
+    else if (http_code != 200)
+        s = oci_auth_http_error(v, http_code);
     else
         s = federated ? oci_auth_token_store(r, v) : oci_auth_pem_store(r, v);
     if (!is_ok(s)) {

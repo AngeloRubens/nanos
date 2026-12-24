@@ -20,5 +20,6 @@ void oci_sign_req_set(tuple req, buffer date, buffer auth, buffer digest, buffer
 void oci_sign_req_free(tuple req);
 boolean oci_jwt_exp(heap h, sstring jwt, u64 *exp);
 tuple oci_json_parse(heap h, buffer content);
+boolean oci_err_code_valid(string code);
 
 #endif

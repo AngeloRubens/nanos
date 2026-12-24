@@ -2,6 +2,8 @@
 
 #include "oci_sign.h"
 
+#define OCI_ERR_CODE_MAX    64
+
 static const char oci_sign_b64_chars[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 static const char oci_sign_wday[] = "SunMonTueWedThuFriSat";
@@ -136,6 +138,20 @@ tuple oci_json_parse(heap h, buffer content)
     p = apply(p, CHARACTER_INVALID);
     json_parser_free(p);
     return obj;
+}
+
+/* Short and alphanumeric only, so that no OCID, token or PEM data can reach the log. */
+boolean oci_err_code_valid(string code)
+{
+    bytes len = buffer_length(code);
+    if (!len || len > OCI_ERR_CODE_MAX)
+        return false;
+    for (bytes i = 0; i < len; i++) {
+        char c = *(char *)buffer_ref(code, i);
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
+            return false;
+    }
+    return true;
 }
 
 static int oci_sign_b64_val(char c)

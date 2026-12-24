@@ -258,6 +258,29 @@ static boolean oci_jwt_exp_claim_test(heap h)
     return true;
 }
 
+static boolean oci_err_code_test(heap h)
+{
+    static const struct { const char *code; boolean valid; } vectors[] = {
+        { "NotAuthenticated", true },
+        { "a", true },
+        { "Code429", true },
+        { "0123456789012345678901234567890123456789012345678901234567890123", true },
+        { "01234567890123456789012345678901234567890123456789012345678901234", false },
+        { "", false },
+        { "ocid1.tenancy.oc1..example", false },
+        { "-----BEGIN", false },
+        { "eyJ4.eyJ4.c2ln", false },
+        { "Not Authenticated", false },
+        { "Code\n", false },
+    };
+    for (int i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+        buffer b = allocate_buffer(h, 128);
+        buffer_write(b, vectors[i].code, strlen(vectors[i].code));
+        sign_test_assert(oci_err_code_valid(b) == vectors[i].valid);
+    }
+    return true;
+}
+
 typedef boolean (*test_func)(heap h);
 
 test_func TESTS[] = {
@@ -271,6 +294,7 @@ test_func TESTS[] = {
     oci_sign_base64_test,
     oci_jwt_exp_test,
     oci_jwt_exp_claim_test,
+    oci_err_code_test,
 
     NULL
 };
