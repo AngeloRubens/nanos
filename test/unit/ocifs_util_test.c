@@ -192,6 +192,17 @@ static boolean ocifs_last_modified_test(heap h)
     return true;
 }
 
+/* review: a day that does not exist in its month is rejected */
+static boolean ocifs_last_modified_day_test(heap h)
+{
+    char feb31[] = "Tue, 31 Feb 2026 09:15:30 GMT";
+    char feb29[] = "Sun, 29 Feb 2026 09:15:30 GMT";
+    timestamp ts = 0;
+    ocifs_test_assert(!ocifs_test_lm(h, feb31, sizeof(feb31) - 1, &ts));
+    ocifs_test_assert(!ocifs_test_lm(h, feb29, sizeof(feb29) - 1, &ts));
+    return true;
+}
+
 static tuple ocifs_test_list(heap h, char *json, bytes len)
 {
     struct buffer b;
@@ -287,6 +298,7 @@ test_func TESTS[] = {
     ocifs_namespace_test,
     ocifs_length_test,
     ocifs_last_modified_test,
+    ocifs_last_modified_day_test,
     ocifs_list_test,
     ocifs_list_last_page_test,
     ocifs_list_escape_test,

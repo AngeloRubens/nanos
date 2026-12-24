@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - 'oci-ci-**'
+      - 'oci-review-**'
   workflow_dispatch:
 jobs:
   build-and-test:
@@ -20,4 +21,4 @@ jobs:
     - name: Check oci klib was built
       run: ls -l output/platform/pc/bin/oci output/platform/virt/bin/oci
     - name: Unit tests
-      run: make -C test/unit test Q=
+      run: make -k -C test/unit test Q=
