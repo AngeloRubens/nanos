@@ -10,7 +10,7 @@ void oci_klib_ready(void)
 
 int init(status_handler complete)
 {
-    if (!oci_platform_start())
+    if (!oci_platform_start(sym(oci)))
         return KLIB_INIT_OK;
     if (!oci_mon_init())
         return KLIB_INIT_FAILED;

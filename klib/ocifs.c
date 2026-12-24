@@ -1323,7 +1323,7 @@ int init(status_handler complete)
     ocifs.buckets = buckets;
     init_timer(&ocifs.timer);
     init_closure_func(&ocifs.timer_th, timer_handler, ocifs_ns_timer);
-    if (!oci_platform_start()) {
+    if (!oci_platform_start(sym_this("ocifs"))) {
         msg_err("ocifs: OCI platform not detected");
         return KLIB_INIT_FAILED;
     }

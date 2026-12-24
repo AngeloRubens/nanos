@@ -207,18 +207,16 @@ static boolean oci_platform_detect(void)
     return !runtime_strcmp(chassis_asset_tag, ss(OCI_CHASSIS));
 }
 
-static boolean oci_configured(void)
+static boolean oci_configured(symbol config)
 {
     tuple root = get_root_tuple();
-    if (!root)
-        return false;
-    return get_tuple(root, sym(oci)) || get_tuple(root, sym_this("ocifs"));
+    return root && get_tuple(root, config);
 }
 
-boolean oci_platform_start(void)
+boolean oci_platform_start(symbol config)
 {
     /* Explicit configuration permits an IMDS probe when DMI is unavailable. */
-    if (!oci_platform_detect() && !oci_configured())
+    if (!oci_platform_detect() && !oci_configured(config))
         return false;
     oci.h = heap_locked(get_kernel_heaps());
     spin_lock_init(&oci.lock);
