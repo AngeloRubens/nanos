@@ -12,6 +12,7 @@ KLIBS= \
 	gcp \
 	ntp \
 	oci \
+	ocifs \
 	radar \
 	s3fs \
 	sandbox \
@@ -68,6 +69,16 @@ SRCS-oci= \
 	$(KLIB_DIR)/oci_platform.c \
 	$(KLIB_DIR)/oci_sign.c \
 	$(KLIB_DIR)/oci_sign_crypto.c \
+
+SRCS-ocifs= \
+	$(KLIB_DIR)/net_utils.c \
+	$(KLIB_DIR)/oci_auth.c \
+	$(KLIB_DIR)/oci_md.c \
+	$(KLIB_DIR)/oci_platform.c \
+	$(KLIB_DIR)/oci_sign.c \
+	$(KLIB_DIR)/oci_sign_crypto.c \
+	$(KLIB_DIR)/ocifs.c \
+	$(KLIB_DIR)/ocifs_util.c \
 
 SRCS-radar= \
 	$(KLIB_DIR)/net_utils.c \
