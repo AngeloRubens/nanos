@@ -520,7 +520,7 @@ closure_func_basic(thunk, void, nvme_io_irq)
          * Trade-off: one completion that never arrives eventually stops all I/O
          * on this controller, not just its own request. */
         n->io_unacked += consumed;
-        if (n->io_unacked && !n->io_inflight)
+        if (n->io_unacked && (!n->io_inflight || n->io_unacked >= (U64_FROM_BIT(n->ioq_order) / 2)))
             nvme_defer_ack(n);
         else if (consumed)
             n->io_deferred_passes++;
