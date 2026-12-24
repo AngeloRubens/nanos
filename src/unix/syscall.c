@@ -1323,8 +1323,8 @@ sysreturn truncate(const char *path, long length)
         rv = -EINVAL;
     else
         rv = 0;
-    inode n = fs_get_inode(fs, t);
-    inode parent_n = fs_get_inode(fs, parent);
+    inode n = fs->get_inode(fs, t);
+    inode parent_n = fs->get_inode(fs, parent);
     filesystem_put_node(fs, t);
     if (rv == 0)
         rv = truncate_internal(fs, fsf, n, parent_n, length);
