@@ -119,6 +119,33 @@ static boolean oci_log_escape_test(heap h)
     return true;
 }
 
+/* Bytes that are not valid UTF-8 are replaced, one U+FFFD each. */
+static boolean oci_log_invalid_utf8_test(heap h)
+{
+    char out[OCI_LOG_TEST_SIZE];
+    struct oci_log_target t = { ss(OCI_LOG_TEST_SOURCE), ss(OCI_LOG_TEST_TYPE) };
+    struct oci_log_entry e = {
+        .ms = OCI_LOG_TEST_MS1,
+        /* valid; lone continuation; overlong; surrogate; above U+10FFFF; cut at the end */
+        .data = ss("\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80|\x80|\xc0\xaf|\xed\xa0\x80|"
+                   "\xf4\x90\x80\x80|\xe2\x82"),
+    };
+    runtime_memcpy(e.uuid, oci_log_test_uuid1, UUID_LEN);
+    bytes len = 0;
+    bytes n = oci_log_body_build(out, sizeof(out), &t, &e, 1, &len);
+#define BAD "\xef\xbf\xbd"
+    sstring want = ss(OCI_LOG_TEST_HEAD "{\"data\":\""
+                      "\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80|" BAD "|" BAD BAD "|" BAD BAD BAD "|"
+                      BAD BAD BAD BAD "|" BAD BAD "\",\"id\":\"" OCI_LOG_TEST_ID1 "\",\"time\":\""
+                      OCI_LOG_TEST_TIME1 "\"}" OCI_LOG_TEST_TAIL);
+#undef BAD
+    log_test_assert(n == 1);
+    log_test_assert(oci_log_test_eq(out, len, want));
+    memset(oci_log_test_big, 0x80, sizeof(oci_log_test_big));
+    log_test_assert(oci_log_truncate(isstring(oci_log_test_big, 10001)) == 10000);
+    return true;
+}
+
 static boolean oci_log_truncate_body_test(heap h)
 {
     char out[OCI_LOG_TEST_SIZE];
@@ -233,6 +260,7 @@ test_func TESTS[] = {
     oci_log_truncate_test,
     oci_log_record_utf8_test,
     oci_log_escape_test,
+    oci_log_invalid_utf8_test,
     oci_log_truncate_body_test,
     oci_log_single_test,
     oci_log_two_test,
