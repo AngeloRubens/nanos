@@ -4,6 +4,12 @@ on:
     branches:
       - 'oci-ci-**'
   workflow_dispatch:
+    inputs:
+      oci_debug:
+        description: Enable value-free OCI metadata diagnostics
+        required: false
+        type: boolean
+        default: false
 jobs:
   build-and-test:
     name: Build klibs and run unit tests
@@ -19,14 +25,23 @@ jobs:
         git -C vendor/lwip checkout --detach ff737168a9baa08ae6df9ec41ea3fc2dbc62e297
         touch vendor/lwip/.vendored
     - name: ARM build
-      run: make -j`nproc` kernel PLATFORM=virt
+      run: |
+        if [ "${{ inputs.oci_debug || 'false' }}" = "true" ]; then
+          make -j`nproc` kernel PLATFORM=virt OCI_DEBUG=1
+        else
+          make -j`nproc` kernel PLATFORM=virt
+        fi
     - name: Check ARM klib symbol metadata
       run: readelf --wide -s output/platform/virt/bin/kernel.img | awk '$8 == "context_suspend" && $4 == "FUNC" && $3 > 0 { ok=1 } END { if (!ok) { print "context_suspend missing FUNC type or nonzero size"; exit 1 } }'
     - name: Build ARM64 UEFI image
       id: build_image
       run: |
         sed -i 's#/lib/aarch64-linux-gnu/#/usr/aarch64-linux-gnu/lib/#g; s#/lib/ld-linux-aarch64.so.1#/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1#g' platform/virt/test-libs
-        make -j`nproc` image PLATFORM=virt TARGET=webg ENABLE_UEFI=1 IMAGE=output/nanos-oci-arm64.img
+        if [ "${{ inputs.oci_debug || 'false' }}" = "true" ]; then
+          make -j`nproc` image PLATFORM=virt TARGET=webg ENABLE_UEFI=1 IMAGE=output/nanos-oci-arm64.img OCI_DEBUG=1
+        else
+          make -j`nproc` image PLATFORM=virt TARGET=webg ENABLE_UEFI=1 IMAGE=output/nanos-oci-arm64.img
+        fi
     - name: Package ARM64 boot files
       run: |
         mkdir -p output/oci-arm64/klibs

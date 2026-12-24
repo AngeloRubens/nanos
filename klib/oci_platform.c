@@ -62,12 +62,15 @@ static boolean oci_status_retryable(buffer code)
 
 static status oci_md_store(buffer content)
 {
-    if (!content)
+    if (!content) {
+        oci_debug("metadata parse failed");
         return timm("result", "instance metadata response has no content");
+    }
     struct oci_md *md = allocate(oci.h, sizeof(*md));
     if (md == INVALID_ADDRESS)
         return timm("result", "failed to allocate instance metadata");
     if (!oci_instance_md_parse(oci.h, content, md)) {
+        oci_debug("metadata parse failed");
         deallocate(oci.h, md, sizeof(*md));
         return timm("result", "failed to parse instance metadata");
     }
@@ -80,6 +83,7 @@ static status oci_md_store(buffer content)
     }
     spin_unlock(&oci.lock);
     deallocate(oci.h, md, sizeof(*md));
+    oci_debug("metadata parse accepted");
     if (stored)
         msg_info("OCI instance metadata loaded, region %s",
                  isstring(oci.md.region.data, oci.md.region.len));
@@ -92,8 +96,19 @@ static status oci_md_response(value v)
         return timm("result", "no response from instance metadata server");
     value start_line = get(v, sym(start_line));
     buffer status_code = start_line ? get(start_line, integer_key(1)) : 0;
-    if (!status_code)
+    if (!status_code) {
+        oci_debug("metadata HTTP status invalid");
         return timm("result", "malformed instance metadata response");
+    }
+    if (buffer_length(status_code) == 3 &&
+        ((*(char *)buffer_ref(status_code, 0) < '0') || (*(char *)buffer_ref(status_code, 0) > '9') ||
+         (*(char *)buffer_ref(status_code, 1) < '0') || (*(char *)buffer_ref(status_code, 1) > '9') ||
+         (*(char *)buffer_ref(status_code, 2) < '0') || (*(char *)buffer_ref(status_code, 2) > '9')))
+        oci_debug("metadata HTTP status invalid");
+    else if (buffer_length(status_code) == 3)
+        oci_debug("metadata HTTP status %s", buffer_to_sstring(status_code));
+    else
+        oci_debug("metadata HTTP status invalid");
     if (!buffer_strcmp(status_code, "200"))
         return oci_md_store(get(v, sym_this("content")));
     status s = timm("result", "instance metadata server returned an unexpected status");
@@ -175,6 +190,7 @@ closure_func_basic(status_handler, void, oci_setup_done,
     if (is_ok(s)) {
         oci.http_retries = 0;
         oci.backoff = seconds(1);
+        oci_debug("starting OCI authentication");
         oci_auth_start();
         return;
     }

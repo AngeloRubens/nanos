@@ -124,6 +124,10 @@ SRCS-userdata= \
 	$(KLIB_DIR)/userdata.c \
 	$(KLIB_DIR)/net_utils.c \
 
+ifeq ($(OCI_DEBUG),1)
+KLIB_DEFINES+= -DOCI_DEBUG
+endif
+
 SRCS-mbedtls= $(SRCS-mbedtls-crypto) $(SRCS-mbedtls-x509) $(SRCS-mbedtls-tls)
 
 SRCS-mbedtls-crypto= \
