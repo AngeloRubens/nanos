@@ -107,6 +107,26 @@
 #define AMZN_NVME_VID   0x1D0F
 #define AMZN_BDEV_SIZE  32
 
+#define GOOGLE_NVME_VID 0x1AE0
+#define GOOGLE_NVME_DID 0x001F
+
+/* Controllers with this PCI ID and a version of at least 1.3.0 (seen on C4 and
+ * C4D) get late CQ head acknowledgement; the 1.0.0 controllers behind the same
+ * PCI ID (seen on C3, C3D, C4A and N4) keep the acknowledgement after every
+ * pass. */
+#define NVME_CQ_DEFER_MIN_VS    NVME_VER(1, 3, 0)
+
+/* Statistics of the late acknowledgement are printed only when this is
+ * defined (test builds): a line at the 1st, 2nd, 4th, 8th, ... and at every
+ * NVME_DEFER_LOG_EVERY-th acknowledgement made while the queue is idle, and a
+ * probe line for every NVMe controller. Without it the driver prints only for
+ * controllers with the late acknowledgement: one short line at probe, and a
+ * line (once) for each of two events that must not happen: an acknowledgement
+ * written with commands in flight, and a completion seen with nothing in
+ * flight. The counters are kept either way. */
+//#define NVME_DEFER_STATS
+#define NVME_DEFER_LOG_EVERY    128
+
 //#define NVME_DEBUG
 #ifdef NVME_DEBUG
 #define nvme_debug(x, ...) do {rprintf("NVMe: " x "\n", ##__VA_ARGS__);} while(0)
@@ -183,6 +203,16 @@ typedef struct nvme {
     int ioq_order;     /* I/O queue size */
     struct nvme_sq iosq;    /* I/O submission queue */
     struct nvme_cq iocq;    /* I/O completion queue */
+    boolean defer_cq_head;  /* acknowledge CQ entries late (see nvme_io_irq) */
+    u32 io_inflight;        /* commands submitted and not yet seen in the CQ */
+    u32 io_unacked;         /* CQ entries consumed but not yet acknowledged */
+    u32 io_idle_acks;       /* statistics: CQ head doorbell writes with nothing in flight */
+    u32 io_busy_acks;       /* statistics: CQ head doorbell writes with commands in flight */
+    u32 io_bound_stops;     /* statistics: distinct stops by the in-flight bound (until the next acknowledgement) */
+    boolean io_bound_hit;   /* the bound has stopped a submission since the last acknowledgement */
+    u32 io_deferred_passes; /* statistics: passes that consumed entries and left them unacknowledged */
+    u32 io_spurious_cqes;   /* statistics: completions seen with nothing in flight */
+    u32 io_max_depth;       /* statistics: largest io_inflight + io_unacked seen */
     int attach_id;
     closure_struct(thunk, io_irq);
     struct list pending_reqs, free_reqs, done_reqs;
@@ -335,6 +365,14 @@ static void nvme_service_pending(nvme n, boolean allocate)
     boolean new_reqs = false;
     list l;
     while ((l = list_get_next(&n->pending_reqs))) {
+        if (n->defer_cq_head && (n->io_inflight + n->io_unacked >= MASK(n->ioq_order))) {
+            /* see nvme_io_irq: completions are owed, or acknowledged when the last one is seen */
+            if (!n->io_bound_hit) {
+                n->io_bound_hit = true;
+                n->io_bound_stops++;
+            }
+            break;
+        }
         nvme_iocmd cmd = nvme_get_iocmd(n, allocate);
         if (cmd == INVALID_ADDRESS)
             break;
@@ -366,6 +404,9 @@ static void nvme_service_pending(nvme n, boolean allocate)
         sqe->cdw10 = req->blocks.start;
         sqe->cdw12 = nlb - 1;
         cmd->req = req;
+        n->io_inflight++;
+        if (n->io_inflight + n->io_unacked > n->io_max_depth)
+            n->io_max_depth = n->io_inflight + n->io_unacked;
         req->pending_cmds++;
         req->blocks.start += nlb;
         new_reqs = true;
@@ -400,6 +441,41 @@ define_closure_function(3, 3, void, nvme_io,
     spin_unlock_irq(&n->lock, irqflags);
 }
 
+#ifdef NVME_DEFER_STATS
+/* Statistics line of the late acknowledgement (test builds only).
+ * io_busy_acks counts CQ head doorbell writes made while commands were in
+ * flight; the rule in nvme_io_irq keeps it at 0. */
+static void nvme_defer_log(nvme n)
+{
+    rprintf("NVMe: cq-defer idle_acks %u busy_acks %u bound_stops %u spurious %u deferred_passes %u max_depth %u ring %u\n",
+            n->io_idle_acks, n->io_busy_acks, n->io_bound_stops, n->io_spurious_cqes,
+            n->io_deferred_passes, n->io_max_depth, (u32)U64_FROM_BIT(n->ioq_order));
+}
+#endif
+
+/* Acknowledge every consumed CQ entry. By the rule in nvme_io_irq this is
+ * called with nothing in flight; io_busy_acks counts the calls that were not,
+ * and the first one is reported (a bug of this driver or a controller that
+ * does not fit the scheme). */
+static void nvme_defer_ack(nvme n)
+{
+    boolean busy = n->io_inflight != 0;
+    nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
+    n->io_bound_hit = false;
+    if (busy) {
+        if (!n->io_busy_acks++)
+            rprintf("NVMe: cq-defer anomaly: CQ head written with %u commands in flight (%u entries)\n",
+                    n->io_inflight, n->io_unacked);
+    } else {
+        n->io_idle_acks++;
+#ifdef NVME_DEFER_STATS
+        if (!(n->io_idle_acks & (n->io_idle_acks - 1)) || !(n->io_idle_acks % NVME_DEFER_LOG_EVERY))
+            nvme_defer_log(n);
+#endif
+    }
+    n->io_unacked = 0;
+}
+
 closure_func_basic(thunk, void, nvme_io_irq)
 {
     nvme_debug("%s", func_ss);
@@ -407,8 +483,14 @@ closure_func_basic(thunk, void, nvme_io_irq)
     spin_lock(&n->lock);
     boolean done_empty = list_empty(&n->done_reqs);
     struct nvme_cqe *cqe;
+    u32 consumed = 0;
     while ((cqe = nvme_get_cqe(&n->iocq))) {
         n->iosq.head = NVME_SQ_HEAD(cqe->dw2);
+        consumed++;
+        if (n->io_inflight)
+            n->io_inflight--;
+        else if (!n->io_spurious_cqes++ && n->defer_cq_head)    /* do not wrap io_inflight */
+            rprintf("NVMe: cq-defer anomaly: completion with no command in flight\n");
         nvme_iocmd cmd = vector_get(n->cmds, NVME_CMD_ID(cqe->dw3));
         nvme_debug("  cmd ID 0x%0x complete", cmd->id);
         nvme_ioreq req = cmd->req;
@@ -423,7 +505,27 @@ closure_func_basic(thunk, void, nvme_io_irq)
         if (req_complete)
             list_push_back(&n->done_reqs, &req->l);
     }
-    nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
+    if (!n->defer_cq_head) {
+        nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
+    } else {
+        /* Late CQ head acknowledgement (scope: see nvme_probe). Empirical rule
+         * for C4 and C4D, where the boot stalls unless the head doorbell is
+         * written only with no command in flight; the cause is not known. It
+         * assumes that the controller still interrupts for entries posted while
+         * older ones are unacknowledged (deferred_passes counts those waits).
+         * nvme_service_pending stops at io_inflight + io_unacked = ring size - 1,
+         * so every completion still to come fits in the CQ; at that bound, new
+         * commands wait until everything in flight has completed, and the pass
+         * that sees the last completion acknowledges and submits again. The
+         * same can happen under steady load that never leaves the queue idle.
+         * Trade-off: one completion that never arrives eventually stops all I/O
+         * on this controller, not just its own request. */
+        n->io_unacked += consumed;
+        if (n->io_unacked && !n->io_inflight)
+            nvme_defer_ack(n);
+        else if (consumed)
+            n->io_deferred_passes++;
+    }
     nvme_service_pending(n, false);
     if (done_empty && !list_empty(&n->done_reqs))
         async_apply_bh((thunk)&n->bh_service);
@@ -834,6 +936,27 @@ closure_function(3, 1, boolean, nvme_probe,
         n->ioq_order--;
     nvme_debug("new controller (version %d.%d.%d), MQES %d, I/O queue order %d",
                NVME_VS_MJR(n->vs), NVME_VS_MNR(n->vs), NVME_VS_TER(n->vs), mqes, n->ioq_order);
+    /* Late CQ head acknowledgement: only for PCI ID 1ae0:001f with NVMe version
+     * 1.3.0 or later, which is what C4 and C4D report. C3, C3D, C4A and N4
+     * report 1.0.0 behind the same PCI ID; QEMU and other controllers keep the
+     * acknowledgement after every pass. */
+    n->defer_cq_head = (pci_get_vendor(d) == GOOGLE_NVME_VID) &&
+                       (pci_get_device(d) == GOOGLE_NVME_DID) &&
+                       (n->vs >= NVME_CQ_DEFER_MIN_VS);
+    n->io_inflight = n->io_unacked = 0;
+    n->io_idle_acks = n->io_busy_acks = n->io_bound_stops = 0;
+    n->io_spurious_cqes = n->io_max_depth = n->io_deferred_passes = 0;
+    n->io_bound_hit = false;
+#ifdef NVME_DEFER_STATS
+    sstring defer_ss = n->defer_cq_head ? ss("on") : ss("off");
+    rprintf("NVMe: cq-defer %s (vendor 0x%x device 0x%x version %d.%d.%d ring %d)\n",
+            defer_ss, pci_get_vendor(d), pci_get_device(d),
+            NVME_VS_MJR(n->vs), NVME_VS_MNR(n->vs), NVME_VS_TER(n->vs),
+            (int)U64_FROM_BIT(n->ioq_order));
+#else
+    if (n->defer_cq_head)
+        rprintf("NVMe: cq-defer on (ring %d)\n", (int)U64_FROM_BIT(n->ioq_order));
+#endif
     n->cmds = allocate_vector(general, NVME_CID_MAX + 1);
     if (n->cmds == INVALID_ADDRESS) {
         msg_err("%s: failed to allocate request vector", func_ss);
