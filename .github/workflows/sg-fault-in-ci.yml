@@ -1,0 +1,27 @@
+name: sg_fault_in CI
+on:
+  push:
+    branches:
+      - sg-fault-in-fix-ci
+      - sg-fault-in-check
+jobs:
+  write-test:
+    name: Runtime write test (${{ matrix.platform }}, 1 vCPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [pc, virt]
+    steps:
+    - name: Check out repository
+      uses: actions/checkout@v4
+    - name: Install tools
+      run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-system-x86 qemu-system-arm
+    - name: Build
+      run: make -j`nproc` PLATFORM=${{ matrix.platform }} TARGET=write image
+    - name: Run write test
+      shell: bash
+      run: |
+        timeout 600 make PLATFORM=${{ matrix.platform }} TARGET=write VCPUS=1 run-noaccel < /dev/null 2>&1 | tee run.log
+        grep -q "write test passed" run.log
