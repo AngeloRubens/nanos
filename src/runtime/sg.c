@@ -184,10 +184,6 @@ boolean sg_fault_in(sg_list sg, u64 n)
         s64 len = MIN(n, sg_buf_len(sgb));
         n -= len;
         volatile u8 *bp = sgb->buf + sgb->offset;
-
-        /* Start from the page boundary, so that the last page is touched too. */
-        len += u64_from_pointer(bp) & PAGEMASK;
-        bp -= u64_from_pointer(bp) & PAGEMASK;
         while (len > 0) {
             (void)*bp;
             bp += PAGESIZE;
