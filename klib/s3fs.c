@@ -18,6 +18,7 @@
 static struct {
     heap h;
     sstring region;
+    sstring endpoint;
     sstring access_key;
     sstring secret;
     struct buffer sha_empty;
@@ -935,19 +936,13 @@ static boolean s3fs_volume_create(heap h, value spec)
         return false;
     }
     vol->bucket = buffer_to_sstring(bucket);
-    const sstring host_prefix = ss(".s3.");
-    const sstring host_suffix = ss(".amazonaws.com");
     bytes bucket_len = buffer_length(bucket);
-    bytes hostname_len = bucket_len + host_prefix.len + s3fs.region.len + host_suffix.len;
+    bytes hostname_len = bucket_len + 1 + s3fs.endpoint.len;
     char *hostname = mem_alloc(h, hostname_len, MEM_NOFAIL);
     init_buffer(&vol->hostname, hostname_len, false, h, hostname);
     runtime_memcpy(hostname, buffer_ref(bucket, 0), bucket_len);
-    bytes offset = bucket_len;
-    runtime_memcpy(hostname + offset, host_prefix.ptr, host_prefix.len);
-    offset += host_prefix.len;
-    runtime_memcpy(hostname + offset, s3fs.region.ptr, s3fs.region.len);
-    offset += s3fs.region.len;
-    runtime_memcpy(hostname + offset, host_suffix.ptr, host_suffix.len);
+    hostname[bucket_len] = '.';
+    runtime_memcpy(hostname + bucket_len + 1, s3fs.endpoint.ptr, s3fs.endpoint.len);
     buffer_produce(&vol->hostname, hostname_len);
     list_init(&vol->objs);
     u8 uuid[UUID_LEN];
@@ -973,6 +968,10 @@ int init(status_handler complete)
         return KLIB_INIT_FAILED;
     }
     s3fs.region = buffer_to_sstring(region);
+    string endpoint = get_string(config, sym_this("endpoint"));
+    if (!endpoint)
+        endpoint = aprintf(h, "s3.%b.amazonaws.com", region);
+    s3fs.endpoint = buffer_to_sstring(endpoint);
     string access_key = get_string(config, sym_this("access_key"));
     if (!access_key) {
         msg_err("s3fs: missing or invalid access key");
