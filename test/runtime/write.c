@@ -565,7 +565,9 @@ static void write_straddle_test(void)
     test_assert(write(fd, wbuf, sizeof(wbuf)) == sizeof(wbuf));
     unsigned char *map = mmap(NULL, sizeof(wbuf), PROT_READ, MAP_PRIVATE, fd, 0);
     test_assert(map != MAP_FAILED);
+    fprintf(stderr, "straddle: before pwrite\n");
     test_assert(pwrite(fd, map + offset, sizeof(rbuf), 0) == sizeof(rbuf));
+    fprintf(stderr, "straddle: after pwrite\n");
     test_assert(pread(fd, rbuf, sizeof(rbuf), 0) == sizeof(rbuf));
     test_assert(!memcmp(rbuf, wbuf + offset, sizeof(rbuf)));
     test_assert(munmap(map, sizeof(wbuf)) == 0);
