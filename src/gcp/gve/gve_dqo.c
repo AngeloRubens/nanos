@@ -127,12 +127,10 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
 
     /* Each packet yields a PKT completion, plus sparse DESC ones: bound the
      * packets in flight so the completion ring cannot overflow. */
-    {
-        u32 complq   = (u32)tx->mask + 1;
-        u32 inflight = complq - (u32)(tx->tags_ntc - tx->tags_ntu);
-        if (inflight >= (complq - complq / GVE_TX_MIN_RE_INTERVAL) / 2)
-            return false;
-    }
+    u32 complq   = (u32)tx->mask + 1;
+    u32 inflight = complq - (u32)(tx->tags_ntc - tx->tags_ntu);
+    if (inflight >= (complq - complq / GVE_TX_MIN_RE_INTERVAL) / 2)
+        return false;
 
     if (qpl && tx->qpl_free_slots < (u32)seg_count)
         return false;
@@ -140,14 +138,11 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
     u16_t tag = tx->free_tags[tx->tags_ntu & tx->mask];
     tx->tags_ntu++;
 
-    {
-        u32 slot = tx->head & tx->mask;
-        struct gve_tx_ctx_desc_dqo *ctx =
-            (struct gve_tx_ctx_desc_dqo *)&tx->desc[slot];
-        zero(ctx, sizeof(*ctx));
-        ctx->cmd_dtype = GVE_DQO_TX_DTYPE_CTX;
-        tx->head++;
-    }
+    struct gve_tx_ctx_desc_dqo *ctx =
+        (struct gve_tx_ctx_desc_dqo *)&tx->desc[tx->head & tx->mask];
+    zero(ctx, sizeof(*ctx));
+    ctx->cmd_dtype = GVE_DQO_TX_DTYPE_CTX;
+    tx->head++;
 
     for (struct pbuf *q = p; q != NULL; q = q->next) {
         u32 slot = tx->head & tx->mask;

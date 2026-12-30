@@ -70,8 +70,8 @@ boolean gve_adminq_release(gve adapter)
             "marking dead");
     adapter->adminq_running = false;
     atomic_clear_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
-    atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_RESETTING);
-    atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_ONGOING_RESET);
+    atomic_set_bit(&adapter->flags, GVE_FLAG_RESETTING);
+    atomic_set_bit(&adapter->flags, GVE_FLAG_ONGOING_RESET);
     return false;
 }
 
@@ -774,7 +774,7 @@ static boolean gve_create_tx_queue(gve adapter, gve_tx_queue tx,
         htobe16(adapter->tx_desc_cnt);
 
     if (!gve_setup_cmd(adapter, cmd))
-        goto err_after_br;
+        goto err_after_timestamps;
 
     tx->mask            = adapter->tx_desc_cnt - 1;
     tx->head = tx->tail = 0;
@@ -792,7 +792,6 @@ static boolean gve_create_tx_queue(gve adapter, gve_tx_queue tx,
     gve_tx_init_gqi(tx);
     return true;
 
-  err_after_br:
   err_after_timestamps:
     deallocate(adapter->general, tx->tx_timestamps,
                adapter->tx_desc_cnt * sizeof(*tx->tx_timestamps));
@@ -1086,7 +1085,7 @@ static boolean gve_create_tx_queue_dqo(gve adapter,
     tx->free_tags = allocate(adapter->general,
                              desc_cnt * sizeof(*tx->free_tags));
     if (tx->free_tags == INVALID_ADDRESS)
-        goto err_br;
+        goto err_timestamps;
 
     /* DQO-QPL: registered bounce slots, managed as a free list. */
     if (adapter->dqo_qpl) {
@@ -1175,7 +1174,6 @@ static boolean gve_create_tx_queue_dqo(gve adapter,
   err_free_tags:
     deallocate(adapter->general, tx->free_tags,
                desc_cnt * sizeof(*tx->free_tags));
-  err_br:
   err_timestamps:
     deallocate(adapter->general, tx->tx_timestamps,
                desc_cnt * sizeof(*tx->tx_timestamps));

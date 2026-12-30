@@ -25,7 +25,7 @@ closure_func_basic(thunk, void, gve_link_task)
     gve adapter = struct_from_closure(gve, link_task);
     gve_debug("link task");
     if (!spin_try(&adapter->global_lock)) {
-        atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY);
+        atomic_set_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY);
         memory_barrier();   /* flag store before the lock re-read (see above) */
         if (!spin_try(&adapter->global_lock))
             return;
@@ -192,20 +192,18 @@ closure_func_basic(thunk, void, gve_reset)
     /* Every deferral implies a dead admin queue, which took a failure exit
      * above. */
     adapter->dma_defer = false;
-    atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
+    atomic_set_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
     gve_netif_set_up(net_if, true);
     gve_turnup_irqs(adapter);
     rprintf("GVE: adapter reset complete\n");
     boolean reset_again = false;
-    {
-        u32 status = pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS);
-        /* Not through the link task, which skips while ONGOING_RESET is set.
-         * Later events are caught by gve_global_unlock. */
-        if (status & GVE_DEVICE_STATUS_LINK_STATUS)
-            netif_set_link_up(net_if);
-        else
-            netif_set_link_down(net_if);
-    }
+    u32 status = pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS);
+    /* Not through the link task, which skips while ONGOING_RESET is set.
+     * Later events are caught by gve_global_unlock. */
+    if (status & GVE_DEVICE_STATUS_LINK_STATUS)
+        netif_set_link_up(net_if);
+    else
+        netif_set_link_down(net_if);
     atomic_clear_bit(&adapter->flags, GVE_FLAG_ONGOING_RESET);
     atomic_clear_bit(&adapter->flags, GVE_FLAG_RESETTING);
     /* Drains that ran during the reset returned early: kick every queue that
@@ -757,7 +755,7 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
     /* No deferral can be pending here: it implies a dead admin queue, which
      * took a failure exit above. */
     adapter->dma_defer = false;
-    atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
+    atomic_set_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
 
     timestamp watchdog_interval = milliseconds(GVE_WATCHDOG_INTERVAL_MS);
     init_timer(&adapter->watchdog_timer);
