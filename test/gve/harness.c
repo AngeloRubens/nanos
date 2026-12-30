@@ -594,7 +594,8 @@ static u32  g_adminq_noanswer_op;
 static boolean g_stalled;
 /* a PFN-0 write: the device scribbles over every block it may still own */
 static boolean g_pfn0_stomp;
-/* arm: after the next PFN-0 acknowledgement the record heap fails one page-sized allocation */
+/* arm: after the next PFN-0 acknowledgement the record heap fails one
+ * page-sized allocation */
 static boolean g_fail_page_after_ack;
 static u32  g_max_tx = 8, g_max_rx = 8;
 static u16  g_desc_opts[8];           /* device options to advertise */
@@ -649,7 +650,8 @@ static int  g_adminq_pfn_writes;      /* number of ADMINQ_PFN writes seen */
  * value; negative: never. */
 static int  g_pfn_hold;
 static boolean g_pfn_zero_pending;
-/* !=0: set g_pfn_hold to this when a nonzero PFN is written (the next release of that page) */
+/* !=0: set g_pfn_hold to this when a nonzero PFN is written (the next release
+ * of that page) */
 static int  g_pfn_hold_on_reg;
 static struct pci_bar *g_dead_bar;    /* a BAR passed to pci_bar_deinit */
 static int  g_dead_bar_access;        /* register accesses after that unmap */
@@ -1078,8 +1080,8 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
                     g_reg_pages = 0;
                     dev_queues_reset();
                     g_pfn_zero_pending = false;
-                    /* A new admin queue restarts the event counter; the page is found through the
-                     * adapter. */
+                    /* A new admin queue restarts the event counter; the
+                     * page is found through the adapter. */
                     gve adapter = (gve)((u8 *)g_reg_bar - offsetof(gve, reg_bar));
                     g_adminq = adapter->adminq;
                     g_evt_cnt = 0; g_dev_cons = 0;

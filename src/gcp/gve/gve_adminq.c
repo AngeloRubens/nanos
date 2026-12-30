@@ -345,9 +345,10 @@ boolean gve_cfg_device_resources(gve adapter)
 
 /*
  * Free memory the device was given.  If an admin command has timed out while
- * dma_defer is set (setup, reset), the device may still use the memory until
- * the admin queue is released: record the block for gve_dma_deferred_done.
- * The block is never written; if no list node can be allocated it is leaked.
+ * dma_defer is set (probe, setup, reset), the device may still use the memory
+ * until the admin queue is released: record the block for
+ * gve_dma_deferred_done.  The block is never written; if no list node can be
+ * allocated it is leaked.
  */
 struct gve_dma_deferred {
     struct gve_dma_deferred *next;
@@ -629,8 +630,9 @@ static void **gve_create_qpl_chunked(gve adapter, u32 num_pages, u32 id)
     return INVALID_ADDRESS;
 }
 
-/* Returns whether the pages may be freed.  They may not if the device refused
- * to unregister the list on a live admin queue: it may still use them. */
+/* Returns whether the pages may be given to gve_dma_free, which defers them if
+ * the admin queue is dead.  They may not if the device refused to unregister
+ * the list on a live admin queue: it may still use them. */
 static boolean gve_unregister_qpl(gve adapter, u32 id)
 {
     struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
@@ -1009,7 +1011,8 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
     rx->desc = NULL;
     if (held) {
         /* The pbuf structs are in rx->pbufs and their data in the page list:
-         * freeing either would leave the stack a dangling pointer.  Leak both. */
+         * freeing either would leave the stack a dangling pointer.
+         * Leak both. */
         msg_err("GVE: RX teardown: queue %d still has buffers held by the "
                 "stack; leaking its pbuf pool and page list", index);
         if (!adapter->raw_addressing)

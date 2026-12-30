@@ -336,7 +336,7 @@ void gve_rx_dqo_fill(gve_rx_dqo_queue rx)
     }
 
     /* A device without buffers sends no completions: flush a partial batch
-     * when it runs low. */
+     * when it runs low, even below the doorbell spacing. */
     if (rx->buf_head != rx->db_head &&
         rx->db_head - rx->compl_head < GVE_RX_BUF_THRESH_DQO) {
         write_barrier();
