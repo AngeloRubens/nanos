@@ -1015,6 +1015,18 @@ static tuple ocifs_lookup(filesystem fs, tuple parent, string name)
     return md;
 }
 
+/* filesystem_set_mtime() fails on a read-only mount. */
+static void ocifs_set_mtime(tuple md, timestamp mtime)
+{
+    value v = value_from_u64(mtime);
+    if (v == INVALID_ADDRESS)
+        return;
+    value old = get(md, sym(mtime));
+    set(md, sym(mtime), v);
+    if (old)
+        deallocate_value(old);
+}
+
 static int ocifs_get_fsfile(filesystem fs, tuple md, fsfile *f)
 {
     ocifs_volume vol = (ocifs_volume)fs;
@@ -1034,7 +1046,7 @@ static int ocifs_get_fsfile(filesystem fs, tuple md, fsfile *f)
             if (!fsf)
                 return -ENOMEM;
             fsfile_set_length(&fsf->f, len);
-            filesystem_set_mtime(fs, md, mtime);
+            ocifs_set_mtime(md, mtime);
         }
     }
     fsfile_reserve(&obj->f->f);
