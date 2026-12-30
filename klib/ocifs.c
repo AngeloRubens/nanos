@@ -129,7 +129,8 @@ static u64 ocifs_mem_alloc(heap h, bytes len)
             chunk >>= 1;
         u64 p = allocate_u64((heap)heap_physical(kh), chunk);
         if (p != INVALID_PHYSICAL) {
-            map(v + mapped, p, chunk, pageflags_writable(pageflags_memory()));
+            /* small pages: QEMU TCG leaves stale translations when a block mapping is removed */
+            map(v + mapped, p, chunk, pageflags_minpage(pageflags_writable(pageflags_memory())));
             mapped += chunk;
         } else if (chunk > PAGESIZE) {
             chunk >>= 1;
