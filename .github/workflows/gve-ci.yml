@@ -10,6 +10,8 @@ on:
       - 'gve-tests-red'
       - 'gve-fixes'
       - 'gve-clean-ci'
+      - 'gve-wdstamp-ci'
+      - 'check/gve-wdstamp*'
       - 'check/gve-clean-*'
   workflow_dispatch:
 
