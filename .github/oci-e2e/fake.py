@@ -1,0 +1,94 @@
+import base64, json, socket, ssl, sys, threading, time, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+P = sys.argv[1] + '/pki'
+PUB = '10.99.0.1'
+store = {}
+T0 = time.time()
+def log(*a): print('%8.3f' % (time.time() - T0), *a, flush=True)
+
+def dns():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('127.0.0.1', 53))
+    while True:
+        d, a = s.recvfrom(512)
+        i = 12
+        while d[i]: i += d[i] + 1
+        q = d[12:i+5]; qtype = int.from_bytes(d[i+1:i+3], 'big')
+        ans = b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04' + socket.inet_aton(PUB) if qtype == 1 else b''
+        s.sendto(d[:2] + b'\x81\x80\x00\x01' + (b'\x00\x01' if ans else b'\x00\x00') + b'\x00\x00\x00\x00' + q + ans, a)
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def log_message(self, *a): pass
+    def reply(self, code, body=b'', hdrs=(), head=False, clen=None):
+        self.send_response(code)
+        for k, v in hdrs: self.send_header(k, v)
+        self.send_header('Content-Length', str(len(body) if clen is None else clen))
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        if not head: self.wfile.write(body)
+        self.close_connection = True
+    def body(self):
+        return self.rfile.read(int(self.headers.get('Content-Length', 0)))
+    def do_GET(self): self.handle_any('GET')
+    def do_PUT(self): self.handle_any('PUT')
+    def do_POST(self): self.handle_any('POST')
+    def do_HEAD(self): self.handle_any('HEAD')
+    def do_DELETE(self): self.handle_any('DELETE')
+    def handle_any(self, m):
+        body = self.body() if m in ('PUT', 'POST') else b''
+        u = urllib.parse.urlsplit(self.path); path = u.path
+        noisy = 'metrics' in path or 'actions/push' in path or 'logs' in path
+        if not noisy: log(m, self.path[:120], len(body))
+        if path == '/opc/v2/instance/':
+            return self.reply(200, json.dumps({'region': 'eu-milan-1', 'canonicalRegionName': 'eu-milan-1',
+                'compartmentId': 'fakecompartment', 'id': 'fakeinstance', 'availabilityDomain': 'AD-1',
+                'hostname': 'fake'}).encode())
+        if path.startswith('/opc/v2/identity/'):
+            f = {'cert.pem': 'cert.pem', 'key.pem': 'key.pem', 'intermediate.pem': 'inter.pem'}[path.rsplit('/', 1)[1]]
+            return self.reply(200, open(P + '/' + f, 'rb').read())
+        if path == '/v1/x509':
+            b = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b'=').decode()
+            tok = b({'alg': 'RS256'}) + '.' + b({'exp': int(time.time()) + 3600}) + '.c2ln'
+            return self.reply(200, json.dumps({'token': tok}).encode())
+        if path == '/n' or path == '/n/': return self.reply(200, b'"fakens"')
+        if 'metrics' in path:
+            for d in sorted(set(s.get('dimensions', {}).get('device', '') for s in json.loads(body)['metricData'])):
+                if d: log('METRIC_DEVICE', d)
+        if noisy: return self.reply(200, b'{"failedMetricsCount":0}')
+        parts = path.split('/', 6)
+        if len(parts) >= 6 and parts[5] == 'o':
+            if len(parts) == 6 or not parts[6]:
+                q = urllib.parse.parse_qs(u.query)
+                pre = q.get('prefix', [''])[0]
+                objs, pres = [], set()
+                for k, v in sorted(store.items()):
+                    if not k.startswith(pre): continue
+                    rest = k[len(pre):]
+                    if '/' in rest: pres.add(pre + rest.split('/')[0] + '/')
+                    else: objs.append({'name': k, 'size': len(v), 'timeModified': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})
+                return self.reply(200, json.dumps({'objects': objs, 'prefixes': sorted(pres)}, ensure_ascii=False).encode())
+            key = urllib.parse.unquote(parts[6])
+            lm = [('Last-Modified', self.date_time_string())]
+            if m == 'PUT': store[key] = body; return self.reply(200)
+            if key not in store: return self.reply(404, b'{"code":"ObjectNotFound"}', head=m == 'HEAD')
+            v = store[key]
+            if m == 'HEAD': return self.reply(200, hdrs=lm, head=True, clen=len(v))
+            if m == 'DELETE': del store[key]; return self.reply(204)
+            r = self.headers.get('Range')
+            if r:
+                a, z = r[6:].split('-')
+                if int(a) >= len(v): return self.reply(416, b'{"code":"InvalidRange"}')
+                return self.reply(206, v[int(a):int(z)+1], lm)
+            return self.reply(200, v, lm)
+        if path.endswith('/actions/renameObject'):
+            j = json.loads(body); store[j['newName']] = store.pop(j['sourceName']); return self.reply(200)
+        return self.reply(404, b'{}')
+
+threading.Thread(target=dns, daemon=True).start()
+a = ThreadingHTTPServer(('127.0.0.1', 80), H)
+threading.Thread(target=a.serve_forever, daemon=True).start()
+b = ThreadingHTTPServer((PUB, 443), H)
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(P + '/scert.pem', P + '/skey.pem')
+b.socket = c.wrap_socket(b.socket, server_side=True, do_handshake_on_connect=False)
+log('ready')
+b.serve_forever()
