@@ -432,7 +432,7 @@ static void tcp_dbg_report(void)
 {
     static u64 last_ns;
     static u32 last_sum;
-    u32 sum = tcp_dbg_syn_drop_backlog + tcp_dbg_ack_drop_backlog + tcp_dbg_max_pending;
+    u32 sum = tcp_dbg_cookie_prev + tcp_dbg_syn_drop_backlog + tcp_dbg_ack_drop_backlog + tcp_dbg_max_pending;
     for (int i = 0; i < 8; i++)
         sum += tcp_dbg_rst[i];
     u64 tn = nsec_from_timestamp(now(CLOCK_ID_MONOTONIC_RAW));
@@ -440,6 +440,7 @@ static void tcp_dbg_report(void)
         return;
     last_ns = tn;
     last_sum = sum;
+    rprintf("TCPDBG cookieprev %d\n", tcp_dbg_cookie_prev);
     rprintf("TCPDBG syndrop %d ackdrop %d maxpend %d rst %d %d %d %d %d %d %d %d\n",
             tcp_dbg_syn_drop_backlog, tcp_dbg_ack_drop_backlog, tcp_dbg_max_pending,
             tcp_dbg_rst[0], tcp_dbg_rst[1], tcp_dbg_rst[2], tcp_dbg_rst[3],

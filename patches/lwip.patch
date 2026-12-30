@@ -27,7 +27,7 @@ index a0e5958..c3a6633 100644
                  pcb->local_port, pcb->remote_port);
        }
 diff --git a/src/core/tcp_in.c b/src/core/tcp_in.c
-index af4ba67..92df108 100644
+index af4ba67..71b0eaa 100644
 --- a/src/core/tcp_in.c
 +++ b/src/core/tcp_in.c
 @@ -609,6 +609,7 @@ aborted:
@@ -38,7 +38,47 @@ index af4ba67..92df108 100644
        tcp_rst(NULL, tcphdr->ackno, tcphdr->seqno + tcp_data.len, &ip_data->current_iphdr_dest,
                &ip_data->current_iphdr_src, tcphdr->dest, tcphdr->src);
      }
-@@ -843,6 +844,12 @@ tcp_listen_new_conn(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct t
+@@ -679,9 +680,8 @@ u8_t tcp_syncookie_secret[TCP_SYNCOOKIE_SECRET_SIZE];
+  * @return cookie value
+  */
+ static u32_t
+-tcp_syncookie_calc(struct tcp_hdr *tcphdr, struct ip_globals *ip_data)
++tcp_syncookie_calc(struct tcp_hdr *tcphdr, struct ip_globals *ip_data, u32_t t)
+ {
+-  u32_t t = (tcp_ticks >> 7);   /* increments every 64 seconds */
+   md5_context md_ctx;
+   u8_t hash[16];
+ 
+@@ -747,7 +747,7 @@ tcp_syncookie_send(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tc
+     }
+   }
+ 
+-  cookie = ((mss_idx << 24) | tcp_syncookie_calc(tcphdr, ip_data)) + tcphdr->seqno;
++  cookie = ((mss_idx << 24) | tcp_syncookie_calc(tcphdr, ip_data, tcp_ticks >> 7)) + tcphdr->seqno;
+   tcp_synack(pcb, cookie, tcphdr->seqno + tcp_data->len, &ip_data->current_iphdr_dest, &ip_data->current_iphdr_src,
+              tcphdr->dest, tcphdr->src);
+ }
+@@ -765,10 +765,16 @@ tcp_syncookie_recv(struct tcp_hdr *tcphdr, struct ip_globals *ip_data)
+ {
+   u32_t cookie = tcphdr->ackno - tcphdr->seqno; /* Reverse the sum with seqno done when sending the cookie. */
+ 
+-  if ((cookie & 0xf8ffffff) == tcp_syncookie_calc(tcphdr, ip_data))
++  u32_t t = tcp_ticks >> 7;     /* increments every 64 seconds */
++
++  if ((cookie & 0xf8ffffff) == tcp_syncookie_calc(tcphdr, ip_data, t))
++    return (cookie >> 24) & 0x07;
++  /* a cookie sent just before the counter moved is still good */
++  if ((cookie & 0xf8ffffff) == tcp_syncookie_calc(tcphdr, ip_data, t - 1)) {
++    tcp_dbg_cookie_prev++;
+     return (cookie >> 24) & 0x07;
+-  else
+-    return -1;
++  }
++  return -1;
+ }
+ 
+ #endif
+@@ -843,6 +849,13 @@ tcp_listen_new_conn(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct t
    return npcb;
  }
  
@@ -47,11 +87,12 @@ index af4ba67..92df108 100644
 +u32_t tcp_dbg_ack_drop_backlog;
 +u16_t tcp_dbg_max_pending;
 +u32_t tcp_dbg_rst[8];
++u32_t tcp_dbg_cookie_prev;
 +
  /**
   * Called by tcp_input() when a segment arrives for a listening
   * connection (from tcp_input()).
-@@ -879,6 +886,7 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
+@@ -879,6 +892,7 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
        /* Drop a valid cookie ACK while the backlog is full, before allocating a PCB. */
        tcp_lock(pcb);
        if (pcb->accepts_pending >= pcb->backlog) {
@@ -59,7 +100,7 @@ index af4ba67..92df108 100644
          tcp_unlock(pcb);
          return NULL;
        }
-@@ -896,6 +904,7 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
+@@ -896,6 +910,7 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
  #endif
      LWIP_DEBUGF(TCP_RST_DEBUG, ("tcp_listen_input: ACK in LISTEN, sending reset\n"));
      tcp_lock(pcb);
@@ -67,7 +108,7 @@ index af4ba67..92df108 100644
      tcp_rst((const struct tcp_pcb *)pcb, tcphdr->ackno, tcphdr->seqno + tcp_data->len, &ip_data->current_iphdr_dest,
              &ip_data->current_iphdr_src, tcphdr->dest, tcphdr->src);
      tcp_unlock(pcb);
-@@ -904,6 +913,7 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
+@@ -904,6 +919,7 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
  #if TCP_LISTEN_BACKLOG
      tcp_lock(pcb);
      if (pcb->accepts_pending >= pcb->backlog) {
@@ -75,7 +116,7 @@ index af4ba67..92df108 100644
        tcp_unlock(pcb);
        LWIP_DEBUGF(TCP_DEBUG, ("tcp_listen_input: listen backlog exceeded for port %"U16_F"\n", tcphdr->dest));
        return NULL;
-@@ -1004,6 +1014,7 @@ tcp_timewait_input(struct tcp_pcb *pcb, struct tcp_hdr *tcphdr, struct tcp_input
+@@ -1004,6 +1020,7 @@ tcp_timewait_input(struct tcp_pcb *pcb, struct tcp_hdr *tcphdr, struct tcp_input
      SYS_ARCH_UNLOCK(&tcp_mutex);
      tcp_lock(pcb);
      if (rst) {
@@ -83,7 +124,7 @@ index af4ba67..92df108 100644
        tcp_rst(pcb, tcphdr->ackno, tcphdr->seqno + tcp_data->len, &ip_data->current_iphdr_dest,
                &ip_data->current_iphdr_src, tcphdr->dest, tcphdr->src);
      } else {
-@@ -1161,6 +1172,7 @@ tcp_process(struct tcp_pcb *pcb, struct tcp_seg *inseg, struct tcp_input_parsed
+@@ -1161,6 +1178,7 @@ tcp_process(struct tcp_pcb *pcb, struct tcp_seg *inseg, struct tcp_input_parsed
        /* received ACK? possibly a half-open connection */
        else if (flags & TCP_ACK) {
          /* send a RST to bring the other side in a non-synchronized state. */
@@ -91,7 +132,7 @@ index af4ba67..92df108 100644
          tcp_rst(pcb, ackno, seqno + tcp_data->len, &ip_data->current_iphdr_dest,
                  &ip_data->current_iphdr_src, tcphdr->dest, tcphdr->src);
          /* Resend SYN immediately (don't wait for rto timeout) to establish
-@@ -1198,6 +1210,9 @@ tcp_process(struct tcp_pcb *pcb, struct tcp_seg *inseg, struct tcp_input_parsed
+@@ -1198,6 +1216,9 @@ tcp_process(struct tcp_pcb *pcb, struct tcp_seg *inseg, struct tcp_input_parsed
              LWIP_ASSERT("syn_pending != 0", pcb->listener->syn_pending != 0);
              pcb->listener->syn_pending--;
              pcb->listener->accepts_pending++;
@@ -101,7 +142,7 @@ index af4ba67..92df108 100644
              LWIP_ASSERT("accepts_pending != 0", pcb->listener->accepts_pending != 0);
              tcp_unlock(pcb->listener);
              tcp_set_flags(pcb, TF_BACKLOGPEND);
-@@ -1236,6 +1251,7 @@ tcp_process(struct tcp_pcb *pcb, struct tcp_seg *inseg, struct tcp_input_parsed
+@@ -1236,6 +1257,7 @@ tcp_process(struct tcp_pcb *pcb, struct tcp_seg *inseg, struct tcp_input_parsed
            }
          } else {
            /* incorrect ACK number, send RST */
@@ -110,10 +151,10 @@ index af4ba67..92df108 100644
                    &ip_data->current_iphdr_src, tcphdr->dest, tcphdr->src);
          }
 diff --git a/src/include/lwip/tcp.h b/src/include/lwip/tcp.h
-index 4c2f0d6..5cd93a3 100644
+index 4c2f0d6..3ea6662 100644
 --- a/src/include/lwip/tcp.h
 +++ b/src/include/lwip/tcp.h
-@@ -469,6 +469,11 @@ void             tcp_backlog_accepted(struct tcp_pcb* pcb);
+@@ -469,6 +469,12 @@ void             tcp_backlog_accepted(struct tcp_pcb* pcb);
  void             tcp_recved  (struct tcp_pcb *pcb, tcpwnd_size_t len);
  err_t            tcp_bind    (struct tcp_pcb *pcb, const ip_addr_t *ipaddr,
                                u16_t port);
@@ -122,6 +163,7 @@ index 4c2f0d6..5cd93a3 100644
 +extern u32_t tcp_dbg_ack_drop_backlog;
 +extern u16_t tcp_dbg_max_pending;
 +extern u32_t tcp_dbg_rst[8];
++extern u32_t tcp_dbg_cookie_prev;
  void             tcp_bind_netif(struct tcp_pcb *pcb, const struct netif *netif);
  err_t            tcp_connect (struct tcp_pcb *pcb, const ip_addr_t *ipaddr,
                                u16_t port, tcp_connected_fn connected);
