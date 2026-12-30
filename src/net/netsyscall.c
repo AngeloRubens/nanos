@@ -427,8 +427,28 @@ static void netsock_tcp_put(struct tcp_pcb * tcp_lw)
     tcp_unref(tcp_lw);
 }
 
+/* benchmark only: print the lwIP counters when they changed, at most once per second */
+static void tcp_dbg_report(void)
+{
+    static u64 last_ns;
+    static u32 last_sum;
+    u32 sum = tcp_dbg_syn_drop_backlog + tcp_dbg_ack_drop_backlog + tcp_dbg_max_pending;
+    for (int i = 0; i < 8; i++)
+        sum += tcp_dbg_rst[i];
+    u64 tn = nsec_from_timestamp(now(CLOCK_ID_MONOTONIC_RAW));
+    if (tn - last_ns < 1000000000ull || sum == last_sum)
+        return;
+    last_ns = tn;
+    last_sum = sum;
+    rprintf("TCPDBG syndrop %d ackdrop %d maxpend %d rst %d %d %d %d %d %d %d %d\n",
+            tcp_dbg_syn_drop_backlog, tcp_dbg_ack_drop_backlog, tcp_dbg_max_pending,
+            tcp_dbg_rst[0], tcp_dbg_rst[1], tcp_dbg_rst[2], tcp_dbg_rst[3],
+            tcp_dbg_rst[4], tcp_dbg_rst[5], tcp_dbg_rst[6], tcp_dbg_rst[7]);
+}
+
 static void netsock_tcp_close(netsock s, struct tcp_pcb *tcp_lw)
 {
+    tcp_dbg_report();
     netsock_lock(s);
     if (s->info.tcp.state != TCP_SOCK_UNDEFINED) {
         tcp_close(tcp_lw);
@@ -2294,6 +2314,7 @@ closure_function(5, 1, sysreturn, accept_bh,
 
     context ctx = context_from_closure(closure_self());
 
+    tcp_dbg_report();
     while ((child = dequeue(s->incoming)) != INVALID_ADDRESS) {
         if (child->info.tcp.state == TCP_SOCK_UNDEFINED)
             /* The peer is gone before this connection could be accepted; drop it here. */
