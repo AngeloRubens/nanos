@@ -203,6 +203,19 @@ static boolean ocifs_last_modified_day_test(heap h)
     return true;
 }
 
+static boolean ocifs_label_test(heap h)
+{
+    char label[16];
+    buffer bucket = alloca_wrap_cstring("bkt");
+    ocifs_test_assert(ocifs_label(label, sizeof(label), bucket, 0) &&
+                      !runtime_strcmp(sstring_from_cstring(label, sizeof(label)), ss("oci:bkt")));
+    ocifs_test_assert(ocifs_label(label, sizeof(label), bucket, 1) &&
+                      !runtime_strcmp(sstring_from_cstring(label, sizeof(label)), ss("oci:bkt:2")));
+    ocifs_test_assert(ocifs_label(label, 8, bucket, 0));
+    ocifs_test_assert(!ocifs_label(label, 8, bucket, 1));
+    return true;
+}
+
 static boolean ocifs_ns_backoff_test(heap h)
 {
     static const u64 secs[] = {20, 40, 80, 160, 300, 300};
@@ -334,6 +347,7 @@ test_func TESTS[] = {
     ocifs_last_modified_test,
     ocifs_last_modified_day_test,
     ocifs_ns_backoff_test,
+    ocifs_label_test,
     ocifs_list_test,
     ocifs_list_last_page_test,
     ocifs_list_escape_test,

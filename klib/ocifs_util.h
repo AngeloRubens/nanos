@@ -18,6 +18,7 @@ tuple ocifs_list_parse(heap h, buffer body);
 string ocifs_list_next(tuple list);
 string ocifs_list_entry_name(value e, boolean dirs);
 timestamp ocifs_ns_backoff(timestamp delay);
+boolean ocifs_label(char *dest, bytes size, buffer bucket, u64 nth);
 boolean ocifs_overlay(buffer dest, buffer base, buffer data, u64 offset);
 
 #endif

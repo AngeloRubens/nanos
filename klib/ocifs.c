@@ -1259,7 +1259,8 @@ closure_func_basic(fs_init_handler, void, ocifs_fs_init,
     apply(complete, INVALID_ADDRESS, timm_oom);
 }
 
-static boolean ocifs_volume_create(heap h, value spec)
+/* nth is the number of preceding entries for the same bucket. */
+static boolean ocifs_volume_create(heap h, value spec, u64 nth)
 {
     string bucket = get_string(spec, sym_this("name"));
     if (!bucket) {
@@ -1267,7 +1268,7 @@ static boolean ocifs_volume_create(heap h, value spec)
         return false;
     }
     char label[VOLUME_LABEL_MAX_LEN];
-    if (rsnprintf(label, sizeof(label), "oci:%b", bucket) >= sizeof(label)) {
+    if (!ocifs_label(label, sizeof(label), bucket, nth)) {
         msg_err("ocifs: bucket name '%b' too long", bucket);
         return false;
     }
@@ -1300,8 +1301,16 @@ static boolean ocifs_volume_create(heap h, value spec)
 static void ocifs_mount(void)
 {
     value spec;
-    for (int i = 0; (spec = get(ocifs.buckets, integer_key(i))); i++)
-        ocifs_volume_create(ocifs.h, spec);
+    for (int i = 0; (spec = get(ocifs.buckets, integer_key(i))); i++) {
+        string bucket = get_string(spec, sym_this("name"));
+        u64 nth = 0;
+        for (int j = 0; bucket && j < i; j++) {
+            string other = get_string(get(ocifs.buckets, integer_key(j)), sym_this("name"));
+            if (other && buffer_compare(bucket, other))
+                nth++;
+        }
+        ocifs_volume_create(ocifs.h, spec, nth);
+    }
 }
 
 static void ocifs_ns_get(void);

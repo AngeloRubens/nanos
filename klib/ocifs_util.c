@@ -107,6 +107,14 @@ boolean ocifs_rename_body(buffer dest, sstring src, sstring dst)
            ocifs_put(dest, ss("\"}"));
 }
 
+/* The label of the nth further mount of a bucket is suffixed, as labels identify volumes. */
+boolean ocifs_label(char *dest, bytes size, buffer bucket, u64 nth)
+{
+    int n = nth ? rsnprintf(dest, size, "oci:%b:%ld", bucket, nth + 1) :
+                  rsnprintf(dest, size, "oci:%b", bucket);
+    return n > 0 && (bytes)n < size;
+}
+
 timestamp ocifs_ns_backoff(timestamp delay)
 {
     return MIN(delay * 2, OCIFS_NS_RETRY_CAP);
