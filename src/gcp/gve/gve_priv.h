@@ -442,31 +442,6 @@ struct gve_rx_desc {
     u16 flags_seq;
 } __attribute__((packed));
 
-struct gve_stats_tx {
-    u64 cnt;              /* packets sent */
-    u64 bytes;            /* bytes sent */
-    u64 bad_compl_tag;    /* completion with invalid/unexpected tag */
-    u64 queue_stop;       /* times TX ring stopped (HW ring full) */
-    u64 queue_wakeup;     /* times TX ring woken after stop */
-    u64 missing_tx_comp;  /* packets past completion deadline */
-    u64 doorbells;        /* doorbell writes issued */
-    u64 tx_dropped;       /* packets dropped (re-queue found the ring full) */
-};
-
-struct gve_stats_rx {
-    u64 cnt;            /* packets received */
-    u64 bytes;          /* bytes received */
-    u64 rx_copy;        /* packets received via copy path */
-    u64 rx_dropped;     /* packets dropped (error or alloc failure) */
-    u64 refil_partial;  /* RX refill posted fewer buffers than requested */
-    u64 empty_rx_ring;  /* watchdog kicks after a failed refill */
-    u64 bad_req_id;     /* completion with out-of-range buffer id */
-};
-
-struct gve_stats_dev {
-    u64 wd_expired;     /* watchdog-triggered resets */
-};
-
 #define GVE_BUF_RING_SIZE       4096   /* software TX queue depth */
 #define GVE_TX_RESUME_THRESH    8      /* wake when >= this many HW slots free */
 #define GVE_TX_DOORBELL_BATCH   64     /* max packets per doorbell write */
@@ -507,8 +482,6 @@ typedef struct gve_tx_queue {
     struct pbuf **pending;  /* RDA mode: in-flight pbuf per descriptor slot */
     struct gve_queue_resources *q_res;
 
-    struct gve_stats_tx tx_stats;
-
     /* Submit time per packet, on its first descriptor slot; 0 on the others
      * and on retired slots. */
     timestamp *tx_timestamps;
@@ -541,8 +514,6 @@ typedef struct gve_rx_queue {
     closure_struct(thunk, irq_handler);
     closure_struct(thunk, service);
     struct gve_queue_resources *q_res;
-
-    struct gve_stats_rx rx_stats;
 
     boolean first_interrupt;      /* set to true on first IRQ arrival */
     u16   no_interrupt_event_cnt; /* increments if completions arrive but no IRQ */
@@ -598,8 +569,6 @@ typedef struct gve_tx_dqo_queue {
     timestamp   *miss_times;   /* set on MISS, cleared on retire */
     timestamp   *tx_timestamps; /* per-packet submit time (watchdog) */
     struct gve_queue_resources  *q_res;
-
-    struct gve_stats_tx tx_stats;
     boolean    stuck;
 
     /* DQO-QPL: free list of bounce slots, so that the slots of a missed packet
@@ -646,8 +615,6 @@ typedef struct gve_rx_dqo_queue {
     closure_struct(thunk, service);
     struct gve_queue_resources *q_res;
     u32                          db_idx;  /* cached from q_res->db_index at create */
-
-    struct gve_stats_rx rx_stats;
 
     boolean first_interrupt;
     u16   no_interrupt_event_cnt;
@@ -709,21 +676,19 @@ typedef struct gve {
     struct spinlock global_lock;  /* held during full reset sequence */
     struct timer watchdog_timer;
     closure_struct(timer_handler, watchdog_task);
-    /* Page lists to unregister once every queue is destroyed.  base/bytes: a
-     * contiguous block; chunks/num_pages: a chunked list; neither: no
-     * memory. */
+    /* Page lists to unregister once every queue is destroyed, indexed by id.
+     * base/bytes: a contiguous block; chunks/num_pages: a chunked list;
+     * neither: no memory. */
     struct {
-        u32 id;
+        boolean pending;
         void *base;
         u64 bytes;
         void **chunks;
         u32 num_pages;
     } qpl_unreg[2 * GVE_MAX_IO_QUEUES];
-    u32 qpl_unreg_n;
     u32 next_monitored_tx_qid;   /* rotation cursor for watchdog TX/RX checks */
     u64 *wd_seen;                /* watchdog scratch bitmap, one bit per TX tag */
     u32 wd_seen_words;
-    struct gve_stats_dev dev_stats;
     u16 mtu;
 } *gve;
 
@@ -764,7 +729,7 @@ static inline boolean gve_dma_deferring(gve adapter)
     return adapter->dma_defer && !adapter->adminq_running;
 }
 void    gve_dma_free(gve adapter, void *p, bytes size);
-void    gve_dma_defer_pbufs(gve adapter, struct pbuf **pbufs, u32 n);
+void    gve_free_pbufs(gve adapter, struct pbuf **pbufs, u32 n);
 void    gve_dma_deferred_done(gve adapter, boolean released);
 boolean gve_adminq_setup(gve adapter);
 boolean gve_adminq_release(gve adapter);

@@ -161,40 +161,31 @@ static void gve_tx_drain_gqi(gve_tx_queue tx)
         if (free < GVE_TX_RESUME_THRESH)
             return;
         tx->running = true;
-        tx->tx_stats.queue_wakeup++;
         memory_barrier();
     }
 
     u32 pkts = 0;
     struct pbuf *p;
     while ((p = dequeue(tx->br)) != INVALID_ADDRESS) {
-        u16_t tot_len = p->tot_len;
         boolean sent  = qpl ? gve_tx_write_qpl(tx, p)
                             : gve_tx_write_rda(tx, p);
         if (!sent) {
             /* Re-queue.  Other producers may have filled the ring: then the
              * queue's reference is dropped here. */
-            if (!enqueue(tx->br, p)) {
+            if (!enqueue(tx->br, p))
                 pbuf_free(p);
-                tx->tx_stats.tx_dropped++;
-            }
             tx->running = false;
-            tx->tx_stats.queue_stop++;
             memory_barrier();
             break;
         }
         if (qpl)
             pbuf_free(p);
 
-        tx->tx_stats.cnt++;
-        tx->tx_stats.bytes += tot_len;
-
         if (++pkts >= GVE_TX_DOORBELL_BATCH) {
             write_barrier();
             pci_bar_write_4(&adapter->db_bar,
                             tx->db_idx * sizeof(u32),
                             htobe32(tx->head));
-            tx->tx_stats.doorbells++;
             pkts = 0;
         }
     }
@@ -203,7 +194,6 @@ static void gve_tx_drain_gqi(gve_tx_queue tx)
         pci_bar_write_4(&adapter->db_bar,
                         tx->db_idx * sizeof(u32),
                         htobe32(tx->head));
-        tx->tx_stats.doorbells++;
     }
 }
 
@@ -296,7 +286,6 @@ void gve_rx_fill(gve_rx_queue rx)
 /* Drop the packet being assembled; more: further buffers of it follow. */
 static void gve_rx_drop_pkt(gve_rx_queue rx, boolean more)
 {
-    rx->rx_stats.rx_dropped++;
     rx->drop_pkt = more;
     if (rx->ctx_head) {
         pbuf_free(rx->ctx_head);
@@ -375,19 +364,14 @@ closure_func_basic(thunk, void, gve_rx_service)
                     pbuf_ref(p);
                 } else {
                     p = pbuf_alloc(PBUF_RAW, frag_len, PBUF_RAM);
-                    if (!p) {
-                        rx->rx_stats.rx_dropped++;
+                    if (!p)
                         continue;
-                    }
                     pbuf_take(p, payload, frag_len);
-                    rx->rx_stats.rx_copy++;
                 }
                 p->napi_id = net_get_napi_id(net_if->num, rx->idx);
                 err_t err = net_if->input(p, net_if);
                 if (err != ERR_OK)
                     pbuf_free(p);
-                rx->rx_stats.cnt++;
-                rx->rx_stats.bytes += frag_len;
             } else {
                 /* Multi-buffer packet: copy and chain (pool pbufs hold one
                  * buffer). */
@@ -397,7 +381,6 @@ closure_func_basic(thunk, void, gve_rx_service)
                     continue;
                 }
                 pbuf_take(p, payload, frag_len);
-                rx->rx_stats.rx_copy++;
                 if (first)
                     rx->ctx_head = p;
                 else
@@ -405,13 +388,10 @@ closure_func_basic(thunk, void, gve_rx_service)
                 if (!cont) {               /* end of packet: deliver chain */
                     struct pbuf *pkt = rx->ctx_head;
                     rx->ctx_head = NULL;
-                    u16 tot = pkt->tot_len;
                     pkt->napi_id = net_get_napi_id(net_if->num, rx->idx);
                     err_t err = net_if->input(pkt, net_if);
                     if (err != ERR_OK)
                         pbuf_free(pkt);
-                    rx->rx_stats.cnt++;
-                    rx->rx_stats.bytes += tot;
                 }
             }
         }

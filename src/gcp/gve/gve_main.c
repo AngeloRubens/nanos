@@ -338,7 +338,6 @@ static boolean gve_watchdog_dqo_tx(gve adapter, gve_tx_dqo_queue tx, u32 ri,
         if (gve_stamp_expired(ts, now_ts, deadline) && !gve_tag_seen(seen, s))
             missed_tx++;
     }
-    tx->tx_stats.missing_tx_comp += missed_tx;
     if (missed_tx > GVE_TX_STUCK_THRESHOLD) {
         msg_err("GVE: DQO TX queue %d: %u stuck completions "
                 "(threshold %u), scheduling reset",
@@ -414,7 +413,6 @@ static void gve_watchdog_dqo_kick(gve adapter, u32 kicked)
     for (u32 i = 0; i < adapter->num_queues; i++) {
         gve_rx_dqo_queue rx = &adapter->rx_dqo[i];
         if (rx->empty_rx_queue > 0) {
-            rx->rx_stats.empty_rx_ring++;
             rx->empty_rx_queue = 0;
             async_apply((thunk)&rx->service);
         }
@@ -478,10 +476,8 @@ static boolean gve_watchdog_gqi_tx(gve_tx_queue tx, u32 ri, u32 tail,
         timestamp ts = tx->tx_timestamps[s & tx->mask];
         if (!ts)
             continue;  /* seg descriptor or already retired */
-        if (gve_stamp_expired(ts, now_ts, deadline)) {
-            tx->tx_stats.missing_tx_comp++;
+        if (gve_stamp_expired(ts, now_ts, deadline))
             missed_tx++;
-        }
     }
     if (missed_tx <= GVE_TX_STUCK_THRESHOLD)
         return false;
@@ -531,7 +527,6 @@ static void gve_watchdog_gqi_kick(gve adapter, u32 kicked)
     for (u32 i = 0; i < adapter->num_queues; i++) {
         gve_rx_queue rx = &adapter->rx[i];
         if (rx->empty_rx_queue > 2) {
-            rx->rx_stats.empty_rx_ring++;
             rx->empty_rx_queue = 0;
             async_apply((thunk)&rx->service);
         }
@@ -596,11 +591,9 @@ static boolean gve_watchdog_scan(gve adapter)
     boolean complete = adapter->dqo ?
         gve_watchdog_scan_dqo(adapter, now_ts, deadline, &fire, &any_stuck) :
         gve_watchdog_scan_gqi(adapter, now_ts, deadline, &fire, &any_stuck);
-    if (complete && any_stuck) {
-        adapter->dev_stats.wd_expired++;
+    if (complete && any_stuck)
         fire |= !atomic_test_and_set_bit(&adapter->flags,
                                          GVE_FLAG_RESETTING);
-    }
     return fire;
 }
 

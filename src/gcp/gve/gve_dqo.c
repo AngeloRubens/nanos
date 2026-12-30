@@ -47,40 +47,22 @@ static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
         read_barrier();
 
         u8 type = (u8)((itg >> GVE_DQO_COMPL_TYPE_SHIFT) & 0x7);  /* bits[13:11] */
-        if (type == GVE_DQO_COMPL_TYPE_PKT) {
-            /* A miss reported as a PKT completion. */
-            if (c->completion_tag & GVE_DQO_ALT_MISS_COMPL_BIT) {
-                u16_t tag = c->completion_tag & tx->mask;
-                /* Record a miss only for an in-flight tag. */
-                if (!tx->seg_counts[tag])
-                    tx->tx_stats.bad_compl_tag++;
-                else if (!tx->miss_times[tag])
-                    tx->miss_times[tag] = now(CLOCK_ID_MONOTONIC);
-            } else {
-                u16_t tag = c->completion_tag & tx->mask;
-                if (!tx->seg_counts[tag]) {
-                    /* Stale or duplicate: a really lost completion is caught
-                     * by the watchdog. */
-                    msg_err("GVE: DQO TX invalid completion tag %u", tag);
-                    tx->tx_stats.bad_compl_tag++;
-                } else {
-                    gve_tx_dqo_retire(tx, tag);
-                }
-            }
-        } else if (type == GVE_DQO_COMPL_TYPE_MISS) {
-            u16_t tag = c->completion_tag & tx->mask;
-            if (!tx->seg_counts[tag])
-                tx->tx_stats.bad_compl_tag++;
-            else if (!tx->miss_times[tag])
+        u16_t tag = c->completion_tag & tx->mask;
+        /* A miss may be reported as a PKT completion. */
+        if (type == GVE_DQO_COMPL_TYPE_MISS ||
+            (type == GVE_DQO_COMPL_TYPE_PKT &&
+             (c->completion_tag & GVE_DQO_ALT_MISS_COMPL_BIT))) {
+            /* Record a miss only for an in-flight tag. */
+            if (tx->seg_counts[tag] && !tx->miss_times[tag])
                 tx->miss_times[tag] = now(CLOCK_ID_MONOTONIC);
-        } else if (type == GVE_DQO_COMPL_TYPE_REINJECT) {
-            u16_t tag = c->completion_tag & tx->mask;
-            if (!tx->seg_counts[tag]) {
-                msg_err("GVE: DQO TX invalid reinject tag %u", tag);
-                tx->tx_stats.bad_compl_tag++;
-            } else {
+        } else if (type == GVE_DQO_COMPL_TYPE_PKT ||
+                   type == GVE_DQO_COMPL_TYPE_REINJECT) {
+            /* Stale or duplicate: a really lost completion is caught by the
+             * watchdog. */
+            if (tx->seg_counts[tag])
                 gve_tx_dqo_retire(tx, tag);  /* also clears pending-miss state */
-            }
+            else
+                msg_err("GVE: DQO TX invalid completion tag %u", tag);
         }
 
         /* Release: the lock-free watchdog reads compl_head before the stamps
@@ -208,29 +190,21 @@ static void gve_tx_drain_dqo(gve_tx_dqo_queue tx)
         if (free < GVE_TX_RESUME_THRESH)
             return;
         tx->running = true;
-        tx->tx_stats.queue_wakeup++;
         memory_barrier();
     }
 
     u32 pkts = 0;
     struct pbuf *p;
     while ((p = dequeue(tx->br)) != INVALID_ADDRESS) {
-        u16_t tot_len = p->tot_len;
         if (!gve_tx_write_dqo(tx, p)) {
             /* Re-queue.  Other producers may have filled the ring: then the
              * queue's reference is dropped here. */
-            if (!enqueue(tx->br, p)) {
+            if (!enqueue(tx->br, p))
                 pbuf_free(p);
-                tx->tx_stats.tx_dropped++;
-            }
             tx->running = false;
-            tx->tx_stats.queue_stop++;
             memory_barrier();
             break;
         }
-
-        tx->tx_stats.cnt++;
-        tx->tx_stats.bytes += tot_len;
 
         if (++pkts >= GVE_TX_DOORBELL_BATCH) {
             write_barrier();
@@ -238,7 +212,6 @@ static void gve_tx_drain_dqo(gve_tx_dqo_queue tx)
             pci_bar_write_4(&adapter->db_bar,
                             tx->db_idx * sizeof(u32),
                             tx->head & tx->mask);
-            tx->tx_stats.doorbells++;
             pkts = 0;
         }
     }
@@ -247,7 +220,6 @@ static void gve_tx_drain_dqo(gve_tx_dqo_queue tx)
         pci_bar_write_4(&adapter->db_bar,
                         tx->db_idx * sizeof(u32),
                         tx->head & tx->mask);
-        tx->tx_stats.doorbells++;
     }
 }
 
@@ -305,10 +277,8 @@ void gve_rx_dqo_fill(gve_rx_dqo_queue rx)
             buf_addr = rx->qpl_base_phys + (u64)buf_id * GVE_DQO_BUF_SIZE;
         } else {
             struct pbuf *pb = pbuf_alloc(PBUF_RAW, GVE_DQO_BUF_SIZE, PBUF_RAM);
-            if (!pb) {
-                rx->rx_stats.refil_partial++;
+            if (!pb)
                 break;
-            }
             rx->pbufs[buf_id] = pb;
             buf_addr = physical_from_virtual(pb->payload);
         }
@@ -427,35 +397,28 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
                 rx->free_ids[rx->next_to_clean & rx->mask] = buf_id;
                 rx->next_to_clean++;
                 if (rx_err || pkt_len == 0) {
-                    if (rx_err)
-                        rx->rx_stats.rx_dropped++;
                     gve_rx_dqo_drop_pkt(rx, !eop);
                     goto advance;
                 }
                 inp = pbuf_alloc(PBUF_RAW, pkt_len, PBUF_RAM);
                 if (!inp) {
-                    rx->rx_stats.rx_dropped++;
                     gve_rx_dqo_drop_pkt(rx, !eop);
                     goto advance;
                 }
                 pbuf_take(inp,
                           (u8 *)rx->qpl_base + (u64)buf_id * GVE_DQO_BUF_SIZE,
                           pkt_len);
-                rx->rx_stats.rx_copy++;
             } else {
                 inp = rx->pbufs[buf_id];
                 /* Spurious completion: no buffer posted. */
-                if (!inp) {
-                    rx->rx_stats.bad_req_id++;
+                if (!inp)
                     goto advance;
-                }
                 /* Release the slot and the ID before net_if->input(). */
                 rx->pbufs[buf_id] = NULL;
                 rx->free_ids[rx->next_to_clean & rx->mask] = buf_id;
                 rx->next_to_clean++;
                 if (rx_err) {
                     gve_debug("DQO RX: rx_error 0x%x, dropping", c->err_flags);
-                    rx->rx_stats.rx_dropped++;
                     pbuf_free(inp);
                     gve_rx_dqo_drop_pkt(rx, !eop);
                     goto advance;
@@ -471,16 +434,13 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
             if (eop) {
                 struct pbuf *pkt = rx->ctx_head;
                 rx->ctx_head = NULL;
-                u16_t tot = pkt->tot_len;
-                if (tot == 0) {
+                if (pkt->tot_len == 0) {
                     pbuf_free(pkt);
                 } else {
                     pkt->napi_id = net_get_napi_id(net_if->num, rx->idx);
                     err_t err = net_if->input(pkt, net_if);
                     if (err != ERR_OK)
                         pbuf_free(pkt);
-                    rx->rx_stats.cnt++;
-                    rx->rx_stats.bytes += tot;
                 }
             }
 
