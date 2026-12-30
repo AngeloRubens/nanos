@@ -551,6 +551,28 @@ static void write_test_direct(void)
     unlink(file_name);
 }
 
+/* The second page of the source buffer is not mapped yet when write() is called. */
+static void write_straddle_test(void)
+{
+    const int page_size = 4096;
+    unsigned char wbuf[2 * page_size];
+    unsigned char rbuf[64];
+    int offset = page_size - sizeof(rbuf) / 2;
+    int fd = open("straddle", O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
+    test_assert(fd >= 0);
+    for (int i = 0; i < sizeof(wbuf); i++)
+        wbuf[i] = i;
+    test_assert(write(fd, wbuf, sizeof(wbuf)) == sizeof(wbuf));
+    unsigned char *map = mmap(NULL, sizeof(wbuf), PROT_READ, MAP_PRIVATE, fd, 0);
+    test_assert(map != MAP_FAILED);
+    test_assert(pwrite(fd, map + offset, sizeof(rbuf), 0) == sizeof(rbuf));
+    test_assert(pread(fd, rbuf, sizeof(rbuf), 0) == sizeof(rbuf));
+    test_assert(!memcmp(rbuf, wbuf + offset, sizeof(rbuf)));
+    test_assert(munmap(map, sizeof(wbuf)) == 0);
+    close(fd);
+    unlink("straddle");
+}
+
 /* isn't this in a std include somewhere? */
 static inline void timerspec_sub(struct timespec *a, struct timespec *b, struct timespec *r)
 {
@@ -927,6 +949,7 @@ int main(int argc, char **argv)
         truncate_test(argv[0]);
         write_exec_test(argv[0]);
         write_test_direct();
+        write_straddle_test();
         fs_stress_test();
     }
 
