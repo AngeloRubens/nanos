@@ -9,6 +9,8 @@ on:
       - 'feat/**'
       - 'gve-tests-red'
       - 'gve-fixes'
+      - 'gve-clean-ci'
+      - 'check/gve-clean-*'
   workflow_dispatch:
 
 concurrency:
