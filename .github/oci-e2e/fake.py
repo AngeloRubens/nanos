@@ -1,4 +1,4 @@
-import base64, json, socket, ssl, sys, threading, time, urllib.parse
+import base64, json, os, socket, ssl, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 P = sys.argv[1] + '/pki'
 PUB = '10.99.0.1'
@@ -69,6 +69,7 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(200, json.dumps({'objects': objs, 'prefixes': sorted(pres)}, ensure_ascii=False).encode())
             key = urllib.parse.unquote(parts[6])
             lm = [('Last-Modified', self.date_time_string())]
+            if m == 'PUT' and len(body) > 2097152 and os.path.exists(sys.argv[1] + '/reject'): return self.reply(403, b'{}')
             if m == 'PUT': store[key] = body; return self.reply(200)
             if key not in store: return self.reply(404, b'{"code":"ObjectNotFound"}', head=m == 'HEAD')
             v = store[key]

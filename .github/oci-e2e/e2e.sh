@@ -20,6 +20,8 @@ $R/output/tools/bin/mkfs -b stub.img -u $B/boot/bootaa64.efi -k $B/bin/kernel.im
 (boot:(children:(klib:(children:(oci:(contents:(host:$K/oci)) ocifs:(contents:(host:$K/ocifs)) tls:(contents:(host:$K/tls)))))) children:(reg:(contents:(host:$W/reg)) mnt:(children:(oci:(children:(.local-marker:(contents:(host:$W/local-marker)))) oci-ro:(children:(.local-marker:(contents:(host:$W/local-marker))))))) klibs:bootfs program:/reg arguments:[reg] environment:(USER:nanos PWD:/)
   oci:(monitoring:(disk:t disk_include_readonly:t namespace:nanos interval:60 compartment:fakecompartment)) ocifs:(region:eu-milan-1 buckets:[(name:nanos-oci-test mount:/mnt/oci) (name:nanos-oci-test mount:"/mnt/oci-ro:ro")]))
 M
+rm -f reject
+case $1 in *reject*) touch reject ;; esac
 sudo unshare -nm $D/run.sh $R $W
 sudo chmod a+r console.log server.log
 grep -a 'REG_\|ocifs:\|frame trace' console.log || true
@@ -33,5 +35,7 @@ revert-mtime) failed ro_mtime && second ;;
 revert-label) passed && ! second ;;
 revert-large) failed big_write ;;
 revert-tls) failed big_write ;;
+reject) grep -aq REG_DONE console.log && ! grep -aq 'frame trace' console.log ;;
+reject-revert-pages) grep -a -A4 'frame trace' console.log ;;
 *) false ;;
 esac
