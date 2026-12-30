@@ -163,7 +163,7 @@ static u32 gve_gqi_min_pair_pages(gve adapter)
 
 /* Halve the working rings until one queue pair's share of
  * max_registered_pages fits (0 = no limit). */
-static boolean gve_dqo_qpl_fit(gve adapter)
+static boolean gve_fit_page_budget(gve adapter)
 {
     if (!adapter->dqo && !adapter->raw_addressing) {
         if (!adapter->max_registered_pages)
@@ -546,8 +546,11 @@ static boolean gve_register_qpl(gve adapter, u32 num_pages, u32 id,
 /* NULL on failure, so that the release functions can skip the pointer. */
 static void *gve_alloc(heap h, bytes size)
 {
-    void *p = allocate_zero(h, size);
-    return p == INVALID_ADDRESS ? NULL : p;
+    void *p = allocate(h, size);
+    if (p == INVALID_ADDRESS)
+        return NULL;
+    zero(p, size);
+    return p;
 }
 
 /* Free driver-only memory; p may be NULL. */
@@ -1281,7 +1284,7 @@ boolean gve_setup_queues(gve adapter)
     adapter->rx_desc_cnt      = adapter->rx_desc_cnt_dev;
     adapter->tx_pages_per_qpl = adapter->tx_pages_per_qpl_dev;
     adapter->rx_data_slot_cnt = adapter->rx_data_slot_cnt_dev;
-    if (!gve_dqo_qpl_fit(adapter))
+    if (!gve_fit_page_budget(adapter))
         return false;
 
     for (;;) {
@@ -1310,7 +1313,7 @@ boolean gve_setup_queues(gve adapter)
         adapter->rx_desc_cnt      /= 2;
         adapter->tx_pages_per_qpl /= 2;
         adapter->rx_data_slot_cnt /= 2;
-        if (!gve_dqo_qpl_fit(adapter))   /* DQO-QPL pages follow the rings */
+        if (!gve_fit_page_budget(adapter))   /* DQO-QPL pages follow the rings */
             return false;
         rprintf("GVE: ring alloc failed, retrying with "
                 "TX %u / RX %u slots\n",
