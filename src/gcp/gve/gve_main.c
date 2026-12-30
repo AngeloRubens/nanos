@@ -297,6 +297,281 @@ static void gve_tx_dqo_visible_retires(gve_tx_dqo_queue tx, u32 mask,
 _Static_assert(GVE_MAX_IO_QUEUES <= 32,
                "the watchdog's per-tick kicked bitmask is 32 bits wide");
 
+static boolean gve_reset_started(gve adapter)
+{
+    read_barrier();
+    return (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
+                              (1ULL << GVE_FLAG_ONGOING_RESET))) != 0;
+}
+
+/* Judge the packets in flight on a queue; returns true if it is stuck. */
+static boolean gve_watchdog_dqo_tx(gve adapter, gve_tx_dqo_queue tx, u32 ri,
+                                   timestamp now_ts, timestamp deadline)
+{
+    boolean stuck = false;
+    /* The ring must be scanned before the stamps are read: cleanup clears a
+     * stamp before it advances compl_head, so a concurrent retire cannot then
+     * look like a lost packet. */
+    u32 mask = tx->mask;     /* read once */
+    u32 nwords = (mask + 64) >> 6;
+    u64 *seen = adapter->wd_seen;   /* allocated in gve_setup */
+    /* The bitmap was sized for the largest ring. */
+    assert(seen && nwords <= adapter->wd_seen_words);
+    zero(seen, nwords * sizeof(u64));
+    gve_tx_dqo_visible_retires(tx, mask, seen);
+    read_barrier();
+    u32 missed_tx = 0;
+    /* One stamp per tag. */
+    for (u32 s = 0; s <= mask; s++) {
+        timestamp ts = tx->tx_timestamps[s];
+        if (!ts)
+            continue;  /* tag not in flight */
+        if (now_ts - ts > deadline && !gve_tag_seen(seen, s))
+            missed_tx++;
+    }
+    tx->tx_stats.missing_tx_comp += missed_tx;
+    if (missed_tx > GVE_TX_STUCK_THRESHOLD) {
+        msg_err("GVE: DQO TX queue %d: %u stuck completions "
+                "(threshold %u), scheduling reset",
+                ri, missed_tx, GVE_TX_STUCK_THRESHOLD);
+        tx->stuck = true;
+        stuck = true;
+    }
+    /* A MISS without REINJECT leaks its tag and slots: only a reset reclaims
+     * them. */
+    for (u32 mi = 0; mi <= mask; mi++) {
+        if (!tx->miss_times[mi])
+            continue;
+        if (now_ts - tx->miss_times[mi] <= deadline)
+            continue;
+        /* Retirement already posted. */
+        if (gve_tag_seen(seen, mi))
+            continue;
+        msg_err("GVE: DQO TX queue %d tag %u: miss not "
+                "reinjected after %d ms, scheduling reset",
+                ri, mi, GVE_TX_WATCHDOG_MS);
+        /* Do NOT release the packet or clear the tag state here: both belong
+         * to tx->ring_mtx, which is not held, and a concurrent REINJECT would
+         * free the pbuf twice.  The reset teardown reclaims it. */
+        tx->stuck = true;
+        stuck = true;
+        break;
+    }
+    return stuck;
+}
+
+/* Returns true if this check claimed a reset (completions but no interrupt). */
+static boolean gve_watchdog_dqo_rx(gve adapter, gve_rx_dqo_queue rx, u32 ri)
+{
+    if (rx->first_interrupt) {
+        rx->first_interrupt = false;
+        rx->no_interrupt_event_cnt = 0;
+        return false;
+    }
+    /* Only if the completion ring is not empty. */
+    u32 rh = gve_load32(&rx->compl_head);
+    u32 slot = rh & rx->mask;
+    u8 gen = !!(rx->compl_ring[slot].pkt_len_gen & GVE_DQO_RX_GEN);
+    u8 egen = 1 ^ ((rh / ((u32)rx->mask + 1)) & 1);
+    if (gen != egen)    /* CQ empty */
+        return false;
+    if (++rx->no_interrupt_event_cnt <= GVE_MAX_NO_INTERRUPT_ITERATIONS)
+        return false;
+    msg_err("GVE: DQO RX queue %d: no interrupt after %d watchdog ticks, "
+            "scheduling reset", ri, GVE_MAX_NO_INTERRUPT_ITERATIONS);
+    return !atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_RESETTING);
+}
+
+/* Restart stopped queues, clean running ones with work in flight and retry
+ * failed RX refills. */
+static void gve_watchdog_dqo_kick(gve adapter, u32 kicked)
+{
+    for (u32 i = 0; i < adapter->num_queues; i++) {
+        gve_tx_dqo_queue tx = &adapter->tx_dqo[i];
+        if (tx->stuck || (kicked & (1u << i)))
+            continue;
+        if (tx->running) {
+            if (tx->head != tx->desc_tail)
+                async_apply((thunk)&tx->enqueue_task);
+            continue;
+        }
+        u32 free = (tx->mask + 1) - (tx->head - tx->desc_tail);
+        if (free >= GVE_TX_RESUME_THRESH)
+            async_apply((thunk)&tx->enqueue_task);
+    }
+    /* A ring with no buffers gets no interrupt: retry a failed refill.  One
+     * service run calls the fill twice, and a healthy queue never counts, so
+     * any non-zero value means failure. */
+    for (u32 i = 0; i < adapter->num_queues; i++) {
+        gve_rx_dqo_queue rx = &adapter->rx_dqo[i];
+        if (rx->empty_rx_queue > 0) {
+            rx->rx_stats.empty_rx_ring++;
+            rx->empty_rx_queue = 0;
+            async_apply((thunk)&rx->service);
+        }
+    }
+}
+
+/* Returns false if a reset started, which ends the tick. */
+static boolean gve_watchdog_scan_dqo(gve adapter, timestamp now_ts,
+                                     timestamp deadline, boolean *fire,
+                                     boolean *any_stuck)
+{
+    u32 rot_budget = GVE_TX_MONITORED_QUEUES;
+    u32 ri;
+    u32 kicked = 0;  /* queues already kicked this tick (<= 16 queues) */
+    for (ri = adapter->next_monitored_tx_qid; ri < adapter->num_queues; ri++) {
+        /* Teardown frees what is read here once ONGOING_RESET is set: check
+         * the flags on each iteration. */
+        if (gve_reset_started(adapter))
+            return false;
+
+        gve_tx_dqo_queue tx = &adapter->tx_dqo[ri];
+        /* TX completions are polled: any queue with work in flight needs a
+         * cleanup, running or not. */
+        if (!tx->stuck && tx->head != tx->desc_tail) {
+            kicked |= 1u << ri;
+            async_apply((thunk)&tx->enqueue_task);
+        }
+        /* The cleanup runs after this tick: a posted completion is not
+         * missing. */
+        if (!tx->stuck)
+            *any_stuck |= gve_watchdog_dqo_tx(adapter, tx, ri, now_ts,
+                                              deadline);
+        *fire |= gve_watchdog_dqo_rx(adapter, &adapter->rx_dqo[ri], ri);
+        if (--rot_budget == 0) { ri++; break; }
+    }
+    adapter->next_monitored_tx_qid = ri % adapter->num_queues;
+
+    /* The loop may have triggered a reset on its last iteration.
+     * Re-check before touching any of it. */
+    if (gve_reset_started(adapter))
+        return false;
+
+    gve_watchdog_dqo_kick(adapter, kicked);
+    return true;
+}
+
+/* Judge descriptors [device_tail, head); returns true if the queue is stuck. */
+static boolean gve_watchdog_gqi_tx(gve_tx_queue tx, u32 ri, u32 tail,
+                                   u32 device_tail, u32 head,
+                                   timestamp now_ts, timestamp deadline)
+{
+    u32 done = device_tail - tail;
+    u32 total = head - tail;
+    /* A counter outside [tail, head] clamps to all completed: a bad counter
+     * never causes a reset. */
+    if (done > total)
+        done = total;
+    u32 missed_tx = 0;
+    for (u32 s = tail + done; s != head; s++) {
+        timestamp ts = tx->tx_timestamps[s & tx->mask];
+        if (!ts)
+            continue;  /* seg descriptor or already retired */
+        if (now_ts - ts > deadline) {
+            tx->tx_stats.missing_tx_comp++;
+            missed_tx++;
+        }
+    }
+    if (missed_tx <= GVE_TX_STUCK_THRESHOLD)
+        return false;
+    msg_err("GVE: TX queue %d: %u stuck completions (threshold %u), "
+            "scheduling reset", ri, missed_tx, GVE_TX_STUCK_THRESHOLD);
+    tx->stuck = true;
+    return true;
+}
+
+/* GQI counterpart of gve_watchdog_dqo_rx. */
+static boolean gve_watchdog_gqi_rx(gve adapter, gve_rx_queue rx, u32 ri)
+{
+    if (rx->first_interrupt) {
+        rx->first_interrupt = false;
+        rx->no_interrupt_event_cnt = 0;
+        return false;
+    }
+    /* Only if there are unprocessed completions. */
+    u32 hw_tail = be32toh(
+        gve_load32(&adapter->event_counters[rx->event_counter_idx]));
+    if (hw_tail == rx->tail)    /* CQ empty */
+        return false;
+    if (++rx->no_interrupt_event_cnt <= GVE_MAX_NO_INTERRUPT_ITERATIONS)
+        return false;
+    msg_err("GVE: RX queue %d: no interrupt after %d watchdog ticks, "
+            "scheduling reset", ri, GVE_MAX_NO_INTERRUPT_ITERATIONS);
+    return !atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_RESETTING);
+}
+
+static void gve_watchdog_gqi_kick(gve adapter, u32 kicked)
+{
+    for (u32 i = 0; i < adapter->num_queues; i++) {
+        gve_tx_queue tx = &adapter->tx[i];
+        if (tx->stuck || (kicked & (1u << i)))
+            continue;
+        if (tx->running) {
+            if (tx->head != tx->tail)
+                async_apply((thunk)&tx->enqueue_task);
+            continue;
+        }
+        u32 hw_tail = be32toh(
+            adapter->event_counters[tx->event_counter_idx]);
+        u32 free = adapter->tx_desc_cnt - (tx->head - hw_tail);
+        if (free >= GVE_TX_RESUME_THRESH)
+            async_apply((thunk)&tx->enqueue_task);
+    }
+    for (u32 i = 0; i < adapter->num_queues; i++) {
+        gve_rx_queue rx = &adapter->rx[i];
+        if (rx->empty_rx_queue > 2) {
+            rx->rx_stats.empty_rx_ring++;
+            rx->empty_rx_queue = 0;
+            async_apply((thunk)&rx->service);
+        }
+    }
+}
+
+/* Returns false if a reset started, which ends the tick. */
+static boolean gve_watchdog_scan_gqi(gve adapter, timestamp now_ts,
+                                     timestamp deadline, boolean *fire,
+                                     boolean *any_stuck)
+{
+    u32 rot_budget = GVE_TX_MONITORED_QUEUES;
+    u32 ri;
+    u32 kicked = 0;  /* queues already kicked this tick (<= 16 queues) */
+    for (ri = adapter->next_monitored_tx_qid; ri < adapter->num_queues; ri++) {
+        if (gve_reset_started(adapter))
+            return false;
+
+        gve_tx_queue tx = &adapter->tx[ri];
+        /* Read tail, then the device counter, then head: both only move
+         * forward, so device_tail - tail never exceeds head - tail. */
+        u32 tail = gve_load32(&tx->tail);
+        read_barrier();
+        u32 device_tail = be32toh(
+            gve_load32(&adapter->event_counters[tx->event_counter_idx]));
+        read_barrier();
+        u32 head = gve_load32(&tx->head);
+        /* A queue with work in flight needs a cleanup, running or not. */
+        if (!tx->stuck && head != tail) {
+            kicked |= 1u << ri;
+            async_apply((thunk)&tx->enqueue_task);
+        }
+        /* The cleanup is only queued: judge only descriptors past the device
+         * counter. */
+        if (!tx->stuck)
+            *any_stuck |= gve_watchdog_gqi_tx(tx, ri, tail, device_tail, head,
+                                              now_ts, deadline);
+        *fire |= gve_watchdog_gqi_rx(adapter, &adapter->rx[ri], ri);
+        if (--rot_budget == 0) { ri++; break; }
+    }
+    adapter->next_monitored_tx_qid = ri % adapter->num_queues;
+
+    /* As in the DQO scan: the loop may have triggered a reset. */
+    if (gve_reset_started(adapter))
+        return false;
+
+    gve_watchdog_gqi_kick(adapter, kicked);
+    return true;
+}
+
 /* Called with global_lock held and the adapter running, so no reset frees what
  * is read here.  Returns true if the caller must queue the reset handler (which
  * takes the lock) after unlocking. */
@@ -307,245 +582,10 @@ static boolean gve_watchdog_scan(gve adapter)
     timestamp now_ts   = now(CLOCK_ID_MONOTONIC);
     boolean   any_stuck = false;
 
-    if (adapter->dqo) {
-        u32 rot_budget = GVE_TX_MONITORED_QUEUES;
-        u32 ri;
-        u32 kicked = 0;  /* queues already kicked this tick (<= 16 queues) */
-        for (ri = adapter->next_monitored_tx_qid;
-             ri < adapter->num_queues; ri++) {
-            /* Teardown frees what is read here once ONGOING_RESET is set: check
-             * the flags on each iteration. */
-            read_barrier();
-            if (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
-                                  (1ULL << GVE_FLAG_ONGOING_RESET)))
-                return fire;
-
-            gve_tx_dqo_queue tx = &adapter->tx_dqo[ri];
-            /* TX completions are polled: any queue with work in flight needs a
-             * cleanup, running or not. */
-            if (!tx->stuck && tx->head != tx->desc_tail) {
-                kicked |= 1u << ri;
-                async_apply((thunk)&tx->enqueue_task);
-            }
-            /* The cleanup runs after this tick: a posted completion is not
-             * missing. */
-            if (!tx->stuck) {
-                /* The ring must be scanned before the stamps are read: cleanup
-                 * clears a stamp before it advances compl_head, so a concurrent
-                 * retire cannot then look like a lost packet. */
-                u32 mask = tx->mask;     /* read once */
-                u32 nwords = (mask + 64) >> 6;
-                u64 *seen = adapter->wd_seen;   /* allocated in gve_setup */
-                /* The bitmap was sized for the largest ring. */
-                assert(seen && nwords <= adapter->wd_seen_words);
-                {
-                    zero(seen, nwords * sizeof(u64));
-                    gve_tx_dqo_visible_retires(tx, mask, seen);
-                    read_barrier();
-                    u32 missed_tx = 0;
-                    /* One stamp per tag. */
-                    for (u32 s = 0; s <= mask; s++) {
-                        timestamp ts = tx->tx_timestamps[s];
-                        if (!ts)
-                            continue;  /* tag not in flight */
-                        if (now_ts - ts > deadline && !gve_tag_seen(seen, s))
-                            missed_tx++;
-                    }
-                    tx->tx_stats.missing_tx_comp += missed_tx;
-                    if (missed_tx > GVE_TX_STUCK_THRESHOLD) {
-                        msg_err("GVE: DQO TX queue %d: %u stuck completions "
-                                "(threshold %u), scheduling reset",
-                                ri, missed_tx, GVE_TX_STUCK_THRESHOLD);
-                        tx->stuck = true;
-                        any_stuck = true;
-                    }
-                    /* A MISS without REINJECT leaks its tag and slots: only a
-                     * reset reclaims them. */
-                    for (u32 mi = 0; mi <= mask; mi++) {
-                        if (!tx->miss_times[mi])
-                            continue;
-                        if (now_ts - tx->miss_times[mi] <= deadline)
-                            continue;
-                        /* Retirement already posted. */
-                        if (gve_tag_seen(seen, mi))
-                            continue;
-                        msg_err("GVE: DQO TX queue %d tag %u: miss not "
-                                "reinjected after %d ms, scheduling reset",
-                                ri, mi, GVE_TX_WATCHDOG_MS);
-                        /* Do NOT release the packet or clear the tag state here:
-                         * both belong to tx->ring_mtx, which is not held, and a
-                         * concurrent REINJECT would free the pbuf twice.  The
-                         * reset teardown reclaims it. */
-                        tx->stuck = true;
-                        any_stuck = true;
-                        break;
-                    }
-                }
-            }
-            gve_rx_dqo_queue rx = &adapter->rx_dqo[ri];
-            if (rx->first_interrupt) {
-                rx->first_interrupt = false;
-                rx->no_interrupt_event_cnt = 0;
-            } else {
-                /* Only if the completion ring is not empty. */
-                u32 rh = gve_load32(&rx->compl_head);
-                u32 slot = rh & rx->mask;
-                u8 gen = !!(rx->compl_ring[slot].pkt_len_gen & GVE_DQO_RX_GEN);
-                u8 egen = 1 ^ ((rh / ((u32)rx->mask + 1)) & 1);
-                if (gen == egen) {  /* CQ not empty */
-                    if (++rx->no_interrupt_event_cnt >
-                            GVE_MAX_NO_INTERRUPT_ITERATIONS) {
-                        msg_err("GVE: DQO RX queue %d: no interrupt after %d "
-                                "watchdog ticks, scheduling reset", ri,
-                                GVE_MAX_NO_INTERRUPT_ITERATIONS);
-                        fire |= !atomic_test_and_set_bit(&adapter->flags,
-                                         GVE_FLAG_RESETTING);
-                    }
-                }
-            }
-            if (--rot_budget == 0) { ri++; break; }
-        }
-        adapter->next_monitored_tx_qid = ri % adapter->num_queues;
-
-        /* The loop may have triggered a reset on its last iteration.
-         * Re-check before touching any of it. */
-        read_barrier();
-        if (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
-                              (1ULL << GVE_FLAG_ONGOING_RESET)))
-            return fire;
-
-        /* Restart stopped queues, and clean running ones with work in flight. */
-        for (u32 i = 0; i < adapter->num_queues; i++) {
-            gve_tx_dqo_queue tx = &adapter->tx_dqo[i];
-            if (tx->stuck || (kicked & (1u << i)))
-                continue;
-            if (tx->running) {
-                if (tx->head != tx->desc_tail)
-                    async_apply((thunk)&tx->enqueue_task);
-                continue;
-            }
-            u32 free = (tx->mask + 1) - (tx->head - tx->desc_tail);
-            if (free >= GVE_TX_RESUME_THRESH)
-                async_apply((thunk)&tx->enqueue_task);
-        }
-        /* A ring with no buffers gets no interrupt: retry a failed refill.  One
-         * service run calls the fill twice, and a healthy queue never counts, so
-         * any non-zero value means failure. */
-        for (u32 i = 0; i < adapter->num_queues; i++) {
-            gve_rx_dqo_queue rx = &adapter->rx_dqo[i];
-            if (rx->empty_rx_queue > 0) {
-                rx->rx_stats.empty_rx_ring++;
-                rx->empty_rx_queue = 0;
-                async_apply((thunk)&rx->service);
-            }
-        }
-    } else {
-        u32 rot_budget = GVE_TX_MONITORED_QUEUES;
-        u32 ri;
-        u32 kicked = 0;  /* queues already kicked this tick (<= 16 queues) */
-        for (ri = adapter->next_monitored_tx_qid;
-             ri < adapter->num_queues; ri++) {
-            read_barrier();
-            if (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
-                                  (1ULL << GVE_FLAG_ONGOING_RESET)))
-                return fire;
-
-            gve_tx_queue tx = &adapter->tx[ri];
-            /* Read tail, then the device counter, then head: both only move
-             * forward, so device_tail - tail never exceeds head - tail. */
-            u32 tail = gve_load32(&tx->tail);
-            read_barrier();
-            u32 device_tail = be32toh(
-                gve_load32(&adapter->event_counters[tx->event_counter_idx]));
-            read_barrier();
-            u32 head = gve_load32(&tx->head);
-            /* A queue with work in flight needs a cleanup, running or not. */
-            if (!tx->stuck && head != tail) {
-                kicked |= 1u << ri;
-                async_apply((thunk)&tx->enqueue_task);
-            }
-            /* The cleanup is only queued: judge only descriptors past the
-             * device counter. */
-            if (!tx->stuck) {
-                u32 done = device_tail - tail;
-                u32 total = head - tail;
-                /* A counter outside [tail, head] clamps to all completed: a bad
-                 * counter never causes a reset. */
-                if (done > total)
-                    done = total;
-                u32 missed_tx = 0;
-                for (u32 s = tail + done; s != head; s++) {
-                    timestamp ts = tx->tx_timestamps[s & tx->mask];
-                    if (!ts)
-                        continue;  /* seg descriptor or already retired */
-                    if (now_ts - ts > deadline) {
-                        tx->tx_stats.missing_tx_comp++;
-                        missed_tx++;
-                    }
-                }
-                if (missed_tx > GVE_TX_STUCK_THRESHOLD) {
-                    msg_err("GVE: TX queue %d: %u stuck completions "
-                            "(threshold %u), scheduling reset",
-                            ri, missed_tx, GVE_TX_STUCK_THRESHOLD);
-                    tx->stuck = true;
-                    any_stuck = true;
-                }
-            }
-            gve_rx_queue rx = &adapter->rx[ri];
-            if (rx->first_interrupt) {
-                rx->first_interrupt = false;
-                rx->no_interrupt_event_cnt = 0;
-            } else {
-                /* Only if there are unprocessed completions. */
-                u32 hw_tail = be32toh(
-                    gve_load32(&adapter->event_counters[rx->event_counter_idx]));
-                if (hw_tail != rx->tail) {  /* CQ not empty */
-                    if (++rx->no_interrupt_event_cnt >
-                            GVE_MAX_NO_INTERRUPT_ITERATIONS) {
-                        msg_err("GVE: RX queue %d: no interrupt after %d "
-                                "watchdog ticks, scheduling reset", ri,
-                                GVE_MAX_NO_INTERRUPT_ITERATIONS);
-                        fire |= !atomic_test_and_set_bit(&adapter->flags,
-                                         GVE_FLAG_RESETTING);
-                    }
-                }
-            }
-            if (--rot_budget == 0) { ri++; break; }
-        }
-        adapter->next_monitored_tx_qid = ri % adapter->num_queues;
-
-        /* As in the DQO branch: the loop may have triggered a reset. */
-        read_barrier();
-        if (adapter->flags & ((1ULL << GVE_FLAG_RESETTING) |
-                              (1ULL << GVE_FLAG_ONGOING_RESET)))
-            return fire;
-
-        for (u32 i = 0; i < adapter->num_queues; i++) {
-            gve_tx_queue tx = &adapter->tx[i];
-            if (tx->stuck || (kicked & (1u << i)))
-                continue;
-            if (tx->running) {
-                if (tx->head != tx->tail)
-                    async_apply((thunk)&tx->enqueue_task);
-                continue;
-            }
-            u32 hw_tail = be32toh(
-                adapter->event_counters[tx->event_counter_idx]);
-            u32 free = adapter->tx_desc_cnt - (tx->head - hw_tail);
-            if (free >= GVE_TX_RESUME_THRESH)
-                async_apply((thunk)&tx->enqueue_task);
-        }
-        for (u32 i = 0; i < adapter->num_queues; i++) {
-            gve_rx_queue rx = &adapter->rx[i];
-            if (rx->empty_rx_queue > 2) {
-                rx->rx_stats.empty_rx_ring++;
-                rx->empty_rx_queue = 0;
-                async_apply((thunk)&rx->service);
-            }
-        }
-    }
-
-    if (any_stuck) {
+    boolean complete = adapter->dqo ?
+        gve_watchdog_scan_dqo(adapter, now_ts, deadline, &fire, &any_stuck) :
+        gve_watchdog_scan_gqi(adapter, now_ts, deadline, &fire, &any_stuck);
+    if (complete && any_stuck) {
         adapter->dev_stats.wd_expired++;
         fire |= !atomic_test_and_set_bit(&adapter->flags,
                                          GVE_FLAG_RESETTING);

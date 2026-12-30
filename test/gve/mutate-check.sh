@@ -59,7 +59,7 @@ N3 DQO watchdog never judges an aged miss, whatever the ring holds|gve_main.c|s/
 N4 DQO watchdog judges a miss whose REINJECT is already in the ring|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (0 \&\& gve_tag_seen(seen, mi))/|scenario_tx_idle_miss_reinject_dqo
 N5 GQI watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& head != tail) {/if (!tx->stuck \&\& tx->running \&\& head != tail) {/|scenario_gqi_stopped_partial
 N6 DQO watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& tx->head != tx->desc_tail) {/if (!tx->stuck \&\& tx->running \&\& tx->head != tx->desc_tail) {/|scenario_watchdog_stopped_dqo
-N7 DQO watchdog passes run after the rotated loop triggered a reset|gve_main.c|/^static boolean gve_watchdog_scan/,/^    } else {$/{/Re-check before touching any of it/,/return fire;/s/return fire;/(void)0;/}|scenario_watchdog_dqo_trigger_then_passes
+N7 DQO watchdog passes run after the rotated loop triggered a reset|gve_main.c|/^static boolean gve_watchdog_scan_dqo/,/^}/{/Re-check before touching any of it/,/return false;/s/return false;/(void)0;/}|scenario_watchdog_dqo_trigger_then_passes
 N8 GQI RX service does not re-queue itself on an exhausted budget|gve_datapath.c|s/if (exhausted)/if (false)/|scenario_rx_budget_gqi
 N10 queue count not capped by the registered-page budget|gve_adminq.c|s/nq = (u32)MIN((u64)nq, MAX(adapter->max_registered_pages \/ min_pair, 1));/(void)min_pair;/|scenario_dqo_qpl_sizing
 N11 device descriptor page not zeroed|gve_adminq.c|s/allocate_zero(adapter->contiguous, PAGESIZE);/allocate(adapter->contiguous, PAGESIZE);/|scenario_describe_zeroed
