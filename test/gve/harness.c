@@ -4853,8 +4853,8 @@ static void scenario_linkoutput_vs_teardown_gqi(void)
     CHECK(tx->head != 0 && queue_empty(tx->br),
           "the first drain after the reset sent the packet (head %d)",
           (int)tx->head);
-    CHECK(p->ref == 2, "the sent packet is held by the lwIP caller and the "
-          "queue (ref %d)", (int)p->ref);
+    CHECK(p->ref == 1, "the sent packet was copied and the queue gave its "
+          "reference back (ref %d)", (int)p->ref);
     gve_teardown_queues(a);
     CHECK(p->ref == 1, "teardown released the queue's reference, none is "
           "stuck in the software ring (ref %d)", (int)p->ref);
@@ -8285,7 +8285,7 @@ static void scenario_reset_pbufs_formats(void)
                           "(ref %d, was %d, frees %d, first %d)", f, q,
                           p[q]->ref, rb[q], nfree, first);
             }
-            if (a->dqo && f == 2) {
+            if (a->dqo && f == 1) {
                 CHECK(nposted > 0, "fmt %u: RX buffers were posted (%d)", f,
                       nposted);
                 int bad = 0, fr;
