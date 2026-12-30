@@ -69,6 +69,7 @@ jobs:
             imgmb: 900
           - name: nqfix3-baseline
             ref: nq-fix3
+            nopatch: true
             reps: 10
             timeout: 120
             expect: "none"
