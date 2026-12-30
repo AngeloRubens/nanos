@@ -58,9 +58,11 @@ static int tls_send(void *ctx, const unsigned char *buf, size_t len)
     tls_conn conn = ctx;
     if (!conn->out)
         return MBEDTLS_ERR_SSL_CONN_EOF;
-    buffer b = wrap_buffer(tls.h, (void *)buf, len);
+    /* The data is copied, as the output handler may queue the buffer while mbedtls reuses buf. */
+    buffer b = allocate_buffer(tls.h, len);
     if (b == INVALID_ADDRESS)
         return MBEDTLS_ERR_SSL_ALLOC_FAILED;
+    assert(buffer_write(b, buf, len));
     status s = apply(conn->out, b);
     if (!is_ok(s)) {
         timm_dealloc(s);
