@@ -1,0 +1,68 @@
+# Temporary hardware-test build of the gVNIC driver (fork only, never merged).
+# src/ in this branch is that of gve-clean 4b4f713a.  The test hook (forced
+# resets, one log line for a refused admin command) is applied here, at build
+# time, from hwtest/reset-hook.patch.
+name: hwtest build
+on:
+  push:
+    branches:
+      - 'gve-clean-hw'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check that src equals gve-clean
+        run: git diff --exit-code 4b4f713a HEAD -- src
+      - name: Pin lwIP (the branch head no longer builds with this base)
+        run: |
+          git clone -q https://github.com/nanovms/lwip.git vendor/lwip
+          git -C vendor/lwip checkout -q --detach ff737168a9baa08ae6df9ec41ea3fc2dbc62e297
+          touch vendor/lwip/.vendored
+      - name: Apply the test hook
+        run: |
+          git apply --verbose hwtest/reset-hook.patch
+          git diff --stat -- src
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - name: Build kernel and tools (x86_64)
+        run: make -j$(nproc) kernel mkfs PLATFORM=pc
+      - name: Collect
+        run: |
+          set -e
+          d=nanos-hwtest
+          mkdir -p $d
+          cp output/platform/pc/boot/boot.img $d/
+          cp output/platform/pc/bin/kernel.img $d/
+          cp output/tools/bin/mkfs $d/
+          cp hwtest/reset-hook.patch $d/
+          git rev-parse HEAD > $d/COMMIT
+          (cd $d && sha256sum boot.img kernel.img mkfs > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nanos-hwtest-x86_64
+          path: nanos-hwtest
+          if-no-files-found: error
+
+  build-server:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Build static HTTP payload server (amd64)
+        env:
+          GOARCH: amd64
+          GOOS: linux
+          CGO_ENABLED: '0'
+        run: go build -trimpath -o httpd-amd64 ./hwtest/http/server.go
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nanos-http-server-amd64
+          path: httpd-amd64
+          if-no-files-found: error

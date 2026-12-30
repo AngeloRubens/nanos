@@ -1,0 +1,91 @@
+diff --git a/src/gcp/gve/gve_adminq.c b/src/gcp/gve/gve_adminq.c
+index e3578209..4baedbce 100644
+--- a/src/gcp/gve/gve_adminq.c
++++ b/src/gcp/gve/gve_adminq.c
+@@ -102,6 +102,9 @@ static boolean gve_adminq_execute_cmd(gve adapter,
+     read_barrier();
+     u32 status = be32toh(cmd->status);
+     gve_debug("cmd %d, status %d", be32toh(cmd->opcode), status);
++    if (status != GVE_ADMINQ_COMMAND_PASSED)
++        rprintf("GVE-HW: admin cmd FAILED opcode %d status 0x%x\n",
++                be32toh(cmd->opcode), status);
+     return (status == GVE_ADMINQ_COMMAND_PASSED);
+ }
+ 
+diff --git a/src/gcp/gve/gve_main.c b/src/gcp/gve/gve_main.c
+index 6f76a4b0..5aa5a22c 100644
+--- a/src/gcp/gve/gve_main.c
++++ b/src/gcp/gve/gve_main.c
+@@ -737,6 +737,48 @@ static void gve_setup_netif_down(gve adapter)
+     gve_global_unlock(adapter);
+ }
+ 
++/* hwtest only: forced resets, off unless the root tuple has
++ * gve_debug_reset_after (seconds); _count and _interval as named. */
++closure_func_basic(timer_handler, void, gve_hw_reset_task,
++                   u64 expiry, u64 overruns)
++{
++    if (overruns == timer_disabled)
++        return;
++    gve adapter = struct_from_closure(gve, hw_reset_task);
++    if (!adapter->hw_reset_left)
++        return;
++    u64 n = adapter->hw_reset_total - adapter->hw_reset_left + 1;
++    adapter->hw_reset_left--;
++    rprintf("GVE-HW: [%ld ms] debug reset %ld of %ld firing (reset already "
++            "in progress: %d)\n", msec_from_timestamp(uptime()), n,
++            adapter->hw_reset_total,
++            (adapter->flags & (1ULL << GVE_FLAG_RESETTING)) != 0);
++    gve_trigger_reset(adapter);
++}
++
++static void gve_hw_reset_arm(gve adapter)
++{
++    tuple root = get_root_tuple();
++    u64 after = 0, count = 1, interval = 30;
++    if (!root || !get_u64(root, sym_this("gve_debug_reset_after"), &after) ||
++        after == 0)
++        return;
++    get_u64(root, sym_this("gve_debug_reset_count"), &count);
++    get_u64(root, sym_this("gve_debug_reset_interval"), &interval);
++    if (count == 0 || interval == 0)
++        return;
++    adapter->hw_reset_left = adapter->hw_reset_total = count;
++    rprintf("GVE-HW: [%ld ms] debug reset armed: first after %ld s, count %ld, "
++            "interval %ld s\n", msec_from_timestamp(uptime()), after, count,
++            interval);
++    init_timer(&adapter->hw_reset_timer);
++    register_timer(kernel_timers, &adapter->hw_reset_timer,
++                   CLOCK_ID_MONOTONIC, seconds(after), false,
++                   seconds(interval),
++                   init_closure_func(&adapter->hw_reset_task, timer_handler,
++                                     gve_hw_reset_task));
++}
++
+ closure_func_basic(netif_dev_setup, boolean, gve_setup,
+                    tuple config)
+ {
+@@ -823,6 +865,7 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
+         msg_err("GVE: device requested reset during setup");
+         gve_trigger_reset(adapter);
+     }
++    gve_hw_reset_arm(adapter);
+     return true;
+ 
+   err_intr:
+diff --git a/src/gcp/gve/gve_priv.h b/src/gcp/gve/gve_priv.h
+index 17447928..1898c71e 100644
+--- a/src/gcp/gve/gve_priv.h
++++ b/src/gcp/gve/gve_priv.h
+@@ -725,6 +725,11 @@ typedef struct gve {
+     u32 wd_seen_words;
+     struct gve_stats_dev dev_stats;
+     u16 mtu;
++    /* hwtest only: scheduled reset hook */
++    struct timer hw_reset_timer;
++    closure_struct(timer_handler, hw_reset_task);
++    u64 hw_reset_left;
++    u64 hw_reset_total;
+ } *gve;
+ 
+ /* NETIF_FLAG_UP changes while the RX/TX paths read it without a lock: access
