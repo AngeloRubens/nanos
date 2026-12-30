@@ -9,6 +9,12 @@ on:
       - 'feat/**'
       - 'gve-tests-red'
       - 'gve-fixes'
+      - 'gve-clean-ci'
+      - 'gve-wdstamp-ci'
+      - 'check/gve-wdstamp*'
+      - 'check/gve-clean-*'
+      - 'gve-slim*'
+      - 'check/gve-slim*'
   workflow_dispatch:
 
 concurrency:
@@ -21,6 +27,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Pin lwIP (the branch head no longer builds with this base)
+        run: |
+          git clone -q https://github.com/nanovms/lwip.git vendor/lwip
+          git -C vendor/lwip checkout -q --detach ff737168a9baa08ae6df9ec41ea3fc2dbc62e297
+          touch vendor/lwip/.vendored
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y nasm
       - name: Build
@@ -31,6 +42,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Pin lwIP (the branch head no longer builds with this base)
+        run: |
+          git clone -q https://github.com/nanovms/lwip.git vendor/lwip
+          git -C vendor/lwip checkout -q --detach ff737168a9baa08ae6df9ec41ea3fc2dbc62e297
+          touch vendor/lwip/.vendored
       - name: Install cross toolchain
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
       - name: Build
@@ -52,6 +68,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Pin lwIP (the branch head no longer builds with this base)
+        run: |
+          git clone -q https://github.com/nanovms/lwip.git vendor/lwip
+          git -C vendor/lwip checkout -q --detach ff737168a9baa08ae6df9ec41ea3fc2dbc62e297
+          touch vendor/lwip/.vendored
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y nasm qemu-system-x86
       - name: Boot hw (TCG)
@@ -62,6 +83,11 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+      - name: Pin lwIP (the branch head no longer builds with this base)
+        run: |
+          git clone -q https://github.com/nanovms/lwip.git vendor/lwip
+          git -C vendor/lwip checkout -q --detach ff737168a9baa08ae6df9ec41ea3fc2dbc62e297
+          touch vendor/lwip/.vendored
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
       - name: Boot hw (TCG)
