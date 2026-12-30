@@ -15,6 +15,8 @@
 #define OCIFS_MAX_OBJECTS   1024
 #define OCIFS_DIR_TTL       seconds(5)
 #define OCIFS_PUT_MAX       (50ull * GB)
+/* A response body larger than this may not fit in the largest contiguous heap allocation. */
+#define OCIFS_GET_MAX       (512 * KB)
 #define OCIFS_RETRY_MAX     3
 #define OCIFS_RETRY_START   seconds(1)
 #define OCIFS_TYPE_OCTET    ss("application/octet-stream")
@@ -25,6 +27,7 @@
 
 static struct {
     heap h;
+    struct heap bh;     /* for object contents, which can exceed the largest allocation of h */
     sstring region;
     char host_buf[OCIFS_HOST_MAX];
     sstring host;
@@ -88,6 +91,7 @@ typedef struct ocifs_io {
     tuple req;
     struct list l;
     buffer data;
+    buffer base;    /* content of the object being partially overwritten */
     status_handler completion;
     closure_struct(value_handler, vh);
     int tries;
@@ -99,6 +103,52 @@ typedef struct ocifs_io {
 static status ocifs_status(int err)
 {
     return timm_append(timm("result", "fserror"), "fsstatus", "%d", err);
+}
+
+static void ocifs_mem_free(u64 v, bytes len, bytes mapped)
+{
+    if (mapped)
+        unmap_and_free_phys(v, mapped);
+    deallocate_u64((heap)heap_virtual_page(get_kernel_heaps()), v, len);
+}
+
+/* The physical pages backing a large buffer need not be contiguous. */
+static u64 ocifs_mem_alloc(heap h, bytes len)
+{
+    if (len <= OCIFS_GET_MAX)
+        return allocate_u64(ocifs.h, len);
+    kernel_heaps kh = get_kernel_heaps();
+    len = pad(len, PAGESIZE);
+    u64 v = allocate_u64((heap)heap_virtual_page(kh), len);
+    if (v == INVALID_PHYSICAL)
+        return v;
+    bytes chunk = PAGESIZE_2M;
+    for (bytes mapped = 0; mapped < len; ) {
+        /* A size that is a power of 2 leaves no unused pages in the physical allocation. */
+        while (chunk > len - mapped)
+            chunk >>= 1;
+        u64 p = allocate_u64((heap)heap_physical(kh), chunk);
+        if (p != INVALID_PHYSICAL) {
+            map(v + mapped, p, chunk, pageflags_writable(pageflags_memory()));
+            mapped += chunk;
+        } else if (chunk > PAGESIZE) {
+            chunk >>= 1;
+        } else {
+            ocifs_mem_free(v, len, mapped);
+            return INVALID_PHYSICAL;
+        }
+    }
+    return v;
+}
+
+static void ocifs_mem_dealloc(heap h, u64 a, bytes len)
+{
+    if (len <= OCIFS_GET_MAX) {
+        deallocate_u64(ocifs.h, a, len);
+        return;
+    }
+    len = pad(len, PAGESIZE);
+    ocifs_mem_free(a, len, len);
 }
 
 static boolean ocifs_append(buffer b, sstring s)
@@ -491,6 +541,7 @@ static ocifs_io ocifs_io_new(ocifs_volume vol, sstring key)
     io->target = target;
     io->req = req;
     io->data = 0;
+    io->base = 0;
     return io;
 }
 
@@ -501,7 +552,20 @@ static void ocifs_io_free(ocifs_io io)
         ocifs_req_free(io->req);
     if (io->data)
         deallocate_buffer(io->data);
+    if (io->base)
+        deallocate_buffer(io->base);
     deallocate(ocifs.h, io, sizeof(*io));
+}
+
+static boolean ocifs_req_renew(ocifs_io io)
+{
+    ocifs_req_free(io->req);
+    io->req = allocate_tuple();
+    if (io->req != INVALID_ADDRESS)
+        return true;
+    io->req = 0;
+    msg_err("ocifs: cannot allocate request");
+    return false;
 }
 
 static status ocifs_read_result(ocifs_io io, value resp)
@@ -513,22 +577,24 @@ static status ocifs_read_result(ocifs_io io, value resp)
     bytes len = body ? buffer_length(body) : 0;
     buffer cl = get(resp, sym(Content-Length));
     u64 clen = 0;
-    if (len > range_span(io->q) || (cl && (!ocifs_length_parse(cl, &clen) || clen != len)))
+    if (len > MIN(range_span(io->q), OCIFS_GET_MAX) ||
+        (io->q.start && oci_http_code(resp) != 206) ||
+        (cl && (!ocifs_length_parse(cl, &clen) || clen != len)))
         return ocifs_status(-EIO);
     if (len)
         sg_copy_from_buf(buffer_ref(body, 0), io->sg, len);
     return STATUS_OK;
 }
 
-/* io->req is not consumed, as the retries reuse it. */
+/* Requests up to OCIFS_GET_MAX bytes from io->q.start; io->req is not consumed. */
 static status ocifs_read_send(ocifs_io io, value_handler vh)
 {
-    buffer rb = allocate_buffer(ocifs.h, 32);
+    buffer rb = allocate_buffer(ocifs.h, 48);
     if (rb == INVALID_ADDRESS) {
         io->local = true;
         return ocifs_status(-ENOMEM);
     }
-    bprintf(rb, "bytes=%ld-%ld", io->q.start, io->q.end - 1);
+    bprintf(rb, "bytes=%ld-%ld", io->q.start, MIN(io->q.end, io->q.start + OCIFS_GET_MAX) - 1);
     return ocifs_send(buffer_to_sstring(io->target), HTTP_REQUEST_METHOD_GET, sstring_null(),
                       io->req, 0, rb, vh, &io->local);
 }
@@ -536,14 +602,8 @@ static status ocifs_read_send(ocifs_io io, value_handler vh)
 static boolean ocifs_read_retry(ocifs_io io, int code)
 {
     if (io->local || !ocifs_retryable(HTTP_REQUEST_METHOD_GET, code) ||
-        io->tries == OCIFS_RETRY_MAX)
+        io->tries == OCIFS_RETRY_MAX || !ocifs_req_renew(io))
         return false;
-    ocifs_req_free(io->req);
-    io->req = allocate_tuple();
-    if (io->req == INVALID_ADDRESS) {
-        io->req = 0;
-        return false;
-    }
     timestamp delay = OCIFS_RETRY_START * (1ull << io->tries);
     io->tries++;
     register_timer(kernel_timers, &io->retry, CLOCK_ID_MONOTONIC, delay, false, 0,
@@ -557,7 +617,21 @@ closure_func_basic(value_handler, void, ocifs_read_vh,
     ocifs_io io = struct_from_closure(ocifs_io, vh);
     if (ocifs_read_retry(io, oci_http_code(resp)))
         return;
-    async_apply_1(io->completion, ocifs_read_result(io, resp));
+    status s = ocifs_read_result(io, resp);
+    buffer body = is_ok(s) ? get(resp, sym(content)) : 0;
+    if (body && buffer_length(body) == OCIFS_GET_MAX && range_span(io->q) > OCIFS_GET_MAX) {
+        io->q.start += OCIFS_GET_MAX;
+        io->tries = 0;
+        if (ocifs_req_renew(io)) {
+            s = ocifs_read_send(io, (value_handler)&io->vh);
+            if (is_ok(s))
+                return;
+            msg_err("ocifs: read request error: %v", s);
+            timm_dealloc(s);
+        }
+        s = ocifs_status(-EIO);
+    }
+    async_apply_1(io->completion, s);
     ocifs_io_free(io);
 }
 
@@ -651,45 +725,84 @@ static void ocifs_write_put(ocifs_io io)
 }
 
 /* Replaces io->data with the content of the object updated with it. */
-static int ocifs_write_merge(ocifs_io io, value resp)
+static int ocifs_write_merge(ocifs_io io)
 {
-    buffer base = get(resp, sym(content));
-    bytes len = base ? buffer_length(base) : 0;
-    buffer cl = get(resp, sym(Content-Length));
-    u64 clen = 0;
-    if (cl && (!ocifs_length_parse(cl, &clen) || clen != len))
-        return -EIO;
-    buffer b = allocate_buffer(ocifs.h, MAX(len, io->q.end));
-    if (b == INVALID_ADDRESS)
-        return -ENOMEM;
-    if (!ocifs_overlay(b, base, io->data, io->q.start)) {
-        deallocate_buffer(b);
+    bytes len = MAX(buffer_length(io->base), io->q.end);
+    buffer b = allocate_buffer(&ocifs.bh, len);
+    if (b == INVALID_ADDRESS || !ocifs_overlay(b, io->base, io->data, io->q.start)) {
+        if (b != INVALID_ADDRESS)
+            deallocate_buffer(b);
+        msg_err("ocifs: cannot allocate %ld bytes for write", len);
         return -ENOMEM;
     }
     deallocate_buffer(io->data);
     io->data = b;
+    deallocate_buffer(io->base);
+    io->base = 0;
     return 0;
 }
+
+static void ocifs_write_get(ocifs_io io);
 
 closure_func_basic(value_handler, void, ocifs_write_get_vh,
                    value resp)
 {
     ocifs_io io = struct_from_closure(ocifs_io, vh);
-    int ret = ocifs_check(oci_http_code(resp), -EIO);
-    if (ret == 0)
-        ret = ocifs_write_merge(io, resp);
-    if (ret == 0) {
-        ocifs_req_free(io->req);
-        io->req = allocate_tuple();
-        if (io->req == INVALID_ADDRESS) {
-            io->req = 0;
-            ret = -ENOMEM;
+    int code = oci_http_code(resp);
+    bytes off = buffer_length(io->base);
+    bytes len = 0;
+    int ret = 0;
+    /* A range that starts at the end of the object is not satisfiable. */
+    if (code != 416) {
+        ret = ocifs_check(code, -EIO);
+        if (ret == 0) {
+            buffer body = get(resp, sym(content));
+            len = body ? buffer_length(body) : 0;
+            buffer cl = get(resp, sym(Content-Length));
+            u64 clen = 0;
+            /* A server that ignores the range returns the whole object. */
+            if (len > OCIFS_GET_MAX || (off && code != 206) ||
+                (cl && (!ocifs_length_parse(cl, &clen) || clen != len))) {
+                ret = -EIO;
+            } else if (len && !buffer_write(io->base, buffer_ref(body, 0), len)) {
+                msg_err("ocifs: cannot allocate %ld bytes for write", off + len);
+                ret = -ENOMEM;
+            }
         }
     }
+    if (ret == 0 && !ocifs_req_renew(io))
+        ret = -ENOMEM;
+    if (ret == 0 && code == 206 && len == OCIFS_GET_MAX) {
+        ocifs_write_get(io);
+        return;
+    }
+    if (ret == 0)
+        ret = ocifs_write_merge(io);
     if (ret == 0)
         ocifs_write_put(io);
     else
         ocifs_write_done(io, ret);
+}
+
+/* Appends to io->base up to OCIFS_GET_MAX bytes of the object. */
+static void ocifs_write_get(ocifs_io io)
+{
+    value_handler vh = init_closure_func(&io->vh, value_handler, ocifs_write_get_vh);
+    buffer rb = allocate_buffer(ocifs.h, 48);
+    if (rb == INVALID_ADDRESS) {
+        msg_err("ocifs: cannot allocate request");
+        ocifs_write_done(io, -ENOMEM);
+        return;
+    }
+    bytes off = buffer_length(io->base);
+    bprintf(rb, "bytes=%ld-%ld", off, off + OCIFS_GET_MAX - 1);
+    status s = ocifs_send(buffer_to_sstring(io->target), HTTP_REQUEST_METHOD_GET, sstring_null(),
+                          io->req, 0, rb, vh, 0);
+    if (!is_ok(s)) {
+        msg_err("ocifs: write request error: %v", s);
+        timm_dealloc(s);
+        apply(vh, 0);
+    }
 }
 
 static void ocifs_write_start(ocifs_io io)
@@ -704,14 +817,15 @@ static void ocifs_write_start(ocifs_io io)
         ocifs_write_put(io);
         return;
     }
-    value_handler vh = init_closure_func(&io->vh, value_handler, ocifs_write_get_vh);
-    status s = ocifs_send(buffer_to_sstring(io->target), HTTP_REQUEST_METHOD_GET, sstring_null(),
-                          io->req, 0, 0, vh, 0);
-    if (!is_ok(s)) {
-        msg_err("ocifs: write request error: %v", s);
-        timm_dealloc(s);
-        apply(vh, 0);
+    bytes len = MAX(fsfile_get_length(io->f), 1);
+    io->base = allocate_buffer(&ocifs.bh, len);
+    if (io->base == INVALID_ADDRESS) {
+        io->base = 0;
+        msg_err("ocifs: cannot allocate %ld bytes for write", len);
+        ocifs_write_done(io, -ENOMEM);
+        return;
     }
+    ocifs_write_get(io);
 }
 
 static void ocifs_fsf_write(fsfile f, sg_list sg, range q, status_handler completion)
@@ -735,12 +849,14 @@ static void ocifs_fsf_write(fsfile f, sg_list sg, range q, status_handler comple
         return;
     }
     if (!io) {
+        msg_err("ocifs: cannot allocate write request");
         async_apply_1(completion, ocifs_status(-ENOMEM));
         return;
     }
     bytes len = range_span(q);
-    io->data = allocate_buffer(ocifs.h, MAX(len, 1));
+    io->data = allocate_buffer(&ocifs.bh, MAX(len, 1));
     if (io->data == INVALID_ADDRESS) {
+        msg_err("ocifs: cannot allocate %ld bytes for write", len);
         io->data = 0;
         ocifs_io_free(io);
         fsfile_release(f);
@@ -1415,6 +1531,9 @@ int init(status_handler complete)
     if (!config)
         return KLIB_INIT_OK;
     ocifs.h = heap_locked(get_kernel_heaps());
+    ocifs.bh.alloc = ocifs_mem_alloc;
+    ocifs.bh.dealloc = ocifs_mem_dealloc;
+    ocifs.bh.pagesize = PAGESIZE;
     string region = get_string(config, sym_this("region"));
     if (region)
         ocifs.region = buffer_to_sstring(region);
