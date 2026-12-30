@@ -531,7 +531,8 @@ typedef struct gve_rx_queue {
     /* Buffer pages in GVE_QPL_CHUNK_BYTES blocks: use gve_rx_page(), pages of
      * different chunks are not contiguous. */
     void **qpl_chunks;
-    boolean rda;        /* data ring holds physical addresses (else QPL offsets) */
+    /* data ring holds physical addresses (else QPL offsets) */
+    boolean rda;
     u32  qpl_count;
     struct gve_rx_desc       *desc;
     u64                      *data;
@@ -709,7 +710,8 @@ typedef struct gve {
     struct timer watchdog_timer;
     closure_struct(timer_handler, watchdog_task);
     /* Page lists to unregister once every queue is destroyed.  base/bytes: a
-     * contiguous block; chunks/num_pages: a chunked list; neither: no memory. */
+     * contiguous block; chunks/num_pages: a chunked list; neither: no
+     * memory. */
     struct {
         u32 id;
         void *base;

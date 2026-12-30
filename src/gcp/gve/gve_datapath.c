@@ -1,6 +1,7 @@
 /*
- * gVNIC GQI TX and RX paths.  QPL mode copies through registered pages, RDA
- * mode gives the device physical addresses.
+ * gVNIC GQI TX and RX paths.  TX: QPL mode copies into registered pages, RDA
+ * mode maps the pbufs.  RX: single-buffer packets are normally delivered in
+ * place, in both modes.
  */
 
 #include "gve_priv.h"
@@ -141,6 +142,7 @@ static boolean gve_tx_write_rda(gve_tx_queue tx, struct pbuf *p)
     return true;
 }
 
+/* Called with ring_mtx held. */
 static void gve_tx_drain_gqi(gve_tx_queue tx)
 {
     gve adapter = tx->adapter;
@@ -285,7 +287,8 @@ void gve_rx_fill(gve_rx_queue rx)
                         htobe32(rx->head));
         rx->empty_rx_queue = 0;
     } else if (rx->head != rx->tail) {
-        /* Nothing posted although the ring had room: watched by the watchdog. */
+        /* Nothing posted although the ring had room: watched by the
+         * watchdog. */
         rx->empty_rx_queue++;
     }
 }
@@ -386,7 +389,8 @@ closure_func_basic(thunk, void, gve_rx_service)
                 rx->rx_stats.cnt++;
                 rx->rx_stats.bytes += frag_len;
             } else {
-                /* Multi-buffer packet: copy and chain (pool pbufs hold one buffer). */
+                /* Multi-buffer packet: copy and chain (pool pbufs hold one
+                 * buffer). */
                 struct pbuf *p = pbuf_alloc(PBUF_RAW, frag_len, PBUF_RAM);
                 if (!p) {
                     gve_rx_drop_pkt(rx, cont);

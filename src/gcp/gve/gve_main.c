@@ -2,8 +2,9 @@
 
 #include "gve_priv.h"
 
-/* Every holder of global_lock that a link event can meet leaves through here:
- * the flag is checked after the unlock, so no event is left without a runner. */
+/* Every holder of global_lock that a link event can meet leaves through
+ * here: the flag is checked after the unlock, so no event is left without a
+ * runner. */
 void gve_global_unlock(gve adapter)
 {
     spin_unlock(&adapter->global_lock);
@@ -412,7 +413,8 @@ static void gve_watchdog_dqo_kick(gve adapter, u32 kicked)
     }
 }
 
-/* Returns false if a reset started, which ends the tick. */
+/* Called with global_lock held.  Returns false if a reset started, which ends
+ * the tick. */
 static boolean gve_watchdog_scan_dqo(gve adapter, timestamp now_ts,
                                      timestamp deadline, boolean *fire,
                                      boolean *any_stuck)
@@ -421,8 +423,8 @@ static boolean gve_watchdog_scan_dqo(gve adapter, timestamp now_ts,
     u32 ri;
     u32 kicked = 0;  /* queues already kicked this tick (<= 16 queues) */
     for (ri = adapter->next_monitored_tx_qid; ri < adapter->num_queues; ri++) {
-        /* Teardown frees what is read here once ONGOING_RESET is set: check
-         * the flags on each iteration. */
+        /* A reset may have been requested, by this scan or by the mgmt
+         * interrupt: stop, it rebuilds the queues. */
         if (gve_reset_started(adapter))
             return false;
 
@@ -443,7 +445,7 @@ static boolean gve_watchdog_scan_dqo(gve adapter, timestamp now_ts,
     }
     adapter->next_monitored_tx_qid = ri % adapter->num_queues;
 
-    /* The loop may have triggered a reset on its last iteration.
+    /* The last iteration may have requested a reset: do not kick the queues.
      * Re-check before touching any of it. */
     if (gve_reset_started(adapter))
         return false;
@@ -528,7 +530,8 @@ static void gve_watchdog_gqi_kick(gve adapter, u32 kicked)
     }
 }
 
-/* Returns false if a reset started, which ends the tick. */
+/* Called with global_lock held.  Returns false if a reset started, which ends
+ * the tick. */
 static boolean gve_watchdog_scan_gqi(gve adapter, timestamp now_ts,
                                      timestamp deadline, boolean *fire,
                                      boolean *any_stuck)
