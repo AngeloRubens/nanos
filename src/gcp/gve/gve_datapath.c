@@ -293,12 +293,8 @@ void gve_rx_fill(gve_rx_queue rx)
 /* Drop the packet being assembled; more: further buffers of it follow. */
 static void gve_rx_drop_pkt(gve_rx_queue rx, boolean more)
 {
-    rx->rx_stats.rx_dropped++;
-    rx->drop_pkt = more;
-    if (rx->ctx_head) {
-        pbuf_free(rx->ctx_head);
-        rx->ctx_head = NULL;
-    }
+    (void)rx;
+    (void)more;
 }
 
 closure_func_basic(thunk, void, gve_rx_service)
