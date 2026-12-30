@@ -305,6 +305,14 @@ static boolean gve_reset_started(gve adapter)
                               (1ULL << GVE_FLAG_ONGOING_RESET))) != 0;
 }
 
+/* The datapath can stamp after the tick read now_ts: such a stamp is new, not
+ * expired (the unsigned difference would wrap). */
+static boolean gve_stamp_expired(timestamp ts, timestamp now_ts,
+                                 timestamp deadline)
+{
+    return (ts < now_ts) && (now_ts - ts > deadline);
+}
+
 /* Judge the packets in flight on a queue; returns true if it is stuck. */
 static boolean gve_watchdog_dqo_tx(gve adapter, gve_tx_dqo_queue tx, u32 ri,
                                    timestamp now_ts, timestamp deadline)
@@ -327,7 +335,7 @@ static boolean gve_watchdog_dqo_tx(gve adapter, gve_tx_dqo_queue tx, u32 ri,
         timestamp ts = tx->tx_timestamps[s];
         if (!ts)
             continue;  /* tag not in flight */
-        if (now_ts - ts > deadline && !gve_tag_seen(seen, s))
+        if (gve_stamp_expired(ts, now_ts, deadline) && !gve_tag_seen(seen, s))
             missed_tx++;
     }
     tx->tx_stats.missing_tx_comp += missed_tx;
@@ -343,7 +351,7 @@ static boolean gve_watchdog_dqo_tx(gve adapter, gve_tx_dqo_queue tx, u32 ri,
     for (u32 mi = 0; mi <= mask; mi++) {
         if (!tx->miss_times[mi])
             continue;
-        if (now_ts - tx->miss_times[mi] <= deadline)
+        if (!gve_stamp_expired(tx->miss_times[mi], now_ts, deadline))
             continue;
         /* Retirement already posted. */
         if (gve_tag_seen(seen, mi))
@@ -470,7 +478,7 @@ static boolean gve_watchdog_gqi_tx(gve_tx_queue tx, u32 ri, u32 tail,
         timestamp ts = tx->tx_timestamps[s & tx->mask];
         if (!ts)
             continue;  /* seg descriptor or already retired */
-        if (now_ts - ts > deadline) {
+        if (gve_stamp_expired(ts, now_ts, deadline)) {
             tx->tx_stats.missing_tx_comp++;
             missed_tx++;
         }

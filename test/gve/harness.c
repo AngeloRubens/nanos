@@ -3350,6 +3350,47 @@ static void scenario_watchdog_deadline_edges(void)
     total_processors = saved_tp;
 }
 
+/* A packet or miss stamped after the watchdog read the time is not expired.
+ * The stamps are set ahead of the clock to stand for that race. */
+static void scenario_watchdog_newer_stamps(void)
+{
+    rprintf("scenario_watchdog_newer_stamps\n");
+    int saved_tp = total_processors;
+    timestamp ahead = now(CLOCK_ID_MONOTONIC) + seconds(60);
+
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    a->tx_dqo[0].seg_counts[3] = 2;
+    a->tx_dqo[0].miss_times[3] = ahead;
+    a->rx_dqo[0].first_interrupt = true;
+    a->next_monitored_tx_qid = 0;
+    u64 wd0 = a->dev_stats.wd_expired;
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    CHECK(a->dev_stats.wd_expired == wd0, "DQO newer miss stamp: no reset");
+
+    gve b = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    for (u32 i = 0; i <= GVE_TX_STUCK_THRESHOLD; i++)
+        b->tx_dqo[0].tx_timestamps[i] = ahead;
+    b->rx_dqo[0].first_interrupt = true;
+    b->next_monitored_tx_qid = 0;
+    wd0 = b->dev_stats.wd_expired;
+    apply((timer_handler)&b->watchdog_task, (u64)0, (u64)1);
+    CHECK(b->dev_stats.wd_expired == wd0, "DQO newer packet stamps: no reset");
+
+    gve c = bring_up(0, 1);
+    gve_tx_queue ctx = &c->tx[0];
+    ctx->tail = 0;
+    ctx->head = GVE_TX_STUCK_THRESHOLD + 1;
+    for (u32 i = 0; i < ctx->head; i++)
+        ctx->tx_timestamps[i] = ahead;
+    c->rx[0].first_interrupt = true;
+    c->next_monitored_tx_qid = 0;
+    wd0 = c->dev_stats.wd_expired;
+    apply((timer_handler)&c->watchdog_task, (u64)0, (u64)1);
+    CHECK(c->dev_stats.wd_expired == wd0, "GQI newer packet stamps: no reset");
+
+    total_processors = saved_tp;
+}
+
 /* Scenario 46: GQI-QPL multi-segment TX and byte-FIFO wrap. */
 static void scenario_gqi_qpl_multiseg(void)
 {
@@ -8524,6 +8565,7 @@ int main(int argc, char **argv)
 #endif
         S(scenario_gqi_stopped_partial),
         S(scenario_watchdog_dqo_trigger_then_passes),
+        S(scenario_watchdog_newer_stamps),
         S(scenario_rx_budget_gqi),
         S(scenario_describe_zeroed),
         S(scenario_adminq_release_stuck),
