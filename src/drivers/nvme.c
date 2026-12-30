@@ -440,7 +440,7 @@ closure_func_basic(thunk, void, nvme_io_irq)
     }
     /* C4 and C4D hang unless the CQ head is written only with no command in
      * flight; the reason is not known. */
-    if (!n->defer_cq_head || (n->io_unacked && !n->io_inflight)) {
+    if (!n->defer_cq_head || (n->io_unacked && (!n->io_inflight || n->io_unacked >= (U64_FROM_BIT(n->ioq_order) / 2)))) {
         nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
         n->io_unacked = 0;
     }
