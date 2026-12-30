@@ -1,35 +1,13 @@
-/* Memory-ordering litmus tests for the gve barrier discipline.
- *
- * Standalone (no runtime dependencies): it mirrors the driver's barrier
- * macros and the two ordering patterns the driver relies on, then runs them
- * concurrently on pinned cores so that each barrier's *absence* is detectable
- * on the architecture that needs it.  This turns "the barriers are present"
- * (a static check) into "the barriers are present AND necessary".
- *
- * Barrier macros mirror src/x86_64/machine.h and src/aarch64/machine.h:
- *   read_barrier  : lfence (x86)      / dmb ld (arm64)
- *   write_barrier : sfence (x86)      / dmb st (arm64)
- *   memory_barrier: mfence (x86)      / dmb sy (arm64)
- *
- * Patterns:
- *  MP (message passing) — the completion gen-bit / RX event-counter / doorbell
- *     shape: producer writes the body, write_barrier, sets the flag; consumer
- *     waits the flag, read_barrier, reads the body.  A missing read_barrier
- *     lets a weakly-ordered CPU (arm64) observe the flag set but the body
- *     stale.  x86 (TSO) never reorders load-load, so it is the CONTROL:
- *     stripping the read barrier must NOT produce a violation on x86.
- *     This is the sibling of the audited arm64 fix (gve_datapath.c GQI RX
- *     read_barrier after the event counter, commit bc3855ae).
- *  SB (store buffering) — the TX stop/wake recheck: each thread stores then
- *     loads the other's store with a full barrier between.  StoreLoad
- *     reorders on BOTH x86 and arm64, so stripping the full barrier must
- *     produce a violation on both (a lost wakeup / permanent queue stall).
- *
- * Build variants (Makefile): the full build keeps every barrier (must pass
- * everywhere); -DLITMUS_NO_RMB strips the MP read barrier (must fail only on
- * arm64); -DLITMUS_NO_MB strips the SB full barrier (must fail on both).
- *
- * Exit: 0 = no violations; 1 = violations seen; 77 = skipped (need >= 2 cores).
+/*
+ * Memory-ordering litmus for the two patterns the driver relies on, with its
+ * barrier macros:
+ *  MP: body, write_barrier, flag / flag, read_barrier, body (completion
+ *      generation bit, event counter).  Without read_barrier it fails only on
+ *      arm64; x86 is the control.
+ *  SB: store, memory_barrier, load on both sides (TX stop/wake).  Without the
+ *      barrier it fails on x86 and arm64.
+ * -DLITMUS_NO_RMB and -DLITMUS_NO_MB strip the barriers.
+ * Exit: 0 = no violation, 1 = violation, 77 = under 2 CPUs.
  */
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -86,13 +64,8 @@ static volatile u32 sb_r0 __attribute__((aligned(64)));
 static volatile u32 sb_r1 __attribute__((aligned(64)));
 static long mp_violations, sb_violations;
 
-/* Tight two-thread sense-reversing barrier: releases both threads within a
- * few cycles of each other (unlike pthread_barrier_wait, whose wake latency
- * decorrelates the threads and hides the store-buffering window).  Uses
- * acquire/release atomics so the count reset is visible before the release is
- * observed — otherwise on a weak arch the released thread could see the new
- * sense but a stale count and corrupt the next round (the barrier must itself
- * be correct so it never injects a false violation). */
+/* Tight spin barrier: pthread_barrier_wait wakes too unevenly to open the
+ * window.  Acquire/release, so it cannot cause a violation itself. */
 static int bar_count, bar_sense;
 static void rendezvous(int *sense)
 {

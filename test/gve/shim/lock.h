@@ -1,14 +1,8 @@
-/* test/gve/shim/lock.h — spinlock shim.
- *
- * The normal harness build falls through to the real runtime lock.h (which,
- * without KERNEL+SMP_ENABLE, compiles spinlocks to no-ops — fine for the
- * single-threaded functional suite).
- *
- * The ThreadSanitizer concurrency harness defines GVE_HARNESS_SMP and gets
- * REAL atomic spinlocks here, built on the __atomic builtins so TSan sees the
- * acquire/release happens-before and can tell genuine driver races from
- * lock-protected access.  This is what lets `make tsan` actually exercise the
- * driver's ring_mtx / service_lock / global_lock under contention. */
+/*
+ * Spinlock shim.  Normal builds use the runtime lock.h (no-op locks);
+ * GVE_HARNESS_SMP builds get atomic spinlocks that ThreadSanitizer
+ * understands.
+ */
 #ifdef GVE_HARNESS_SMP
 
 typedef struct spinlock {

@@ -8,13 +8,8 @@
 #endif
 #include <runtime.h>
 
-/* Test seam on the software TX queue.  queue.h's dequeue()/enqueue() are
- * static inline, so they cannot be intercepted by the linker; the real ones
- * are already defined above, and from here on the driver's calls to
- * dequeue() go through this wrapper.  If g_dequeue_hook is set it runs right
- * after a successful dequeue — the window in which, on a real system, a
- * producer on another CPU can refill the ring before the drain re-queues a
- * packet it could not send.  Unset (the default) it is a plain dequeue. */
+/* Run g_dequeue_hook after a successful dequeue(), where another producer can
+ * refill the software ring before a re-queue. */
 extern void (*g_dequeue_hook)(queue q);
 static inline void *harness_dequeue(queue q)
 {

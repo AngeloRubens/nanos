@@ -1,22 +1,4 @@
-/* gve_priv.h — private types and declarations shared across gve_*.c
- *
- * Included by gve_main.c, gve_adminq.c, gve_datapath.c, and gve_dqo.c.
- * Not part of the public driver API (use gve.h for that).
- *
- * Queue formats supported:
- *   GQI-QPL   — TX/RX via registered bounce pages (QPL)
- *   GQI-RDA   — TX/RX via direct physical addresses (no QPL copy)
- *   DQO-RDA   — Andromeda 2.x: completely different descriptor set,
- *               separate TX-completion and RX-buffer/completion rings,
- *               little-endian, generation-bit polling.
- *   DQO-QPL   — DQO rings with buffers from a registered QPL (bounce
- *               copy); required on VMs that restrict DMA to registered
- *               pages.
- *
- * TSO is not implementable: lwIP always segments TCP at MSS before
- * calling linkoutput.  TX/RX checksums are computed in software by lwIP
- * (same model as the ENA driver): no hardware checksum offload.
- */
+/* Private types and declarations of the gVNIC driver. */
 
 #include <kernel.h>
 #include <lwip.h>
@@ -26,10 +8,6 @@
 
 #include "gve.h"
 
-/* ------------------------------------------------------------------ */
-/* Debug                                                                */
-/* ------------------------------------------------------------------ */
-
 //#define GVE_DEBUG
 #ifdef GVE_DEBUG
 #define gve_debug(x, ...) do { rprintf("GVE: " x "\n", ##__VA_ARGS__); } while (0)
@@ -37,17 +15,12 @@
 #define gve_debug(x, ...)
 #endif
 
-/* ------------------------------------------------------------------ */
-/* PCI layout                                                           */
-/* ------------------------------------------------------------------ */
-
 #define PCI_VENDOR_ID_GOOGLE    0x1ae0
 #define PCI_DEV_ID_GVNIC        0x0042
 
 #define GVE_REGISTER_BAR    0
 #define GVE_DOORBELL_BAR    2
 
-/* Register BAR offsets */
 #define GVE_REG_DEVICE_STATUS   0x00
 #define GVE_REG_DRIVER_STATUS   0x04
 #define GVE_REG_MAX_TX_QUEUES   0x08
@@ -60,50 +33,30 @@
 #define GVE_DEVICE_STATUS_RESET         htobe32(U32_FROM_BIT(1))
 #define GVE_DEVICE_STATUS_LINK_STATUS   htobe32(U32_FROM_BIT(2))
 
-/* ------------------------------------------------------------------ */
-/* Queue limits and driver constants                                    */
-/* ------------------------------------------------------------------ */
-
-/*
- * Maximum number of IO queue pairs the driver will allocate.
- * Each pair requires 2 MSI-X vectors (TX + RX); the management
- * vector is additional, so total MSI-X needed = 2*N + 1.
- */
+/* Each pair uses 2 MSI-X vectors, plus one management vector. */
 #define GVE_MAX_IO_QUEUES   16
 
-/* Watchdog: if a TX packet has been outstanding for this many ms with no
- * completion, declare the queue stuck and schedule a reset. */
+/* TX completion deadline. */
 #define GVE_TX_WATCHDOG_MS          5000
 
-/* Watchdog timer fires at this interval (matches ENA 1-second cadence).
- * Decoupled from GVE_TX_WATCHDOG_MS so the deadline and polling frequency
- * can be tuned independently. */
 #define GVE_WATCHDOG_INTERVAL_MS    1000
 
-/* If this many consecutive watchdog ticks pass without an RX interrupt,
- * the MSI-X vector may have been lost — schedule a reset. */
+/* Watchdog ticks with RX work and no interrupt before a reset. */
 #define GVE_MAX_NO_INTERRUPT_ITERATIONS  3
 
-/* Number of timed-out TX packets required to trigger a reset.
- * Matches ENA DEFAULT_TX_CMP_THRESHOLD: avoids spurious resets from
- * transient single-packet stalls; requires sustained queue exhaustion. */
+/* Timed-out TX packets that trigger a reset. */
 #define GVE_TX_STUCK_THRESHOLD          128
 
-/* Cacheline boundary used for QPL copy padding.
- * DEFAULT_CACHELINE_SIZE is 64 on both x86_64 and aarch64 in nanos.
- * On GCP Axion (128-byte cacheline) bump this define if needed. */
+/* QPL copy padding.  Some arm64 CPUs have 128-byte cachelines. */
 #define GVE_TX_PAD  DEFAULT_CACHELINE_SIZE
 
-/* Per-invocation RX budget: completions processed per inner loop pass.
- * CLEAN_BUDGET bounds the outer retry count when the ring saturates budget. */
+/* RX completions per pass, and passes per service run. */
 #define GVE_RX_BUDGET    64
 #define GVE_CLEAN_BUDGET  8
 
-/* Sentinel QPL id: tells the device to use direct physical addresses
- * (GQI-RDA mode) rather than a registered page list. */
+/* QPL id that selects direct physical addresses (GQI-RDA). */
 #define GVE_RAW_ADDRESSING_QPL_ID   0xFFFFFFFFu
 
-/* Device option IDs advertised by the device in gve_device_descriptor. */
 #define GVE_DEV_OPT_ID_GQI_RAW_ADDRESSING  0x1  /* legacy RDA option */
 #define GVE_DEV_OPT_ID_GQI_RDA             0x2
 #define GVE_DEV_OPT_ID_GQI_QPL             0x3
@@ -111,18 +64,11 @@
 #define GVE_DEV_OPT_ID_DQO_QPL             0x7
 #define GVE_DEV_OPT_ID_RSS_CONFIG          0xe
 
-/* Admin queue polling: exponential backoff from GVE_ADMINQ_MIN_POLL_US to
- * GVE_ADMINQ_MAX_POLL_US (mirrors ENA ena_delay_exponential_backoff_us).
- * On timeout, gve_adminq_wait sets adminq_running = false. */
+/* Admin queue polling uses exponential backoff. */
 #define GVE_ADMINQ_MIN_POLL_US  100
 #define GVE_ADMINQ_MAX_POLL_US  5000
-/* Polls per command: the backoff reaches the 5 ms cap after about 12 ms, so
- * 2000 polls wait about 10 s in total (the old 64 polls were about 0.3 s). */
+/* About 10 s in total. */
 #define GVE_ADMINQ_MAX_POLLS    2000
-
-/* ------------------------------------------------------------------ */
-/* Admin queue opcodes and structs                                      */
-/* ------------------------------------------------------------------ */
 
 enum gve_adminq_opcode {
     GVE_ADMINQ_DESCRIBE_DEVICE = 1,
@@ -142,9 +88,7 @@ enum gve_adminq_opcode {
     GVE_ADMINQ_VERIFY_DRIVER_COMPATIBILITY = 15,
 };
 
-/* Driver capability flags advertised in VERIFY_DRIVER_COMPATIBILITY.  We
- * declare only the queue formats we actually implement, so the device never
- * offers one we cannot handle (e.g. flexible buffer sizes). */
+/* Only the queue formats implemented, so the device offers no other. */
 #define GVE_CAP1_GQI_QPL    (1ull << 0)
 #define GVE_CAP1_GQI_RDA    (1ull << 1)
 #define GVE_CAP1_DQO_QPL    (1ull << 2)
@@ -209,8 +153,7 @@ struct gve_device_descriptor {
     u8  reserved2[6];
 } __attribute__((packed));
 
-/* Variable-length option records that follow gve_device_descriptor.
- * option_length bytes of option-specific data follow each header. */
+/* option_length bytes of data follow each option header. */
 struct gve_device_option {
     u16 option_id;
     u16 option_length;
@@ -294,18 +237,10 @@ struct gve_adminq_get_ptype_map {
     u64 ptype_map_addr;
 } __attribute__((packed));
 
-/*
- * RSS configuration (CONFIGURE_RSS, device option GVE_DEV_OPT_ID_RSS_CONFIG).
- * The driver hands the device a Toeplitz hash key and an indirection table
- * (LUT of RX queue indices, be32 entries); the device then steers each flow
- * to LUT[toeplitz(4-tuple, key) % lut_size].  Pure init-time configuration:
- * no per-packet driver work.
- */
+/* RSS: flows go to lut[toeplitz(4-tuple, key) % lut_size]; be32 entries. */
 #define GVE_RSS_KEY_SIZE    40
 #define GVE_RSS_INDIR_SIZE  128
 
-/* Hash type bits (enum gve_rss_hash_type in the Google driver).  We enable
- * the same set Linux configures: TCP/UDP over IPv4/IPv6. */
 #define GVE_RSS_HASH_TCPV4  (1 << 1)
 #define GVE_RSS_HASH_TCPV6  (1 << 4)
 #define GVE_RSS_HASH_UDPV4  (1 << 6)
@@ -325,7 +260,6 @@ struct gve_adminq_configure_rss {
     u64 hash_lut_addr;
 } __attribute__((packed));
 
-/* Packet-type map: GVE_NUM_PTYPES (10-bit space) entries of 2 bytes each. */
 #define GVE_NUM_PTYPES      1024
 #define GVE_PTYPE_MAP_SIZE  (GVE_NUM_PTYPES * 2)
 
@@ -348,38 +282,23 @@ struct gve_adminq_command {
     };
 } __attribute__((packed));
 
-/* ------------------------------------------------------------------ */
-/* IRQ / event counter structs                                          */
-/* ------------------------------------------------------------------ */
-
-/* GQI IRQ doorbell bits (big-endian, like all GQI doorbell writes).  The
- * driver acks GQI RX interrupts with ACK alone, as the HW-proven original
- * src/drivers/gve.c did; MASK and EVENT document the remaining register
- * bits.  DQO does NOT use these — see GVE_DQO_ITR_* below. */
+/* GQI IRQ doorbell bits.  GQI RX is acked with ACK alone. */
 #define GVE_IRQ_ACK     htobe32(U32_FROM_BIT(31))
 #define GVE_IRQ_MASK    htobe32(U32_FROM_BIT(30))
 #define GVE_IRQ_EVENT   htobe32(U32_FROM_BIT(29))
 
 /*
- * DQO IRQ doorbell format (ITR control word).  Unlike GQI, the DQO IRQ
- * doorbell does NOT take the big-endian ACK/MASK/EVENT bits above: it takes
- * a native little-endian ITR word (Google gve_dqo.h, written with iowrite32):
- *   bit 0       = enable (arm/re-arm) the interrupt
- *   bits [4:3]  = 3 -> NO_UPDATE: keep the current throttling interval
- *   bits [16:5] = throttling interval, 2 us granularity
+ * The DQO IRQ doorbell takes a little-endian ITR word, not the bits above:
+ * bit 0 enables, bits [4:3] = 3 keep the throttling interval, bits [16:5]
+ * set it in 2 us units.
  */
 #define GVE_DQO_ITR_ENABLE          (1u << 0)
 #define GVE_DQO_ITR_NO_UPDATE       (3u << 3)
 #define GVE_DQO_ITR_INTERVAL_SHIFT  5
-#define GVE_DQO_RX_IRQ_THROTTLE_US  20  /* Google GVE_RX_IRQ_RATELIMIT_US_DQO */
+#define GVE_DQO_RX_IRQ_THROTTLE_US  20
 
-/*
- * IRQ DB slots: one TX + one RX per queue pair, plus one management.
- * Layout: [0 .. num_queues-1] = TX, [num_queues .. 2*num_queues-1] = RX,
- *         [2*num_queues] = management.
- * The management entry is not reported to the device and never written by it
- * (see gve_cfg_device_resources).
- */
+/* IRQ doorbells: TX queues first, then RX queues, then management (which is
+ * not reported to the device). */
 #define GVE_IRQ_DB_TX(n, q)     ((q))
 #define GVE_IRQ_DB_RX(n, q)     ((n) + (q))
 #define GVE_IRQ_DB_MGMT(n)      (2 * (n))
@@ -395,23 +314,12 @@ struct gve_queue_resources {
     u8  reserved[56];
 } __attribute__((packed));
 
-/* ------------------------------------------------------------------ */
-/* GQI TX descriptor formats                                            */
-/* ------------------------------------------------------------------ */
-
 #define GVE_TXD_STD 0x00
 #define GVE_TXD_TSO 0x10   /* TSO: not used (lwIP always segments at MSS) */
 #define GVE_TXD_SEG 0x20
 
-/* ------------------------------------------------------------------ */
-/* DQO descriptor formats (Andromeda 2.x, little-endian)               */
-/* ------------------------------------------------------------------ */
-
-/*
- * DQO TX packet descriptor — 16 bytes, little-endian.
- * dtype_flags byte: bits[4:0]=dtype, bit[5]=end_of_packet,
- *                   bit[6]=checksum_offload_enable, bit[7]=report_event.
- */
+/* dtype_flags: dtype[4:0], end_of_packet[5], checksum offload[6],
+ * report_event[7]. */
 struct gve_tx_pkt_desc_dqo {
     u64 buf_addr;
     u8  dtype_flags;
@@ -421,18 +329,12 @@ struct gve_tx_pkt_desc_dqo {
     u16 buf_size;   /* bits[13:0]=bytes */
 } __attribute__((packed));
 
-/* dtype must be GVE_DQO_TX_DTYPE_PKT (0xc) for packet descriptors. */
 #define GVE_DQO_TX_DTYPE_PKT    0x0cu
 #define GVE_DQO_TX_EOP          0x20u   /* end_of_packet */
 #define GVE_DQO_TX_REPORT       0x80u   /* report_event: request a DESC completion */
 
-/*
- * DQO TX general context descriptor — 16 bytes, little-endian.
- * The device requires a context descriptor (dtype 0x4) ahead of the packet
- * descriptors of every TX packet (matches the official Google driver, which
- * always emits gve_tx_general_context_desc_dqo).  We carry no metadata, so
- * the flex fields are left zero; only cmd_dtype must be set.
- */
+/* General context descriptor: the device requires one ahead of the packet
+ * descriptors of every packet.  Only cmd_dtype is set. */
 struct gve_tx_ctx_desc_dqo {
     u8  flex_hi[8];     /* bytes 0-7: metadata flex (zero) */
     u8  cmd_dtype;      /* byte 8: dtype[4:0] | tso[5] */
@@ -443,41 +345,26 @@ struct gve_tx_ctx_desc_dqo {
 
 #define GVE_DQO_TX_DTYPE_CTX    0x04u   /* general context descriptor dtype */
 
-/* report_event spacing: the device requires DESC completions (requested via
- * report_event) to be at least this many descriptors apart (Google
- * GVE_TX_MIN_RE_INTERVAL). */
+/* Minimum descriptor distance between two report_event requests. */
 #define GVE_TX_MIN_RE_INTERVAL  32
 
-/* Max data descriptors per TX packet (Google GVE_TX_MAX_DATA_DESCS). */
 #define GVE_TX_MAX_DATA_DESCS   10
 
-/* Minimum free-slot gap kept between TX head and retired tail so the device
- * never fetches a descriptor from the cacheline the driver is writing
- * (Google GVE_TX_MIN_DESC_PREVENT_CACHE_OVERLAP). */
+/* Free slots kept between head and tail, so that the device never fetches from
+ * the cacheline being written. */
 #define GVE_TX_DQO_MIN_DESC_GAP 4
 
-/* DQO RX buffer doorbell spacing: ring when the post counter crosses a
- * multiple of this (Google GVE_RX_BUF_THRESH_DQO; HW requires >= 8). */
+/* The device requires RX buffer doorbells at least 8 slots apart. */
 #define GVE_RX_BUF_THRESH_DQO   32
 
-/*
- * DQO TX completion descriptor — 8 bytes, little-endian.
- *
- * Layout matches Linux gve_tx_compl_desc (gve_desc_dqo.h):
- *   bytes 0-1: id[10:0] | type[13:11] | reserved[14] | generation[15]
- *   bytes 2-3: completion_tag echoed from TX packet descriptor
- *   bytes 4-7: reserved
- *
- * generation is bit 15 of id_type_gen; type is bits[13:11].
- */
+/* id_type_gen: id[10:0], type[13:11], generation[15]. */
 struct gve_tx_compl_desc_dqo {
     u16 id_type_gen;      /* bytes 0-1: id | type | reserved | generation */
     u16 completion_tag;   /* bytes 2-3: compl_tag echoed from TX descriptor */
     u32 reserved;
 } __attribute__((packed));
 
-/* Alternate miss completion encoding: hardware may set bit 15 of
- * completion_tag instead of using type=GVE_DQO_COMPL_TYPE_MISS. */
+/* A miss may also be reported as this bit in completion_tag. */
 #define GVE_DQO_ALT_MISS_COMPL_BIT  0x8000u  /* bit 15 of completion_tag */
 
 #define GVE_DQO_COMPL_GEN_BIT       0x8000u  /* bit 15 of id_type_gen */
@@ -487,12 +374,7 @@ struct gve_tx_compl_desc_dqo {
 #define GVE_DQO_COMPL_TYPE_MISS     0x1u     /* miss path: device buffered packet */
 #define GVE_DQO_COMPL_TYPE_REINJECT 0x3u     /* reinjection: buffered packet delivered */
 
-/*
- * DQO RX buffer descriptor — 32 bytes, little-endian.
- * Matches Linux gve_rx_desc_dqo.  Driver posts these to tell the device
- * where to write incoming packet data.  header_buf_addr is zeroed because
- * split-header mode is not used.
- */
+/* header_buf_addr stays 0: no header split. */
 struct gve_rx_buf_desc_dqo {
     u16 buf_id;           /* returned in RX completion to identify buffer */
     u16 reserved0;
@@ -502,19 +384,6 @@ struct gve_rx_buf_desc_dqo {
     u64 reserved2;
 } __attribute__((packed));
 
-/*
- * DQO RX completion descriptor — 32 bytes, little-endian.
- * Matches Linux gve_rx_compl_desc_dqo.
- *
- * Byte layout (driver-relevant fields only):
- *   byte  0:     rxdid[3:0] | reserved[7:4]
- *   byte  1:     loopback | ipv6_ex_add | rx_error[2] | reserved[7:3]
- *   bytes 2-3:   packet_type | errors (unused by driver)
- *   bytes 4-5:   packet_len[13:0] | generation[14] | buffer_queue_id[15]
- *   bytes 6-11:  header_len, flags (unused by driver)
- *   bytes 12-13: buf_id
- *   bytes 14-31: hash, timestamps, reserved
- */
 struct gve_rx_compl_desc_dqo {
     u8   reserved0;       /* byte  0 */
     u8   err_flags;       /* byte  1: bit[2]=rx_error */
@@ -532,10 +401,8 @@ struct gve_rx_compl_desc_dqo {
 #define GVE_DQO_RX_ERR          0x04u    /* rx_error bit in err_flags */
 #define GVE_DQO_RX_EOP          0x02u    /* end_of_packet bit in status0 */
 
-/* Per-buffer size used for DQO RX (and the DQO-QPL TX bounce slot): two
- * buffers per page, so a buffer never crosses a registered QPL page.  A
- * standard 1500-MTU frame fits one buffer; larger frames are split by the
- * device across several buffers and reassembled by the multi-buffer RX path. */
+/* RX buffer and QPL TX slot size: two per page, so that no buffer crosses a
+ * registered page.  Larger frames span several RX buffers. */
 #define GVE_DQO_BUF_SIZE    (PAGESIZE / 2)
 
 struct gve_tx_pkt_desc {
@@ -557,14 +424,10 @@ struct gve_tx_seg_desc {
     u64 seg_addr;
 } __attribute__((packed));
 
-/* ------------------------------------------------------------------ */
-/* RX descriptor format                                                 */
-/* ------------------------------------------------------------------ */
-
 #define GVE_RXF_ERR         htobe16(1 << 11)
 #define GVE_RXF_PKT_CONT    htobe16(1 << 13)
 
-/* 2-byte pad prepended by device to align IP header */
+/* The device pads the first buffer to align the IP header. */
 #define GVE_RX_PADDING  2
 
 struct gve_rx_desc {
@@ -578,11 +441,6 @@ struct gve_rx_desc {
     u16 len;
     u16 flags_seq;
 } __attribute__((packed));
-
-/* ------------------------------------------------------------------ */
-/* Per-queue statistics (no adapter-level aggregates: nanos has no      */
-/* stats consumer — these exist for HW bring-up and debugging)          */
-/* ------------------------------------------------------------------ */
 
 struct gve_stats_tx {
     u64 cnt;              /* packets sent */
@@ -609,51 +467,29 @@ struct gve_stats_dev {
     u64 wd_expired;     /* watchdog-triggered resets */
 };
 
-/* TX software queue constants (buf_ring pattern, same as ENA). */
 #define GVE_BUF_RING_SIZE       4096   /* software TX queue depth */
 #define GVE_TX_RESUME_THRESH    8      /* wake when >= this many HW slots free */
 #define GVE_TX_DOORBELL_BATCH   64     /* max packets per doorbell write */
 
-/* TX completion budget: maximum completions retired per gve_tx_cleanup call
- * (matches ENA TX_BUDGET=128).  Bounds the time spent in a single cleanup
- * invocation so that long completion bursts do not starve other BH work. */
+/* Completions retired per GQI or DQO cleanup call. */
 #define GVE_TX_CLEAN_BUDGET     128
 
-/* Watchdog queue rotation: number of TX/RX queue pairs checked per watchdog
- * tick (matches ENA DEFAULT_TX_MONITORED_QUEUES=4).  A full pass over all
- * queues completes in ceil(num_queues / GVE_TX_MONITORED_QUEUES) ticks. */
+/* Queue pairs whose TX/RX progress is checked per watchdog tick. */
 #define GVE_TX_MONITORED_QUEUES 4
 
-/* Ring size backoff: minimum ring size when allocation fails under memory
- * pressure.  Must be a power-of-two; device-reported sizes are always
- * powers-of-two so halving keeps the invariant. */
+/* Ring-size backoff floor.  Ring sizes are powers of two. */
 #define GVE_MIN_RING_SIZE       64
 
-/* Adapter-level atomic flags (use atomic_test_and_set_bit / atomic_clear_bit). */
+/* Bits of adapter->flags. */
 #define GVE_FLAG_RESETTING      0      /* reset has been scheduled */
 #define GVE_FLAG_ONGOING_RESET  1      /* reset is actively running */
 #define GVE_FLAG_DEVICE_RUNNING 2      /* queues allocated and device operational */
 #define GVE_FLAG_LINK_DIRTY     3      /* a link event met a held global_lock */
 
-/* ------------------------------------------------------------------ */
-/* GQI per-queue structs                                                */
-/* ------------------------------------------------------------------ */
-
 typedef struct gve_tx_queue {
     u32 head, tail;
 
-    /*
-     * QPL (queue page list) state.
-     *
-     * qpl_used tracks how many QPL bytes are currently in-flight
-     * (owned by the device).  This replaces the old "qpl_available"
-     * / wrap-compare idiom that had the integer-overflow bug described
-     * in the file header.
-     *
-     * qpl_head is the write cursor into the QPL ring (bytes).
-     * qpl_size is the total QPL size in bytes (num_pages * PAGESIZE).
-     * qpl_used <= qpl_size always.
-     */
+    /* Bytes of the QPL ring owned by the device (qpl_used <= qpl_size). */
     u32 qpl_head;       /* next byte to write in the QPL ring */
     u32 qpl_used;       /* bytes currently owned by device */
     u32 qpl_size;       /* total QPL ring size in bytes */
@@ -673,17 +509,14 @@ typedef struct gve_tx_queue {
 
     struct gve_stats_tx tx_stats;
 
-    /* Watchdog: per-packet submission timestamp (same model as ENA
-     * tx_buf->timestamp), stored at the pkt-descriptor slot; seg slots
-     * stay 0 and the watchdog skips them.  Cleared on completion.
-     * Watchdog iterates outstanding slots [tail, head) and flags any
-     * packet whose age exceeds GVE_TX_WATCHDOG_MS. */
+    /* Submit time per packet, on its first descriptor slot; 0 on the others
+     * and on retired slots. */
     timestamp *tx_timestamps;
     boolean    stuck;
     u32        event_counter_idx;  /* cached from q_res->counter_index at create */
     u32        db_idx;             /* cached from q_res->db_index at create */
 
-    /* Software TX queue (buf_ring pattern, same as ENA). */
+    /* Software TX queue. */
     queue            br;          /* software queue absorbs burst when HW ring full */
     boolean          running;     /* false = HW ring full, drain paused */
     struct spinlock  ring_mtx;
@@ -695,12 +528,10 @@ typedef struct gve_rx_queue {
     u32 qpl_head, qpl_available;
     struct gve *adapter;
     u16  mask;
-    /* The buffer pages, in GVE_QPL_CHUNK_BYTES blocks (see gve_qpl_page):
-     * page i is not at a fixed distance from page 0.  The array is allocated
-     * from the general heap, one entry per chunk. */
+    /* Buffer pages in GVE_QPL_CHUNK_BYTES blocks: use gve_rx_page(), pages of
+     * different chunks are not contiguous. */
     void **qpl_chunks;
-    boolean rda;        /* RDA: the data ring holds physical addresses; QPL:
-                         * offsets into the registered page list */
+    boolean rda;        /* data ring holds physical addresses (else QPL offsets) */
     u32  qpl_count;
     struct gve_rx_desc       *desc;
     u64                      *data;
@@ -712,7 +543,6 @@ typedef struct gve_rx_queue {
 
     struct gve_stats_rx rx_stats;
 
-    /* Watchdog: MSIX miss and empty-ring detection (same as ENA). */
     boolean first_interrupt;      /* set to true on first IRQ arrival */
     u16   no_interrupt_event_cnt; /* increments if completions arrive but no IRQ */
     int   empty_rx_queue;         /* fills that posted nothing, since the last post or kick */
@@ -720,58 +550,29 @@ typedef struct gve_rx_queue {
     u32   db_idx;                 /* cached from q_res->db_index at create */
     u16   idx;                    /* RX queue index, for SO_INCOMING_NAPI_ID */
     struct pbuf *ctx_head;        /* in-progress multi-buffer packet (NULL = none) */
-    boolean drop_pkt;             /* discard fragments until end-of-packet
-                                     (official driver: ctx->drop_pkt) */
-    /* Serializes service runs: the closure is scheduled from the IRQ
-     * handler and from watchdog kicks, and the bh/run queues may hand two
-     * enqueued instances to different CPUs (the NAPI_STATE_SCHED guard has
-     * no nanos equivalent). */
+    boolean drop_pkt;             /* discard fragments until end of packet */
+    /* Service runs are queued from the IRQ handler, the watchdog and turnup,
+     * and may run on different CPUs at once. */
     struct spinlock service_lock;
 } *gve_rx_queue;
 
-/* The contiguous heap does not serve a request above 2 MiB (measured on GCP:
- * every 4 MiB request failed with gigabytes free, 2 MiB ones succeeded), and
- * the GQI RX page list of a 1024-slot ring is 4 MiB.  The device takes the
- * pages as an array of addresses and does not need them adjacent, so the GQI
- * RX pages are allocated in chunks of at most this size.  Only the RX
- * datapath touches a page of the list one at a time (a buffer is one page or
- * its second half), which is why it can use chunks; the TX bounce area and the
- * DQO page lists are copied into at arbitrary offsets or addressed by one base
- * physical address and stay single blocks. */
+/* The contiguous heap does not serve requests above 2 MiB.  GQI RX page lists
+ * can be larger and need no contiguity across pages, so they are chunked; the
+ * other page lists are addressed at any offset and stay single blocks. */
 #define GVE_QPL_CHUNK_BYTES     (2u << 20)
 #define GVE_QPL_CHUNK_PAGES     (GVE_QPL_CHUNK_BYTES / PAGESIZE)
 
-/* Virtual address of page idx of a GQI RX page list. */
 static inline void *gve_rx_page(gve_rx_queue rx, u32 idx)
 {
     return (u8 *)rx->qpl_chunks[idx / GVE_QPL_CHUNK_PAGES] +
            (u64)(idx % GVE_QPL_CHUNK_PAGES) * PAGESIZE;
 }
 
-/* ------------------------------------------------------------------ */
-/* DQO per-queue structs                                                */
-/* ------------------------------------------------------------------ */
-
 /*
- * DQO TX queue.
- *
- * TX descriptors are submitted to desc[] and advanced via head.
- * The device writes completions to compl[], which the driver reads
- * via compl_head.  expected_gen tracks the generation bit convention:
- * 0 → 1 → 0 → ... with each full pass through the ring.
- *
- * Each packet occupies one general context descriptor (dtype 0x4) followed
- * by one packet descriptor per pbuf segment, so total_descs = 1 + seg_count.
- * desc_tail tracks how many descriptor ring slots have been freed; a packet
- * completion frees total_descs of them (count-based: safe because the device
- * fetches descriptors in order, so it is only ever conservative).
- * The completion tag is allocated from the free_tags pool (ENA free_tx_ids
- * pattern; equivalent to Google's pending_packets free list), NOT derived
- * from a ring slot: a MISSed packet keeps its tag (and its per-tag state and
- * QPL slots) until REINJECT, so tags can never collide while outstanding.
- * Space check: head - desc_tail + total_descs + GVE_TX_DQO_MIN_DESC_GAP
- * <= desc_cnt (the gap keeps the device from fetching descriptors on the
- * cacheline being written).
+ * A packet takes one context descriptor and one packet descriptor per segment;
+ * its completion frees that many slots (the device fetches in order).  Its tag
+ * comes from the free_tags pool, not from a ring slot: a missed packet keeps
+ * tag and QPL slots until REINJECT, so tags never collide.
  */
 typedef struct gve_tx_dqo_queue {
     u32  head;               /* next descriptor slot to write */
@@ -785,28 +586,23 @@ typedef struct gve_tx_dqo_queue {
     struct gve_tx_pkt_desc_dqo  *desc;
     struct gve_tx_compl_desc_dqo *compl;
 
-    /* Completion-tag pool (ENA free_tx_ids pattern): a tag is taken at
-     * submit and returned on the PKT or REINJECT completion that retires
-     * the packet.  Free count = tags_ntc - tags_ntu. */
+    /* Free tags: tags_ntc - tags_ntu of them. */
     u16 *free_tags;           /* circular list of free completion tags */
     u32  tags_ntu;            /* take cursor (next_to_use) */
     u32  tags_ntc;            /* return cursor (next_to_clean) */
 
-    /* Per-tag state, indexed by completion tag (desc_cnt entries each). */
+    /* Indexed by completion tag. */
     struct pbuf **pending;     /* in-flight pbuf (RDA); NULL in QPL */
     u16         *seg_counts;   /* total descs (ctx+pkt); 0 = tag not in flight */
-    timestamp   *miss_times;   /* non-zero after miss; cleared when the tag
-                                  retires or on watchdog timeout */
+    timestamp   *miss_times;   /* set on MISS, cleared on retire */
     timestamp   *tx_timestamps; /* per-packet submit time (watchdog) */
     struct gve_queue_resources  *q_res;
 
     struct gve_stats_tx tx_stats;
     boolean    stuck;
 
-    /* DQO-QPL only: bounce buffers managed as a free-list of
-     * GVE_DQO_BUF_SIZE slots (same pattern as the DQO RX buf_ids), so a
-     * MISSed packet's slots are never reused while outstanding.  The
-     * descriptor carries qpl_base_phys + slot * GVE_DQO_BUF_SIZE. */
+    /* DQO-QPL: free list of bounce slots, so that the slots of a missed packet
+     * are not reused while it is outstanding. */
     void *qpl_base;
     u64   qpl_base_phys;
     u16  *qpl_slot_list;      /* circular list of free bounce-slot indices */
@@ -826,15 +622,6 @@ typedef struct gve_tx_dqo_queue {
     closure_struct(thunk, enqueue_task);
 } *gve_tx_dqo_queue;
 
-/*
- * DQO RX queue.
- *
- * buf_ring[] is posted to the device (buffer descriptors).
- * compl_ring[] is written by the device (completion descriptors).
- * buf_head tracks the next slot in buf_ring to fill.
- * compl_head tracks the next completion to consume.
- * expected_gen tracks generation bit convention.
- */
 typedef struct gve_rx_dqo_queue {
     u32  buf_head;           /* next buf_ring slot to post */
     u32  compl_head;         /* next compl_ring entry to consume */
@@ -866,21 +653,14 @@ typedef struct gve_rx_dqo_queue {
     int   empty_rx_queue;
     u16   idx;                    /* RX queue index, for SO_INCOMING_NAPI_ID */
     struct pbuf *ctx_head;        /* in-progress multi-buffer packet (NULL = none) */
-    boolean drop_pkt;             /* discard buffers until end_of_packet
-                                     (official driver: ctx->drop_pkt) */
-    /* Serializes service runs (IRQ handler, watchdog kicks AND the turnup
-     * one-shot kick, which makes concurrent scheduling systematic). */
+    boolean drop_pkt;             /* discard buffers until end of packet */
+    /* Serializes service runs (IRQ handler, watchdog and turnup kicks). */
     struct spinlock service_lock;
 
-    /* DQO-QPL only: bounce pages.  buf_id i maps to qpl_base + i*GVE_DQO_BUF_SIZE;
-     * data is copied out on completion (descriptor carries the physical addr). */
+    /* DQO-QPL: buf_id i is at qpl_base + i * GVE_DQO_BUF_SIZE. */
     void *qpl_base;
     u64   qpl_base_phys;
 } *gve_rx_dqo_queue;
-
-/* ------------------------------------------------------------------ */
-/* Adapter struct                                                       */
-/* ------------------------------------------------------------------ */
 
 typedef struct gve {
     struct netif_dev ndev;
@@ -892,25 +672,17 @@ typedef struct gve {
     u32    adminq_head;
     u32    adminq_mask;
     boolean adminq_running;   /* cleared on timeout; reset before any admin cmds */
-    boolean dma_defer;        /* gve_init, gve_setup and gve_reset: device
-                               * memory of a timed-out command is kept until
-                               * the admin queue is released (gve_dma_free) */
+    boolean dma_defer;        /* see gve_dma_free */
     void   *dma_deferred;     /* list of such blocks */
-    u8     reset_recheck;     /* resets chained because the device status
-                               * still had the RESET bit (bounded) */
+    u8     reset_recheck;     /* chained resets, up to GVE_RESET_RECHECK_MAX */
     u16    tx_desc_cnt, rx_desc_cnt;
     u16    tx_pages_per_qpl, rx_data_slot_cnt;
-    boolean setup_dev_err;    /* the current queue setup attempt failed on a
-                               * device status (not on a local allocation):
-                               * smaller rings cannot help.  Cleared at the
-                               * start of every attempt. */
+    /* The device refused a queue setup command: smaller rings cannot help. */
+    boolean setup_dev_err;
     u64    max_registered_pages;   /* device limit across all page lists; 0 = none */
 
-    /* Device-reported (canonical) ring sizes. The working fields above may
-     * be halved by gve_setup_queues backoff under memory pressure;
-     * gve_setup_queues resets the working fields to these before each
-     * attempt, so a transient shortage does not shrink the rings forever.
-     * Mirrors ENA requested_*_ring_size + set_io_rings_size (ena.c:1042). */
+    /* Device-reported ring sizes.  Every setup starts from them, so that a
+     * backoff under memory pressure is not permanent. */
     u16    tx_desc_cnt_dev, rx_desc_cnt_dev;
     u16    tx_pages_per_qpl_dev, rx_data_slot_cnt_dev;
     u16    num_event_counters;
@@ -923,11 +695,9 @@ typedef struct gve {
     boolean rss_supported;   /* device offered the RSS_CONFIG option */
     boolean rss_fallback_logged; /* the key-only RSS fallback was reported */
 
-    /* GQI queues (used when !dqo) */
     struct gve_tx_queue tx[GVE_MAX_IO_QUEUES];
     struct gve_rx_queue rx[GVE_MAX_IO_QUEUES];
 
-    /* DQO queues (used when dqo) */
     struct gve_tx_dqo_queue tx_dqo[GVE_MAX_IO_QUEUES];
     struct gve_rx_dqo_queue rx_dqo[GVE_MAX_IO_QUEUES];
 
@@ -938,9 +708,8 @@ typedef struct gve {
     struct spinlock global_lock;  /* held during full reset sequence */
     struct timer watchdog_timer;
     closure_struct(timer_handler, watchdog_task);
-    /* Page lists whose unregister is deferred until every queue is destroyed
-     * (see gve_qpl_unregister_all).  base/bytes: contiguous block, chunks/
-     * num_pages: GQI RX chunk array, neither: unregister only. */
+    /* Page lists to unregister once every queue is destroyed.  base/bytes: a
+     * contiguous block; chunks/num_pages: a chunked list; neither: no memory. */
     struct {
         u32 id;
         void *base;
@@ -956,9 +725,8 @@ typedef struct gve {
     u16 mtu;
 } *gve;
 
-/* NETIF_FLAG_UP is written by the reset handler while the RX/TX service
- * threads read it without a lock: access it with relaxed atomics so the
- * reads are not torn or cached across the service loops. */
+/* NETIF_FLAG_UP changes while the RX/TX paths read it without a lock: access
+ * it atomically. */
 static inline boolean gve_netif_up(struct netif *n)
 {
     return !!(__atomic_load_n(&n->flags, __ATOMIC_RELAXED) & NETIF_FLAG_UP);
@@ -973,30 +741,19 @@ static inline void gve_netif_set_up(struct netif *n, boolean up)
                            __ATOMIC_SEQ_CST);
 }
 
-/* Schedule a reset exactly once; subsequent callers are no-ops.
- * Uses async_apply_bh (not async_apply, which asserts !in_interrupt())
- * because this is reachable from the mgmt interrupt handler
- * (device-requested reset). */
+/* Reachable from the mgmt interrupt handler, hence async_apply_bh. */
 static inline void gve_trigger_reset(gve adapter)
 {
     if (!atomic_test_and_set_bit(&adapter->flags, GVE_FLAG_RESETTING))
         async_apply_bh((thunk)&adapter->reset_handler);
 }
 
-/* ------------------------------------------------------------------ */
-/* Inter-file function declarations                                     */
-/* ------------------------------------------------------------------ */
-
-/* gve_main.c */
 void    gve_global_unlock(gve adapter);
 void    gve_free_tx_rings(gve adapter);
 
-/* gve_adminq.c */
-/* A device that keeps the RESET status bit set gets at most this many
- * chained resets, then the adapter is left running and the condition is
- * reported.  After that, a device that keeps the bit set turns every later
- * mgmt interrupt into a full reset; the link task is never queued for it,
- * the end of each reset reads the link directly. */
+/* Bound on chained resets for a device that keeps the RESET status bit set.
+ * Past it, every later mgmt interrupt still resets (and skips the link task:
+ * the end of a reset reads the link). */
 #define GVE_RESET_RECHECK_MAX   3
 /* The device may still use memory it was given: deferral is on and the
  * admin queue is dead (a command timed out). */
@@ -1019,13 +776,11 @@ u32     gve_calc_num_queues(gve adapter, tuple config);
 boolean gve_setup_queues(gve adapter);
 void    gve_teardown_queues(gve adapter);
 
-/* gve_datapath.c */
 void  gve_setup_linkoutput(gve adapter, struct netif *netif);
 void  gve_rx_fill(gve_rx_queue rx);
 void  gve_rx_init(gve_rx_queue rx);
 void  gve_tx_init_gqi(gve_tx_queue tx);
 
-/* gve_dqo.c */
 err_t gve_linkoutput_dqo(struct netif *netif, struct pbuf *p);
 void  gve_rx_dqo_fill(gve_rx_dqo_queue rx);
 void  gve_rx_dqo_init(gve_rx_dqo_queue rx);

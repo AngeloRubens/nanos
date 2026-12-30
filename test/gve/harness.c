@@ -1,27 +1,11 @@
-/* gve DQO datapath host harness.
- *
- * Includes the real src/gcp/gve/gve_dqo.c into this translation unit (its
- * datapath functions are static), provides host implementations of the
- * device/kernel glue declared by the shims, models a DQO device, and drives
- * the driver through scripted completion sequences with invariant checks.
- *
- * Built and run via test/gve/Makefile.  Uses only nanos runtime APIs
- * (rprintf, the process heap) to avoid clashing with libc headers.
- */
+/* gve host harness: compiles the driver against shim headers and nanos
+ * runtime APIs, models the device and drives the driver through scripted
+ * sequences with invariant checks.  Built by test/gve/Makefile. */
 
 #include "gve_dqo.c"
 
-/* ------------------------------------------------------------------ */
-/* Descriptor layout cross-check against the official Google driver.    */
-/*                                                                      */
-/* These _Static_asserts are the one check independent of the driver    */
-/* itself: the sizes and field offsets are transcribed as literals from */
-/* the public Google headers (gve_desc.h, gve_desc_dqo.h, gve_adminq.h  */
-/* in GoogleCloudPlatform/compute-virtual-ethernet-linux), so a         */
-/* reordered field or wrong type in gve_priv.h fails the build even     */
-/* though the driver and the device model would agree with each other.  */
-/* Only fields the driver/device actually read or write are pinned.     */
-/* ------------------------------------------------------------------ */
+/* Descriptor sizes and field offsets, as literals from the public gVNIC
+ * headers: a check independent of both the driver and the device model. */
 #define OFF(t, m) __builtin_offsetof(t, m)
 
 /* --- GQI: gve_desc.h --- */
@@ -72,11 +56,8 @@ static heap gh;                 /* global process heap */
 static int  failures;
 static int  checks;
 
-/* Concurrency harness (GVE_HARNESS_SMP): a mutex serialises pbuf alloc/free
- * and the refcount, modelling lwIP's SYS_ARCH_PROTECT and the kernel's locked
- * general heap.  Without it, concurrent service/linkoutput threads would race
- * in the (host) allocator itself and TSan would flag the heap rather than the
- * driver logic under test.  In the normal build these are no-ops. */
+/* Concurrency build: a mutex serialises pbuf alloc/free and refcounts, as lwIP
+ * and the locked heap do, so TSan flags only the driver. */
 #ifdef GVE_HARNESS_SMP
 #include <pthread.h>
 static pthread_mutex_t g_heap_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -87,9 +68,8 @@ static pthread_mutex_t g_heap_mtx = PTHREAD_MUTEX_INITIALIZER;
 #define HEAP_UNLOCK() ((void)0)
 #endif
 
-/* The runtime memcpy copies a string with aligned whole-word reads, which
- * run past the end of a short __func__ literal and trip AddressSanitizer
- * (global-buffer-overflow).  Format the name from a padded local copy. */
+/* runtime_memcpy reads whole words, past a short __func__ literal: format the
+ * name from a padded copy. */
 static sstring fail_func_name(char *buf, bytes size, const char *f)
 {
     bytes n = __builtin_strlen(f);
@@ -113,9 +93,7 @@ static sstring fail_func_name(char *buf, bytes size, const char *f)
     }                                                                   \
 } while (0)
 
-/* True if the adapter finished bring-up (DEVICE_RUNNING).  A scenario that
- * sends traffic must not do so on an adapter whose setup failed (queue
- * arrays NULL); when it did not, this records the failure itself. */
+/* True if bring-up finished (DEVICE_RUNNING); otherwise records a failure. */
 static boolean check_running(gve a, int line)
 {
     checks++;
@@ -133,11 +111,8 @@ static boolean check_running(gve a, int line)
 
 heap heap_locked(kernel_heaps kh)        { return gh; }
 
-/* Model of the real contiguous heap: it serves no single request above
- * 2 MiB (measured on GCP: every 4 MiB request failed with gigabytes free,
- * 2 MiB requests succeeded).  Every heap that stands for the contiguous heap
- * below applies it; g_contig_rejects counts the refusals, so a scenario can
- * tell "the driver asked for too much" from other failures. */
+/* The contiguous heap serves no request above 2 MiB (measured on GCP).
+ * g_contig_rejects counts refusals. */
 #define HARNESS_CONTIG_MAX  (2u << 20)
 static u64 g_contig_rejects;
 static boolean contig_too_big(bytes b)
@@ -148,9 +123,7 @@ static boolean contig_too_big(bytes b)
     return true;
 }
 
-/* The default contiguous heap: gh with the size limit, and a count of the
- * live blocks so a scenario can assert that a failed setup gave everything
- * back. */
+/* Default contiguous heap: size limit and a count of live blocks. */
 static u64 g_contig_live;
 static u64 conthp_alloc(struct heap *h, bytes b)
 {
@@ -180,9 +153,7 @@ static heap contig_heap(void)
 static heap g_contig_override;
 heap heap_linear_backed(kernel_heaps kh) { return g_contig_override ? g_contig_override : contig_heap(); }
 
-/* Failing-heap wrapper: delegates to gh but returns INVALID after a set
- * number of allocations, so the driver's alloc-failure cascades and the
- * ring-size backoff can be exercised. */
+/* Failing heap: INVALID after a set number of allocations. */
 static int g_alloc_fail_after = -1;       /* -1 = never fail */
 static int g_alloc_fail_once;             /* fail exactly the next allocation */
 static u64 failheap_alloc(struct heap *h, bytes b)
@@ -212,9 +183,7 @@ static heap fail_heap(void)
     return &g_failheap;
 }
 
-/* Counting heap: delegates to gh but tallies alloc/free, so a scenario can
- * assert how many allocations the driver makes (e.g. that the TX-RDA hot
- * path makes none per packet). */
+/* Counting heap: tallies alloc and free. */
 static u64 g_heap_allocs, g_heap_frees;
 static u64 counthp_alloc(struct heap *h, bytes b)
 {
@@ -233,15 +202,9 @@ static heap count_heap(void)
     return &g_counthp;
 }
 
-/* Recording heap: delegates to gh but logs every range the driver frees, so
- * a scenario can assert that a teardown did NOT free memory something else
- * still owns.  gh is the unix_process mcache, not malloc, so a
- * use-after-free is invisible to ASan here — this is the observer that makes
- * it visible. */
-/* Admin queue event log: when g_ev_on, the fake device and the recording
- * heap append, in order, every ADMINQ_PFN write, the first read of 0 that
- * acknowledges a release, every doorbell and every page-sized free, so a
- * scenario can assert the ORDER of a reset's steps. */
+/* Recording heap: logs freed ranges, as ASan cannot see a use-after-free on
+ * this heap.  With g_ev_on, the event log also records PFN writes, release
+ * acknowledgements, doorbells and page frees in order. */
 enum { EV_PFN_W, EV_PFN_ACK, EV_DB, EV_FREE, EV_STALL, EV_PBUF_FREE };
 #define EV_MAX 8192
 static struct { int type; u64 val; } g_ev[EV_MAX];
@@ -255,17 +218,13 @@ static void ev_log(int type, u64 val)
         g_nev++;
     }
 }
-/* g_rec_nofree: the recording heap logs a free but does not hand the memory
- * back, so a page freed twice does not crash the harness and a new page can
- * never reuse the address of an old one. */
+/* g_rec_nofree: log a free but keep the memory, so a double free is harmless
+ * and addresses are never reused. */
 static boolean g_rec_nofree;
 static boolean g_rec_fail_page;   /* the next page-sized allocation fails */
 
 #define REC_MAX_FREES 1024
-/* tag: snapshot of g_rec_tag when the range was freed, so a scenario can
- * record WHEN a free happened relative to something another thread was doing
- * (the concurrency scenarios set it to "the service is inside the stack"). */
-/* ev: index in the event log at the time of the free (-1: log off) */
+/* tag: g_rec_tag at free time.  ev: event log index at free time (-1: log off). */
 static struct { u64 addr; bytes len; int tag; int ev; } g_rec_frees[REC_MAX_FREES];
 /* every allocation the recording heap served, with the event log index at
  * the time (-1: log off) */
@@ -326,10 +285,8 @@ static boolean was_freed(void *p)
     return false;
 }
 
-/* Poisoning heap: delegates to gh but fills the Nth page-sized allocation
- * with a pattern that reads as a stream of DQO-RDA device options, so a
- * buffer the driver was supposed to zero but did not shows up as a format
- * the device never offered.  g_poison_nth == 0 disables it. */
+/* Poisoning heap: fills the g_poison_nth page allocation (0 = off) with bytes
+ * that read as DQO-RDA device options. */
 static int g_poison_nth;
 static int g_poison_seen;
 static u64 g_poisoned_addr;
@@ -386,12 +343,8 @@ cpuinfo current_cpu(void)
 static void set_cpu(u32 id) { the_cpu.id = id; }
 #endif
 
-/* Deferred work: run synchronously (single-threaded harness). */
-/* Every thunk the driver schedules (runqueue or bottom half) is logged, so a
- * scenario can assert what the driver asked to have run — the observer for
- * "does X re-schedule itself" questions that a synchronous harness would
- * otherwise hide behind recursion.  Slots are claimed atomically: the
- * concurrency scenarios schedule from several threads. */
+/* Scheduled thunks run synchronously and are logged; slots are claimed
+ * atomically for the concurrency scenarios. */
 #define SCHED_LOG_MAX 64
 static thunk g_sched_log[SCHED_LOG_MAX];
 static int g_sched_log_n;
@@ -427,9 +380,7 @@ static void drain_deferred(void)
     g_deferred_n = 0;
 }
 
-/* Runqueue work runs synchronously by default; g_defer_async defers it too
- * (needed to observe a self-reschedule without it recursing into the run
- * that scheduled it). */
+/* g_defer_async defers runqueue work too, to observe a self-reschedule. */
 static int g_defer_async;
 void async_apply(thunk t)
 {
@@ -440,13 +391,8 @@ void async_apply(thunk t)
     }
     apply(t);
 }
-/* Bottom halves run synchronously by default.  g_defer_bh makes the harness
- * record the thunk instead of running it, so a scenario can inspect the
- * state a driver leaves behind AT THE MOMENT it schedules the BH — on real
- * nanos the BH runs later, on any CPU's runloop.  Needed to observe what the
- * watchdog does before its deferred reset erases the evidence.
- * g_bh_hook, when set, runs first and lets a scenario model what another CPU
- * does between the schedule and the BH (e.g. the reset it queued starting). */
+/* g_defer_bh records bottom halves instead of running them, to see the state at
+ * the moment they are scheduled.  g_bh_hook runs first and models another CPU. */
 static int g_defer_bh;
 static thunk g_deferred_bh;
 static int g_deferred_bh_count;
@@ -567,11 +513,8 @@ err_t pbuf_take(struct pbuf *buf, const void *dataptr, u16 len)
 /* netif glue                                                           */
 /* ------------------------------------------------------------------ */
 
-/* Link state is a SEPARATE flag from the administrative NETIF_FLAG_UP, as in
- * real lwIP.  Modelling both with the same bit made netif_set_link_down()
- * clear the driver's datapath fence, so after any bring_up whose device model
- * reports the link down every linkoutput silently returned ERR_IF — several
- * scenarios were sending no packet at all while claiming to. */
+/* Link state is a separate flag from NETIF_FLAG_UP, as in lwIP: the driver uses
+ * NETIF_FLAG_UP to stop its datapath. */
 void netif_set_link_up(struct netif *n)   { n->flags |= NETIF_FLAG_LINK_UP; }
 void netif_set_link_down(struct netif *n) { n->flags &= ~NETIF_FLAG_LINK_UP; }
 u16  net_get_napi_id(u8 netif_num, u16 queue_idx) { return queue_idx + 1; }
@@ -643,38 +586,31 @@ static struct pci_bar *g_reg_bar;     /* the adapter's register BAR */
 static struct gve_adminq_command *g_adminq;  /* the device's view of the ring */
 static u32  g_adminq_mask;
 static u32  g_evt_cnt;                 /* adminq event counter */
-static u32  g_dev_cons;                /* the device's own consumer index: the
-                                        * next command slot it will read */
-static u32  g_adminq_noanswer_op;      /* opcode the device never answers (0 =
-                                        * none): it stalls on that command */
-static boolean g_stalled;              /* a stall was logged since the last
-                                        * registration */
-static boolean g_pfn0_stomp;           /* a PFN-0 write: the device scribbles
-                                        * over every block it may still own */
-static boolean g_fail_page_after_ack;  /* arm: after the next PFN-0
-                                        * acknowledgement the record heap
-                                        * fails one page-sized allocation */
+/* the device's own consumer index: the next command slot it will read */
+static u32  g_dev_cons;
+/* opcode the device never answers (0 = none): it stalls on that command */
+static u32  g_adminq_noanswer_op;
+/* a stall was logged since the last registration */
+static boolean g_stalled;
+/* a PFN-0 write: the device scribbles over every block it may still own */
+static boolean g_pfn0_stomp;
+/* arm: after the next PFN-0 acknowledgement the record heap fails one page-sized allocation */
+static boolean g_fail_page_after_ack;
 static u32  g_max_tx = 8, g_max_rx = 8;
 static u16  g_desc_opts[8];           /* device options to advertise */
 static int  g_desc_nopts;
 static u32  g_adminq_fail_op;          /* opcode to fail (0 = none) */
-/* Refusal with a chosen status: the device answers g_status_val to every
- * command with opcode g_status_op (0 = none), without carrying it out;
- * g_status_hits counts those commands.  g_op_count counts the commands
- * processed per opcode (< 64). */
+/* g_status_op: the device answers g_status_val to that opcode without carrying
+ * it out (g_status_hits counts).  g_op_count: commands per opcode. */
 static u32  g_status_op;
 static s32  g_status_val;
 static u32  g_status_hits;
-static u32  g_status_skip;             /* matching commands that pass before the
-                                        * refusal starts (0 = the first one) */
+/* matching commands that pass before the refusal starts (0 = the first one) */
+static u32  g_status_skip;
 static u32  g_op_count[64];
-/* Rules of a real gVNIC measured on GCE n4 / c3 (DQO-QPL) and c4: while any
- * TX or RX queue exists the device refuses UNREGISTER_PAGE_LIST of page list
- * 0 with FAILED_PRECONDITION, and it refuses DECONFIGURE_DEVICE_RESOURCES
- * while any page list is registered.  g_dev_strict_teardown (default on)
- * enables both; queue state follows CREATE/DESTROY.  g_dev_rss_c4 (default
- * off) makes CONFIGURE_RSS answer INVALID_ARGUMENT to a table with an entry
- * of 2 or more, as c4 does; the key alone and tables of 0/1 pass. */
+/* Real device rules: g_dev_strict_teardown refuses unregister of page list 0
+ * while queues exist, and deconfigure while lists are registered; g_dev_rss_c4
+ * refuses RSS tables naming more than two queues. */
 /* Called with every write to the doorbell BAR (null = none). */
 static void (*g_db_hook)(u64 offset, u32 val);
 static boolean g_dev_strict_teardown = true;
@@ -709,22 +645,17 @@ static u8   g_rss_hash_alg;
 static u32  g_dev_status;             /* value returned for DEVICE_STATUS */
 static u32  g_adminq_pfn_last;        /* last ADMINQ_PFN register write (0 = released) */
 static int  g_adminq_pfn_writes;      /* number of ADMINQ_PFN writes seen */
-/* Release model: a write of 0 to ADMINQ_PFN is not acknowledged at once.
- * g_pfn_hold > 0: the register reads the old value that many more times
- * before reading 0; g_pfn_hold < 0: it never reads 0 (device stuck);
- * 0: immediate (the default). */
+/* A write of 0 to ADMINQ_PFN is acknowledged after g_pfn_hold reads of the old
+ * value; negative: never. */
 static int  g_pfn_hold;
 static boolean g_pfn_zero_pending;
-static int  g_pfn_hold_on_reg;        /* !=0: set g_pfn_hold to this when a
-                                       * nonzero PFN is written (the next
-                                       * release of that page) */
+/* !=0: set g_pfn_hold to this when a nonzero PFN is written (the next release of that page) */
+static int  g_pfn_hold_on_reg;
 static struct pci_bar *g_dead_bar;    /* a BAR passed to pci_bar_deinit */
 static int  g_dead_bar_access;        /* register accesses after that unmap */
 static int  g_pfn_reads;
 
-/* Describe-model extensions.  All default to "off" (the historical fixed
- * descriptor with zero-length options), so existing scenarios are unchanged;
- * a scenario that sets one must call desc_model_reset() when done. */
+/* Describe extensions, off by default; reset with desc_model_reset(). */
 static int  g_desc_tx_entries = -1;   /* >=0: override tx_queue_entries */
 static int  g_desc_rx_entries = -1;   /* >=0: override rx_queue_entries */
 static int  g_desc_tx_pages = -1;     /* >=0: override tx_pages_per_qpl */
@@ -732,8 +663,8 @@ static int  g_desc_rx_pages = -1;     /* >=0: override rx_pages_per_qpl */
 static int  g_desc_total_length = -1;
 static int  g_desc_first_option_length = -1;
 static int  g_desc_claim_opts = -1;   /* >=0: num_device_options as reported */
-static int  g_desc_no_zero;           /* 1: leave the descriptor page as the
-                                       * driver handed it over */
+/* 1: leave the descriptor page as the driver handed it over */
+static int  g_desc_no_zero;
 static u64  g_desc_addr;              /* page of the last DESCRIBE_DEVICE */
 static u64  g_desc_max_reg_pages;     /* 0 = reported as 0 / no device limit */
 static u8   g_desc_opt_len[8];        /* payload bytes following option i */
@@ -750,13 +681,8 @@ static void desc_model_reset(void)
     zero(g_desc_opt_data, sizeof(g_desc_opt_data));
 }
 
-/* Page-list registration accounting.  The model remembers how many pages
- * each registered list holds and the highest total the driver ever ASKED to
- * have registered (counted even when the request is refused), so a scenario
- * can check the driver respects max_registered_pages up front instead of
- * relying on the device to reject it.  When g_desc_max_reg_pages is non-zero
- * the model also rejects a registration that would exceed it, like a real
- * device. */
+/* Page-list accounting: pages per list and the highest total requested.  A
+ * non-zero g_desc_max_reg_pages rejects registrations beyond it. */
 static u32 g_qpl_pages[64];           /* pages held by list id (mod 64) */
 static u64 g_reg_pages;               /* currently registered */
 static u64 g_reg_pages_peak;          /* highest total ever requested */
@@ -774,10 +700,7 @@ static boolean dev_any_qpl(void)
     return false;
 }
 
-/* Process one admin-queue command: build any response the driver reads back,
- * then mark it passed.  Enough commands are handled to drive the full
- * lifecycle (describe / configure-resources / create-queues / rss / page
- * lists / teardown). */
+/* Process one admin command and mark it passed. */
 static void adminq_process_inner(struct gve_adminq_command *cmd)
 {
     u32 op = be32toh(cmd->opcode);
@@ -904,10 +827,8 @@ static void adminq_process_inner(struct gve_adminq_command *cmd)
         break;
     }
     case GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES: {
-        /* Model of the real device: it takes the notify blocks only, the
-         * MSI-X vectors minus the management one.  Measured on GCP gVNIC:
-         * with 5 vectors it rejected 5 and accepted 4; with 9 vectors (c3)
-         * it accepted 4 doorbells for 2 queues and 8 for 4 queues. */
+        /* The device accepts only the notify blocks: the MSI-X vectors minus the
+         * management one (measured on GCP). */
         u32 n = be32toh(cmd->cfg_dev_resources.num_irq_dbs);
         g_cfg_irq_dbs = n;
         g_cfg_count++;
@@ -953,19 +874,14 @@ static struct netif *g_life_netif;   /* captured by netif_add */
 
 void register_pci_driver(pci_probe p, pci_remove remove) { g_probe = p; }
 static int g_msix_avail = 64;             /* vectors pci_enable_msix reports */
-/* MSI-X "enabled" state, as the PCI function sees it: set by
- * pci_enable_msix(), cleared by pci_disable_msix().  A setup that fails after
- * enabling must leave it cleared, or the device keeps MSI-X on with no
- * handlers behind it. */
+/* MSI-X enable state: a failed setup must leave it disabled. */
 static boolean g_msix_enabled;
 int  pci_enable_msix(pci_dev dev) { g_msix_enabled = true; return g_msix_avail; }
 static int g_msix_setup_fail_after = -1;  /* >=0: fail that many calls in */
 static int g_msix_slots[2 * GVE_MAX_IO_QUEUES + 1];  /* slots requested */
 static int g_msix_nslots;
-/* Per-slot setup state, so teardown can be checked for pairing.  On real
- * nanos pci_teardown_msix on a slot that was never set up reads the untouched
- * MSI-X table entry, derives vector 0, and unregister_interrupt(0) calls
- * halt() (x86_64/interrupt.c:300) — a no-op stub cannot see that. */
+/* Per-slot MSI-X state: on nanos, tearing down a slot never set up halts the
+ * kernel. */
 static boolean g_msix_configured[2 * GVE_MAX_IO_QUEUES + 1];
 static int g_msix_unbalanced_teardown;   /* teardown of a never-set-up slot */
 u64  pci_setup_msix_aff(pci_dev dev, int s, thunk h, sstring n, range a)
@@ -1013,11 +929,8 @@ void pci_bar_init(pci_dev dev, struct pci_bar *b, int bar, bytes o, bytes l)
     if (bar == GVE_REGISTER_BAR) {
         g_reg_bar = b;             /* route adminq register access here */
         g_dead_bar = NULL;
-        /* capture the ring: the PFN write is lossy on a 64-bit host (the
-         * physical address does not fit u32 >> PAGELOG), so recover the
-         * adapter from its embedded reg_bar instead.  adapter->adminq is
-         * not allocated yet here (gve_adminq_setup runs after the BAR is
-         * initialised); the PFN write handler picks the page up. */
+        /* The PFN is lossy on a 64-bit host: recover the adapter from its reg_bar; the
+         * PFN write handler picks up the page. */
         gve adapter = (gve)((u8 *)b - offsetof(gve, reg_bar));
         g_adminq = adapter->adminq;
         g_adminq_mask = PAGESIZE / sizeof(struct gve_adminq_command) - 1;
@@ -1035,9 +948,7 @@ struct netif *netif_add(struct netif *netif, const void *ip, const void *nm,
     return netif;
 }
 
-/* One-shot hook run right AFTER a DEVICE_STATUS read has taken its value and
- * before the reader acts on it: whatever the hook does (a link event on
- * another CPU, say) comes after the status the reader holds. */
+/* One-shot hook run after a DEVICE_STATUS read, before the reader acts on it. */
 static void (*g_status_read_hook)(void);
 
 u32 pci_bar_read_4(struct pci_bar *b, u64 offset)
@@ -1081,9 +992,7 @@ u32 pci_bar_read_4(struct pci_bar *b, u64 offset)
     return 0;   /* doorbell BAR */
 }
 
-/* The device still owns every block the driver has not freed: it writes
- * into the first bytes of each (the memory is valid, the recording heap
- * never hands it back). */
+/* The device writes into every block the driver has not freed. */
 static boolean rec_block_freed(u64 addr, bytes len)
 {
     for (int j = 0; j < g_rec_nfrees; j++)
@@ -1091,10 +1000,8 @@ static boolean rec_block_freed(u64 addr, bytes len)
             return true;
     return false;
 }
-/* What the device scribbles into the first bytes of a block it still owns:
- * a pointer to a decoy {next = NULL, size = PAGESIZE} followed by 0x41
- * bytes.  A driver that keeps its list in those bytes would follow the
- * pointer and free the decoy; one that does not never touches it. */
+/* What it writes: a pointer to a decoy node, so a driver keeping a list in
+ * those bytes would free the decoy. */
 static u64 g_decoy[2] = { 0, 4096 };
 static void stomp_live_blocks(void)
 {
@@ -1111,11 +1018,8 @@ static void stomp_live_blocks(void)
     }
 }
 
-/* Like hardware: the device reads the slots from its own consumer index up
- * to the doorbell value and bumps the event counter once per command.  A
- * slot that holds no command (opcode 0) or the command the scenario chose
- * not to answer stalls it: the driver's command is then never completed and
- * times out. */
+/* The device consumes slots up to the doorbell value; an empty slot or an
+ * unanswered opcode stalls it. */
 static void dev_process_doorbell(u32 d)
 {
     while ((s32)(d - g_dev_cons) > 0) {
@@ -1144,9 +1048,7 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
         if (offset == GVE_REG_ADMINQ_DOORBELL) {
             u32 d = be32toh(val);
             ev_log(EV_DB, d);
-            /* A device that never replies neither processes the command nor
-             * advances the event counter, so gve_adminq_wait polls the
-             * unchanged counter to its retry limit and times out. */
+            /* A silent device does not advance the event counter. */
             if (!g_adminq_no_answer) {
                 if (g_answer_after > 0 && g_delays < g_answer_after) {
                     g_late_db_valid = true;
@@ -1171,16 +1073,13 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
                 g_pfn_zero_pending = true;
             } else {
                 if (val != 0) {
-                    /* a fresh admin queue: the device holds no queue and no
-                     * page list of an earlier adapter */
+                    /* new admin queue: no queues or page lists left */
                     zero(g_qpl_pages, sizeof(g_qpl_pages));
                     g_reg_pages = 0;
                     dev_queues_reset();
                     g_pfn_zero_pending = false;
-                    /* A new queue: the device restarts its event counter
-                     * and reads commands from the new page.  The PFN is
-                     * lossy on a 64-bit host, so find the page through the
-                     * adapter (the driver stores it before the write). */
+                    /* A new admin queue restarts the event counter; the page is found through the
+                     * adapter. */
                     gve adapter = (gve)((u8 *)g_reg_bar - offsetof(gve, reg_bar));
                     g_adminq = adapter->adminq;
                     g_evt_cnt = 0; g_dev_cons = 0;
@@ -1336,10 +1235,8 @@ static void scenario_tx_inorder(void)
     struct pbuf *p = make_pkt(100);
     int tags_free_before = (int)(tx->tags_ntc - tx->tags_ntu);
 
-    /* linkoutput takes its own ref then enqueues; empty ring + free lock
-     * drains inline: writes ctx+pkt descs, rings the doorbell. */
-    /* The test plays lwIP: it owns one ref on p (from make_pkt).  The driver
-     * takes its own ref at linkoutput and releases it at TX completion. */
+    /* linkoutput takes a reference and drains inline: context and packet
+     * descriptors, doorbell; completion releases the reference. */
     err_t e = gve_linkoutput_dqo(&adapter->ndev.n, p);
     CHECK(e == ERR_OK, "linkoutput returned %d", e);
     CHECK(tx->head == 2, "head expected 2 (ctx+pkt), got %d", tx->head);
@@ -1385,9 +1282,8 @@ static void run_cleanup(gve_tx_dqo_queue tx)
     spin_unlock(&tx->ring_mtx);
 }
 
-/* Scenario 2: a MISSed packet keeps its tag/pbuf until REINJECT, and a
- * packet sent in between gets a DIFFERENT tag (the collision the tag pool
- * exists to prevent).  Then REINJECT retires the missed packet. */
+/* Scenario 2: a missed packet keeps tag and pbuf until REINJECT, and a packet
+ * sent meanwhile gets a different tag. */
 static void scenario_tx_miss_reinject(void)
 {
     rprintf("scenario_tx_miss_reinject\n");
@@ -1597,9 +1493,7 @@ static void scenario_rx_drop_eop(void)
     free_rx_dqo(rx);
 }
 
-/* Scenario 6: tag-pool / ring-cursor wrap.  Send many packets, completing
- * each before the next, so head/compl_head/tags_ntu all wrap repeatedly;
- * assert every packet retires cleanly and no completion is ever rejected. */
+/* Scenario 6: tags and ring cursors wrap; every packet retires. */
 static void scenario_tx_wrap(void)
 {
     rprintf("scenario_tx_wrap\n");
@@ -1742,9 +1636,7 @@ static void scenario_tx_alt_miss(void)
     pbuf_free(p);
 }
 
-/* Scenario 11: a stale/duplicate completion for a tag not in flight is
- * counted and skipped, the ring cursor advances, and NO reset is scheduled
- * (the trust-line fix; Google rate-limit-logs and continues). */
+/* Scenario 11: a stale completion is counted and skipped, without a reset. */
 static void scenario_tx_stale_tag(void)
 {
     rprintf("scenario_tx_stale_tag\n");
@@ -1776,11 +1668,8 @@ static u64 rng(void) {
     return rng_state = x;
 }
 
-/* Scenario 12: fuzz out-of-order completions.  Keep a bounded set of
- * outstanding packets; randomly send new ones or complete an arbitrary
- * outstanding one (by tag, i.e. out of order) — the exact stress the tag
- * pool exists for.  Assert no crash, no rejected completion, and that at
- * quiescence the tag pool and ring are fully restored with no pbuf leak. */
+/* Scenario 12: random out-of-order completions; at the end the tag pool and
+ * ring are restored and no pbuf leaks. */
 static void scenario_tx_fuzz(void)
 {
     rprintf("scenario_tx_fuzz\n");
@@ -1935,9 +1824,8 @@ static void scenario_gqi_tx_qpl(void)
 static u32 gqi_rx_cursor;        /* device: next desc/data slot to fill */
 static boolean gqi_dev_in_packet;   /* device-side: currently mid-packet? */
 
-/* The GQI RX pages are kept in chunks of 512 pages (2 MiB).  The harness
- * knows the layout on its own, not through the driver's gve_rx_page, so a
- * wrong translation in the driver shows as data in the wrong place. */
+/* RX pages come in 2 MiB chunks; the harness computes addresses on its own, so
+ * a wrong driver translation shows. */
 #define H_CHUNK_PAGES 512u
 static u32 h_rx_nchunks(gve_rx_queue rx)
 {
@@ -1952,9 +1840,7 @@ static void *h_rx_page(gve_rx_queue rx, u32 idx)
     return (u8 *)rx->qpl_chunks[idx / H_CHUNK_PAGES] +
            (u64)(idx % H_CHUNK_PAGES) * PAGESIZE;
 }
-/* What the device does with a data ring entry: QPL mode, an offset into the
- * registered page list; RDA mode, a physical address, which lies in one of
- * the chunks. */
+/* A data ring entry is a page list offset (QPL) or a physical address (RDA). */
 static u8 *h_dev_va(gve_rx_queue rx, u64 entry)
 {
     if (!rx->rda)
@@ -2010,11 +1896,8 @@ static void make_rx_gqi(gve adapter, gve_rx_queue rx, u16 n)
     gqi_dev_in_packet = false;
 }
 
-/* GQI device: write packet data into the posted QPL slot and a descriptor,
- * then advance the event counter.  flags carries ERR / PKT_CONT (be16).
- * Real GQI prepends the 2-byte IP-alignment pad on the FIRST buffer of a
- * packet only (Google gve_rx.c), so the model pads only when starting a new
- * packet; pkt_len is the data length the device delivers in this buffer. */
+/* GQI device: write data and descriptor and advance the event counter.  Only
+ * the first buffer of a packet is padded. */
 static void gqi_dev_rx_complete(gve_rx_queue rx, u16 pkt_len, u16 flags)
 {
     u32 slot = gqi_rx_cursor & rx->mask;
@@ -2176,12 +2059,8 @@ static void scenario_negotiate_formats(void)
     CHECK(a->rss_supported, "RSS_CONFIG option -> rss_supported");
     CHECK(!a->dqo && !a->raw_addressing, "RSS option alone keeps GQI-QPL");
 
-    /* Real devices attach data to their options (the DQO-QPL option carries
-     * the page counts, for one).  Every option above has a zero-length
-     * payload, which cannot tell a walk that steps over the payload from one
-     * that reads the next header from the wrong place.  The first option's
-     * payload is made to look like a DQO-QPL header, so a walk that does not
-     * skip it picks up a format the device never offered. */
+    /* A non-empty option payload that looks like a DQO-QPL header: an option walk
+     * that does not skip payloads selects the wrong format. */
     u16 o_payload[] = { GVE_DEV_OPT_ID_GQI_RDA, GVE_DEV_OPT_ID_DQO_RDA,
                         GVE_DEV_OPT_ID_RSS_CONFIG };
     zero(g_desc_opt_data, sizeof(g_desc_opt_data));
@@ -2353,10 +2232,8 @@ static void scenario_dqo_tx_backpressure(void)
 /* Full lifecycle: init_gve -> probe -> setup -> watchdog -> reset      */
 /* ------------------------------------------------------------------ */
 
-/* Scenario 24: drive the real bring-up end to end, then fire the watchdog
- * and let it reset.  This is the only scenario that runs gve_main.c's
- * probe/setup/watchdog/reset (their closures can only be initialised by the
- * driver's own lifecycle, not from the harness). */
+/* Scenario 24: full bring-up, watchdog and reset through the driver's own
+ * closures. */
 static void scenario_lifecycle(void)
 {
     rprintf("scenario_lifecycle\n");
@@ -2493,9 +2370,7 @@ static void scenario_multiqueue_dispatch(void)
     CHECK(pbufs_live == live_before, "no leak across queues");
 }
 
-/* Scenario 27: the RSS indirection table is built round-robin over the RX
- * queues (the driver's contribution to multi-queue RX; the device's actual
- * Toeplitz steering is a hardware behaviour, measured on real GCP HW). */
+/* Scenario 27: the RSS table is round-robin over the RX queues. */
 static void scenario_multiqueue_rss(void)
 {
     rprintf("scenario_multiqueue_rss\n");
@@ -2667,9 +2542,7 @@ static void scenario_gqi_watchdog(void)
     apply((timer_handler)&adapter->watchdog_task, (u64)0, (u64)1);
     CHECK(adapter->dev_stats.wd_expired == wd0, "healthy GQI watchdog: no reset");
 
-    /* The tick above scanned an empty TX queue, so it could not have gone
-     * wrong.  Repeat it with a packet in flight whose stamp is recent: the
-     * scan must look at it (stamp still set) and leave it alone. */
+    /* Same tick with a recent packet in flight: it must be left alone. */
     gve_tx_queue gtx = &adapter->tx[0];
     int live_before = pbufs_live;
     struct pbuf *gp = make_pkt(64);
@@ -2749,9 +2622,7 @@ static gve bring_up_to_cfg(u16 opt, int ncpu)
     return adapter;
 }
 
-/* Scenario 35: queue setup under allocation failure — the create-queue
- * error cascades and the ring-size backoff (the driver halves and retries
- * down to GVE_MIN_RING_SIZE, then gives up). */
+/* Scenario 35: create-queue error paths and ring-size backoff. */
 static void scenario_setup_alloc_fail(void)
 {
     rprintf("scenario_setup_alloc_fail\n");
@@ -2775,10 +2646,7 @@ static void scenario_setup_alloc_fail(void)
     g_alloc_fail_after = -1;
     b->contiguous = contig_heap(); b->general = gh;
 
-    /* Failed reset: a full adapter is reset, but the re-create allocation
-     * fails (cfg succeeds, setup_queues does not), so the reset takes its
-     * failure epilogue — DEVICE_RUNNING cleared, RESETTING/ONGOING_RESET
-     * left set (the adapter is dead until restart). */
+    /* A reset whose queue re-creation fails leaves the adapter dead. */
     gve c = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     c->contiguous = fail_heap();
     c->general = fail_heap();
@@ -2816,10 +2684,8 @@ static gve bring_up_probe_only(u16 opt, int ncpu)
     return g_life_netif->state;
 }
 
-/* Scenario 35b: gve_setup failure paths — cfg failure, interrupt-init
- * failure (too few vectors, mgmt/RX MSI-X setup failure), queue setup
- * failure (the err_intr deinit path), plus the success tail with the link
- * up and a device-requested reset caught during bring-up. */
+/* Scenario 35b: gve_setup failure paths, and success with a reset requested
+ * during bring-up. */
 static void scenario_setup_failpaths(void)
 {
     rprintf("scenario_setup_failpaths\n");
@@ -2863,21 +2729,13 @@ static void scenario_setup_failpaths(void)
           "setup fails when RX MSI-X setup fails");
     g_msix_setup_fail_after = -1;
 
-    /* The error path must tear down only the slots it actually configured.
-     * On real nanos pci_teardown_msix of an untouched MSI-X entry reads
-     * vector 0 and unregister_interrupt(0) calls halt() — so an over-broad
-     * teardown loop turns a recoverable vector shortage into a kernel panic.
-     * ENA's invariant: on partial failure ena_request_io_irq returns and the
-     * caller does NOT call ena_free_io_irq (ena.c:1350-1353, 1403); it leaks
-     * the requested vectors rather than touching an unset slot. */
+    /* The error path must tear down only the MSI-X slots it configured. */
     CHECK(g_msix_unbalanced_teardown == 0,
           "RX MSI-X failure tore down %d slot(s) that were never configured",
           g_msix_unbalanced_teardown);
     CHECK(!g_msix_enabled, "MSI-X still enabled after an RX setup failure");
 
-    /* the watchdog's bitmap is the first allocation of setup: its failure
-     * must fail the setup (and leave nothing behind), not continue with an
-     * unusable bitmap. */
+    /* A failed watchdog bitmap allocation must fail the setup. */
     gve w = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     w->general = fail_heap();
     g_alloc_fail_once = 1;
@@ -2925,10 +2783,8 @@ static void scenario_setup_failpaths(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 36: watchdog branches not reached by the healthy/stuck DQO
- * cases — the per-tick TX wakeup and RX empty-ring kicks, the
- * first_interrupt-seen reset, the GQI stuck-TX and no-interrupt resets, and
- * the DQO miss-reinject timeout that frees the pbuf and resets. */
+/* Scenario 36: watchdog kicks, GQI stuck-TX and no-interrupt resets, DQO
+ * miss timeout. */
 static void scenario_watchdog_branches(void)
 {
     rprintf("scenario_watchdog_branches\n");
@@ -2982,9 +2838,7 @@ static void scenario_watchdog_branches(void)
      * the deadline frees the held pbuf and resets. */
     gve d = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     gve_tx_dqo_queue dtx = &d->tx_dqo[0];
-    /* A real packet whose MISS the device really posted (an earlier revision
-     * stamped a tag nothing had ever sent, which no completion path could
-     * have produced). */
+    /* A MISS the device posted for a packet really sent. */
     struct pbuf *dp = make_pkt(100);
     u16 dtag = send_pkt(dtx, d, dp);
     the_dev.tx_compl = dtx->compl;
@@ -3036,10 +2890,8 @@ static void scenario_watchdog_branches(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 37: DQO TX completions whose tag is not in flight — the
- * alternate-miss, MISS and REINJECT encodings each count a bad tag and are
- * skipped without a reset (the trust-line fix; the PKT-stale encoding is
- * covered by scenario_tx_stale_tag). */
+/* Scenario 37: invalid tags in miss and reinject completions are counted,
+ * without a reset. */
 static void scenario_tx_stale_types(void)
 {
     rprintf("scenario_tx_stale_types\n");
@@ -3061,9 +2913,7 @@ static void scenario_tx_stale_types(void)
           "no reset for stale alt-miss/miss/reinject completions");
 }
 
-/* Scenario 38: more than GVE_TX_DOORBELL_BATCH packets drained in one pass
- * cross the mid-batch doorbell write (then the tail doorbell), for both DQO
- * and GQI. */
+/* Scenario 38: more than GVE_TX_DOORBELL_BATCH packets in one drain. */
 static void scenario_tx_doorbell_batch(void)
 {
     rprintf("scenario_tx_doorbell_batch\n");
@@ -3117,9 +2967,7 @@ static void scenario_tx_doorbell_batch(void)
     }
 }
 
-/* Scenario 39: linkoutput on a full software TX queue returns ERR_MEM and
- * drops the reference it took (lwIP keeps owning the pbuf), for both DQO
- * and GQI. */
+/* Scenario 39: a full software queue gives ERR_MEM and drops the reference. */
 static void scenario_tx_enqueue_full(void)
 {
     rprintf("scenario_tx_enqueue_full\n");
@@ -3156,10 +3004,8 @@ static void scenario_tx_enqueue_full(void)
     }
 }
 
-/* Scenario 40: DQO-RDA RX edge cases — a completion for an unposted buffer
- * (bad_req_id), an error on the second fragment of a started chain (frees
- * the partial chain), a zero-length packet (freed at EOP), and a packet the
- * stack rejects (driver frees it). */
+/* Scenario 40: DQO-RDA RX unposted buffer, error inside a chain, zero length,
+ * stack rejection. */
 static void scenario_rx_dqo_edge(void)
 {
     rprintf("scenario_rx_dqo_edge\n");
@@ -3203,9 +3049,8 @@ static void scenario_rx_dqo_edge(void)
     free_rx_dqo(rx);
 }
 
-/* Scenario 41: GQI RX edge cases — an error on a started chain (frees the
- * partial), a runt buffer (length <= pad) dropped, a multi-buffer packet
- * whose continuation allocation fails, and a packet the stack rejects. */
+/* Scenario 41: GQI RX error inside a chain, runt, failed continuation
+ * allocation, stack rejection. */
 static void scenario_rx_gqi_edge(void)
 {
     rprintf("scenario_rx_gqi_edge\n");
@@ -3244,10 +3089,7 @@ static void scenario_rx_gqi_edge(void)
     CHECK(rx_delivered == delivered_at + 1, "rejected GQI packet reached input once");
 }
 
-/* Scenario 42: DQO-QPL RX drop paths — an error fragment recycles its slot
- * and arms drop-to-EOP (whose subsequent buffers take the QPL recycle
- * branch), and a continuation whose copy-out allocation fails frees the
- * partial chain. */
+/* Scenario 42: DQO-QPL RX error and copy allocation failure inside a chain. */
 static void scenario_rx_dqo_qpl_edge(void)
 {
     rprintf("scenario_rx_dqo_qpl_edge\n");
@@ -3278,12 +3120,8 @@ static void scenario_rx_dqo_qpl_edge(void)
     free_rx_dqo(rx);
 }
 
-/* Scenario 43: sweep the allocation-failure point across every queue-create
- * cascade.  Each step fails one allocation deeper than the last (on a fresh
- * adapter), so the create functions' err_after_* cleanup labels are unwound
- * from progressively deeper points until the rings come up.  Covers the
- * TX/RX create-and-destroy error paths for all four queue formats, including
- * the QPL page-list and slot-list allocations. */
+/* Scenario 43: move the allocation failure one step deeper each time, through
+ * every queue-create error path of the four formats. */
 static void sweep_setup_fail(u16 opt)
 {
     int saved_tp = total_processors;
@@ -3334,10 +3172,7 @@ static gve bring_up_opts(const u16 *opts, int n, int ncpu)
     return adapter;
 }
 
-/* Scenario 44: admin-queue command-failure paths — describe failing at
- * probe (the adapter is torn down and no netif added), the ptype-map and
- * RSS commands failing during setup, and cfg/ptype/RSS failing during a
- * reset. */
+/* Scenario 44: admin command failures at probe, setup and reset. */
 static void scenario_cmd_failures(void)
 {
     rprintf("scenario_cmd_failures\n");
@@ -3362,10 +3197,7 @@ static void scenario_cmd_failures(void)
     g_adminq_fail_op = 0;
     CHECK(!pr, "probe fails when DESCRIBE_DEVICE is rejected");
     CHECK(g_life_netif == 0, "no netif added on describe failure");
-    /* The page the device was told to use as its admin queue must not go
-     * back to the heap while the device still has its address: the PFN
-     * register has to be released (written 0) first, or the device may keep
-     * reading and completing commands into freed memory. */
+    /* The admin queue page must not be freed before the PFN register is released. */
     CHECK(g_adminq_pfn_writes >= 1, "the admin queue address was programmed");
     CHECK(!(was_freed(g_adminq) && g_adminq_pfn_last != 0),
           "admin queue page freed while the device still holds its address "
@@ -3468,8 +3300,8 @@ static void scenario_adminq_timeout(void)
     g_max_tx = g_max_rx = 8; g_msix = 64; g_msix_avail = 64;
     g_msix_setup_fail_after = -1; total_processors = 1;
     g_adminq = NULL; g_probe = 0; g_life_netif = 0;
-    g_evt_cnt = 0; g_dev_cons = 0;                     /* fresh device: counter starts at 0 so
-                                        * the unanswered command stays behind */
+    /* fresh device: counter starts at 0 so the unanswered command stays behind */
+    g_evt_cnt = 0; g_dev_cons = 0;
     g_adminq_no_answer = 1;            /* device stops replying */
     init_gve((kernel_heaps)0);
     boolean pr = apply(g_probe, (pci_dev)pointer_from_u64(0x42));
@@ -3479,10 +3311,7 @@ static void scenario_adminq_timeout(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 45b: watchdog deadline-scan edges that are NOT a timeout — a DQO
- * miss recorded recently (still within GVE_TX_WATCHDOG_MS) is skipped, not
- * reset; and the GQI stuck scan skips zero (seg-descriptor / already-retired)
- * timestamp slots while a recent packet stamp is below the deadline. */
+/* Scenario 45b: a recent miss and empty GQI timestamp slots are no timeout. */
 static void scenario_watchdog_deadline_edges(void)
 {
     rprintf("scenario_watchdog_deadline_edges\n");
@@ -3519,9 +3348,7 @@ static void scenario_watchdog_deadline_edges(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 46: GQI-QPL multi-segment TX writes the per-segment seg
- * descriptors, and a copy that crosses the QPL byte-FIFO end wraps to the
- * front. */
+/* Scenario 46: GQI-QPL multi-segment TX and byte-FIFO wrap. */
 static void scenario_gqi_qpl_multiseg(void)
 {
     rprintf("scenario_gqi_qpl_multiseg\n");
@@ -3546,14 +3373,8 @@ static void scenario_gqi_qpl_multiseg(void)
     CHECK(pbufs_live == live_before, "no leak across the QPL multi-seg wrap");
 }
 
-/* Scenario 47b: GQI RX non-zero-copy fallback.  When a QPL page's pbuf is
- * still held by lwIP, gve_rx_fill posts the buffer at the page's half-way
- * offset instead of recycling the page; gve_rx_service then detects the
- * offset mismatch (qpl_offset != qpl_index * PAGESIZE) and COPIES the payload
- * into a fresh pbuf rather than zero-copying the wrong slot.  The in-order
- * device model cannot make the natural fill->recycle path land a half-page
- * buffer at a reachable ring slot, so this drives the service branch directly
- * with a half-page-offset completion and checks the copied bytes are right. */
+/* Scenario 47b: GQI RX copy path for a buffer in the second half of a page,
+ * driven directly since the in-order model cannot produce it. */
 static void scenario_gqi_rx_copy_fallback(void)
 {
     rprintf("scenario_gqi_rx_copy_fallback\n");
@@ -3593,9 +3414,7 @@ static void scenario_gqi_rx_copy_fallback(void)
     if (g_last_input) pbuf_free(g_last_input);
 }
 
-/* Scenario 47: GQI RX — a runt buffer in the middle of a started chain
- * frees the partial, and a multi-buffer packet the stack rejects is freed
- * by the driver. */
+/* Scenario 47: GQI RX runt inside a chain and a rejected multi-buffer packet. */
 static void scenario_gqi_rx_midchain(void)
 {
     rprintf("scenario_gqi_rx_midchain\n");
@@ -3620,9 +3439,7 @@ static void scenario_gqi_rx_midchain(void)
     CHECK(rx_delivered == delivered_at + 1, "rejected GQI chain reached input once");
 }
 
-/* Scenario 48: more DQO RX branches — a QPL error on a started chain frees
- * the partial, and processing a full ring's worth of completions flips the
- * expected generation bit at the wrap. */
+/* Scenario 48: DQO-QPL error inside a chain and the generation flip at wrap. */
 static void scenario_dqo_rx_more(void)
 {
     rprintf("scenario_dqo_rx_more\n");
@@ -3660,9 +3477,7 @@ static void scenario_dqo_rx_more(void)
     }
 }
 
-/* Scenario 49: queue teardown frees held resources — an undrained software
- * TX queue, in-flight pending pbufs, a partial RX chain and a still-held RX
- * pbuf — for GQI-RDA, GQI-QPL and DQO-RDA. */
+/* Scenario 49: teardown frees queued and pending packets and partial chains. */
 static void scenario_teardown_held(void)
 {
     rprintf("scenario_teardown_held\n");
@@ -3678,8 +3493,7 @@ static void scenario_teardown_held(void)
         enqueue(tx->br, q);                          /* undrained -> freed */
         struct pbuf *p = make_pkt(100);
         adapter->ndev.n.linkoutput(&adapter->ndev.n, p);  /* q then p are sent */
-        /* Both packets really are in the hardware ring now (the earlier
-         * revision of this scenario sent nothing at all and still passed). */
+        /* Both packets must really be in the hardware ring. */
         CHECK(tx->pending[0] == q && tx->pending[1] == p,
               "q and p are in flight before teardown");
         rx->ctx_head = make_pkt(200);                /* partial chain */
@@ -3733,22 +3547,8 @@ static void scenario_teardown_held(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 73: the stack still owns a delivered zero-copy RX pbuf when the
- * queues are torn down (reset under load, e.g. live migration, with a socket
- * buffer not yet drained).
- *
- * GQI hands lwIP a POOL-EMBEDDED struct pbuf (&rx->pbufs[i]) whose payload
- * points into the driver's QPL.  Teardown must therefore not deallocate
- * either while a reference is outstanding.  ENA's equivalent
- * (ena_free_rx_resources, ena.c:485-501) frees only posted-not-delivered
- * pbufs — individual lwIP-heap allocations — and deallocates an array of
- * POINTERS, so a delivered pbuf can never dangle there; DQO-RDA is the same
- * model.  GQI is the one place with no such precedent (the original driver
- * had no reset path at all), which is why this needs its own assertion.
- *
- * The observer is the recording heap: gh is an mcache, so the dangling
- * pointer is invisible to ASan; what is observable is whether teardown freed
- * the range the stack still points into. */
+/* Scenario 73: a delivered zero-copy GQI pbuf is still held at teardown; its
+ * pool and pages must not be freed (checked with the recording heap). */
 static void scenario_rx_teardown_stack_ref(void)
 {
     rprintf("scenario_rx_teardown_stack_ref\n");
@@ -3771,9 +3571,7 @@ static void scenario_rx_teardown_stack_ref(void)
     gve_teardown_queues(adapter);
     adapter->general = gh; adapter->contiguous = contig_heap();
 
-    /* held / held_payload must NOT be dereferenced after this point if the
-     * driver did free them — that is the defect, so only the recorded ranges
-     * are consulted. */
+    /* Do not dereference held or held_payload past this point. */
     CHECK(!was_freed(held),
           "teardown freed the pbuf struct the stack still holds (ref %d)",
           (int)held->ref);
@@ -3783,21 +3581,8 @@ static void scenario_rx_teardown_stack_ref(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 74: a watchdog tick that times out a DQO miss must not release
- * the packet itself.
- *
- * pending[]/miss_times[] are owned by tx->ring_mtx: gve_tx_dqo_retire touches
- * them only under that lock, and so does teardown (gve_adminq.c:880-882).
- * The watchdog holds no lock and runs as a BH on any CPU's runloop, so a
- * REINJECT retiring the same tag concurrently would free the same pbuf twice.
- * ENA's watchdog is strictly read-only over buffers for exactly this reason:
- * check_missing_comp_in_tx_queue (ena.c:1164-1218) counts missed_tx, sets
- * print_once and calls ena_trigger_reset — it frees nothing, and lets the
- * reset path reclaim.
- *
- * Deferring the BH is what makes this observable: the reset the watchdog
- * schedules would otherwise run inline and tear the queue down, erasing the
- * state to inspect. */
+/* Scenario 74: the watchdog holds no ring lock, so a miss timeout must not
+ * release the packet (the BH is deferred to see the state). */
 static void scenario_watchdog_no_free(void)
 {
     rprintf("scenario_watchdog_no_free\n");
@@ -3853,12 +3638,8 @@ static int pbuf_chain_len(struct pbuf *p)
     return n;
 }
 
-/* Scenario 50: a frame the device splits across several fixed-size
- * (GVE_DQO_BUF_SIZE = 2 KB) RX buffers is reassembled into one pbuf chain of
- * the right total length and buffer count — for DQO-RDA, DQO-QPL and GQI.
- * The earlier chain scenarios used arbitrary 2-buffer splits; this one uses
- * full buffer-sized fragments and a long chain, the realistic shape for a
- * jumbo frame over 2 KB buffers. */
+/* Scenario 50: a frame split over several 2 KB buffers is reassembled with the
+ * right length, in DQO-RDA, DQO-QPL and GQI. */
 static void scenario_rx_fixed_buffer_split(void)
 {
     rprintf("scenario_rx_fixed_buffer_split\n");
@@ -3911,9 +3692,7 @@ static void scenario_rx_fixed_buffer_split(void)
         free_rx_dqo(rx);
     }
 
-    /* GQI: the device strips a 2-byte pad on the first buffer only, so the
-     * first fragment carries (buffer - pad) data and continuations a full
-     * buffer.  Feed the per-buffer data lengths the device delivers. */
+    /* Only the first GQI fragment loses the 2-byte pad. */
     {
         gve adapter = make_adapter_gqi(true);
         gve_rx_queue rx = &adapter->rx[0];
@@ -3935,11 +3714,8 @@ static void scenario_rx_fixed_buffer_split(void)
     }
 }
 
-/* Scenario 51: DQO-QPL TX rejects a single segment larger than one fixed
- * bounce slot (GVE_DQO_BUF_SIZE), since a buffer may not cross a registered
- * QPL page.  Such a segment is dropped (not re-queued forever) and the
- * queue stays usable.  (The RDA too-many-segments drop is scenario_tx_drop_
- * oversize; this is the QPL fixed-slot constraint.) */
+/* Scenario 51: DQO-QPL drops a segment larger than a bounce slot and the queue
+ * stays usable. */
 static void scenario_tx_qpl_oversize(void)
 {
     rprintf("scenario_tx_qpl_oversize\n");
@@ -3971,12 +3747,7 @@ static void scenario_tx_qpl_oversize(void)
     CHECK(pbufs_live == live_before, "no leak across oversize drop + normal send");
 }
 
-/* Scenario 53: ring-size backoff does not permanently shrink the rings.
- * A setup under sustained allocation failure backs off to the minimum and
- * gives up (leaving the working sizes small); the next clean setup restores
- * them to the device-reported canonical sizes (the ENA set_io_rings_size
- * alignment — earlier the working sizes were mutated in place and never
- * restored, so rings only ever shrank across resets). */
+/* Scenario 53: a ring-size backoff does not shrink later setups. */
 static void scenario_ring_size_restore(void)
 {
     rprintf("scenario_ring_size_restore\n");
@@ -4005,14 +3776,8 @@ static void scenario_ring_size_restore(void)
 static void reset_knobs_clear(void);
 static void reset_logged(gve a);
 
-/* Scenario 53b: GQI with the device's real ring sizes (1024 descriptors, a
- * 1024-page RX page list = 4 MiB, a 512-page TX list) against a contiguous
- * heap that serves no request above 2 MiB.  The RX pages must come in blocks
- * the heap serves, so the setup keeps the device's ring sizes at the first
- * attempt (no halving, one CREATE_RX_QUEUE), for QPL and RDA.  The datapath
- * then works across the chunk boundary (page 512 is the first page of the
- * second block): payloads land where the device was told to put them, and
- * a reset rebuilds the same queues without leaking a block. */
+/* Scenario 53b: real GCP GQI ring sizes on a 2 MiB contiguous heap: chunked RX
+ * pages, no halving, traffic across the chunk boundary, clean reset. */
 static void scenario_gqi_qpl_big_rings(void)
 {
     rprintf("scenario_gqi_qpl_big_rings\n");
@@ -4102,13 +3867,8 @@ static void scenario_gqi_qpl_big_rings(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 53c: a device that refuses a setup command with a status (seen on
- * GCP: INVALID_ARGUMENT for CREATE_TX_QUEUE and CREATE_RX_QUEUE of forced
- * GQI-RDA, REGISTER_PAGE_LIST) is not short of memory: smaller rings would be
- * refused the same way.  The setup makes exactly one attempt, keeps the ring
- * sizes, fails, and gives every block back.  A later setup that fails on an
- * allocation still retries with halved rings (the device-error mark does not
- * outlive the attempt that set it). */
+/* Scenario 53c: a setup command refused by the device is tried once, with no
+ * smaller rings and no leak. */
 static void scenario_setup_dev_status_error(void)
 {
     rprintf("scenario_setup_dev_status_error\n");
@@ -4169,9 +3929,7 @@ static void scenario_setup_dev_status_error(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 54: RSS uses a fresh random Toeplitz key on each configure (anti
- * hash-flooding) and declares the Toeplitz algorithm and the TCP/UDP v4/v6
- * hash types Google's driver uses. */
+/* Scenario 54: fresh Toeplitz key on each RSS configuration, TCP/UDP v4/v6. */
 static void scenario_rss_key_fresh(void)
 {
     rprintf("scenario_rss_key_fresh\n");
@@ -4198,10 +3956,7 @@ static void scenario_rss_key_fresh(void)
     CHECK(nonzero, "the key is not all-zero");
 }
 
-/* Scenario 55: no TX checksum offload — the driver leaves the descriptor
- * checksum fields zero and lets lwIP compute checksums in software (the
- * ENA-aligned model; guards against re-introducing the reverted L4 offload).
- * Verified on both GQI and DQO descriptors after a send. */
+/* Scenario 55: TX descriptor checksum fields stay zero (no offload). */
 static void scenario_no_csum_offload(void)
 {
     rprintf("scenario_no_csum_offload\n");
@@ -4235,8 +3990,7 @@ static void scenario_no_csum_offload(void)
         /* the only extra bit allowed is end_of_packet; no checksum bits. */
         CHECK((d->dtype_flags & ~GVE_DQO_TX_EOP) == GVE_DQO_TX_DTYPE_PKT,
               "DQO packet descriptor sets no flags beyond dtype + EOP");
-        /* the context descriptor (where Google carries csum/TSO metadata) is
-         * all-zero except its dtype, and the TSO bit (cmd_dtype bit 5) clear. */
+        /* only the dtype is set: no TSO or checksum metadata */
         struct gve_tx_ctx_desc_dqo *ctx = (struct gve_tx_ctx_desc_dqo *)&tx->desc[0];
         CHECK(ctx->cmd_dtype == GVE_DQO_TX_DTYPE_CTX,
               "context descriptor carries only its dtype (no TSO/csum bit)");
@@ -4250,15 +4004,8 @@ static void scenario_no_csum_offload(void)
     }
 }
 
-/* Scenario 56: DQO report_event — the driver sets the REPORT bit sparsely
- * (at least GVE_TX_MIN_RE_INTERVAL descriptors apart, per Google), not on
- * every packet, and advances last_re_idx. */
-/* Scenario 56b: a descriptor (type 0x4) completion — which the device emits
- * in response to the report_event bit we set — is skipped gracefully.  The
- * port deliberately drives TX ring space from PKT completions and ignores
- * DESC completions (unlike Linux, which advances hw_tx_head from them), so
- * the cleanup must step over a DESC completion without mis-parsing it as a
- * packet tag, without counting a bad tag, and without retiring anything. */
+/* Scenario 56: report_event is sparse.  56b: the resulting DESC completion is
+ * skipped without retiring anything. */
 static void scenario_dqo_desc_completion(void)
 {
     rprintf("scenario_dqo_desc_completion\n");
@@ -4270,9 +4017,7 @@ static void scenario_dqo_desc_completion(void)
     u16 tag = send_pkt(tx, adapter, p);          /* one real packet outstanding */
     u64 reset_before = (adapter->flags >> GVE_FLAG_RESETTING) & 1;
 
-    /* The device emits a descriptor completion (type DESC) for the
-     * report_event we requested; its tag field carries a desc index, not a
-     * packet tag. */
+    /* A DESC completion's tag field is a descriptor index. */
     dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_DESC);
     run_cleanup(tx);
     CHECK(tx->compl_head == 1, "DESC completion skipped (cursor advanced)");
@@ -4325,10 +4070,8 @@ static void scenario_dqo_report_event(void)
     }
 }
 
-/* Scenario 57: DQO descriptor stream layout — every packet is one mandatory
- * general context descriptor (dtype 0x4) followed by its packet
- * descriptor(s), and the same completion tag is stamped on every packet
- * descriptor of the packet (matches the official Google driver). */
+/* Scenario 57: a context descriptor first, one completion tag on all packet
+ * descriptors. */
 static void scenario_dqo_desc_layout(void)
 {
     rprintf("scenario_dqo_desc_layout\n");
@@ -4368,10 +4111,8 @@ static void scenario_dqo_desc_layout(void)
     pbuf_free(c);
 }
 
-/* Scenario 58: TX doorbell value format differs by protocol — GQI rings a
- * free-running big-endian producer index, DQO rings a masked little-endian
- * ring index (Google: iowrite32be for GQI, iowrite32 of the masked tail for
- * DQO). */
+/* Scenario 58: GQI doorbells are big-endian free-running, DQO masked
+ * little-endian. */
 static void scenario_doorbell_format(void)
 {
     rprintf("scenario_doorbell_format\n");
@@ -4410,10 +4151,7 @@ static void scenario_doorbell_format(void)
     }
 }
 
-/* Scenario 59: GQI RX fill is u32-wrap-safe — with head/tail near the 32-bit
- * wrap, the `head - tail < cnt` predicate keeps posting buffers (the old
- * `head < tail + cnt` form overflowed and deadlocked RX after 2^32 posted
- * buffers per queue). */
+/* Scenario 59: GQI RX fill across the u32 wrap. */
 static void scenario_rx_fill_wrap(void)
 {
     rprintf("scenario_rx_fill_wrap\n");
@@ -4437,12 +4175,7 @@ static void scenario_rx_fill_wrap(void)
           "head-tail predicate stays correct across the wrap");
 }
 
-/* ------------------------------------------------------------------ */
-/* Concurrency scenarios (GVE_HARNESS_SMP, run under ThreadSanitizer).   */
-/* With the real atomic spinlocks from shim/lock.h, these drive the      */
-/* driver's lock-protected state from multiple threads so TSan can       */
-/* confirm ring_mtx / service_lock actually serialise it.                */
-/* ------------------------------------------------------------------ */
+/* Concurrency scenarios (ThreadSanitizer build, real spinlocks). */
 #ifdef GVE_HARNESS_SMP
 #define CONC_NPROD    4
 #define CONC_PERPROD  300
@@ -4458,11 +4191,7 @@ static void *conc_tx_producer(void *arg)
     return NULL;
 }
 
-/* Scenario C1: many producer threads transmit on one DQO-RDA queue at
- * once.  Each linkoutput enqueues on the lock-free br, then drains under
- * ring_mtx; the drain's accesses to head / desc_tail / the tag pool / the
- * descriptor ring must be serialised by ring_mtx.  TSan reports a race if
- * any of that escapes the lock. */
+/* Scenario C1: several producers on one DQO-RDA queue (ring_mtx). */
 static void scenario_conc_tx(void)
 {
     rprintf("scenario_conc_tx\n");
@@ -4484,17 +4213,13 @@ static void scenario_conc_tx(void)
     for (int t = 0; t < CONC_NPROD; t++)
         pthread_join(th[t], NULL);
 
-    /* All packets were accepted and turned into ctx+pkt descriptor pairs;
-     * the tag pool advanced by exactly one tag per packet (no double-take,
-     * no lost slot — the invariant ring_mtx protects). */
+    /* One tag per packet: none taken twice or lost. */
     CHECK(tx->head == (u32)(total * 2), "all %d packets written (head=%u)",
           total, tx->head);
     CHECK((u32)(tx->tags_ntu - 0) == (u32)total, "one tag taken per packet (%u)",
           tx->tags_ntu);
 
-    /* Drain the completions and free everything.  Cleanup is budgeted
-     * (GVE_TX_CLEAN_BUDGET per call), so retire in a loop until the ring
-     * is empty. */
+    /* Cleanup is budgeted: loop until the ring is empty. */
     for (u16 t = 0; t <= tx->mask; t++)
         if (tx->seg_counts[t])
             dqo_dev_complete_pkt(&the_dev, t, GVE_DQO_COMPL_TYPE_PKT);
@@ -4515,11 +4240,7 @@ static void *conc_rx_service(void *arg)
     return NULL;
 }
 
-/* Scenario C2: two threads run the RX service concurrently while a batch of
- * completions is pending.  service_lock must serialise the body so the two
- * runs do not both consume the same completion or corrupt compl_head /
- * ctx_head / the free-id pool — the dual-source double-run the design
- * guards against.  Each packet must be delivered exactly once. */
+/* Scenario C2: two concurrent RX service runs deliver each packet once. */
 static void scenario_conc_rx(void)
 {
     rprintf("scenario_conc_rx\n");
@@ -4550,10 +4271,7 @@ static void scenario_conc_rx(void)
     free_rx_dqo(rx);
 }
 
-/* Scenario C3: per-queue concurrency — each thread runs on its own CPU and
- * transmits on its own TX queue.  The queues' ring_mtx state is independent,
- * so this confirms there is no false sharing or cross-queue corruption when
- * several queues are driven at once (and TSan sees no race). */
+/* Scenario C3: each thread transmits on its own queue. */
 static gve g_conc_mq_adapter;
 static void *conc_mq_producer(void *arg)
 {
@@ -4608,12 +4326,7 @@ static void scenario_conc_multiqueue(void)
     CHECK(pbufs_live == live_before, "no leak across concurrent multi-queue TX");
 }
 
-/* Scenario C4: reset single-flight — many threads request a reset at once;
- * the RESETTING flag (atomic_test_and_set) admits exactly one, so there is no
- * double teardown, and the adapter comes back DEVICE_RUNNING.  (The harness
- * runs async_apply_bh synchronously, so this exercises the single-flight CAS
- * and the global_lock, not the datapath-vs-teardown window — that window is a
- * documented accepted risk with ENA precedent and is not contendable here.) */
+/* Scenario C4: many reset requests give one reset. */
 static gve g_conc_reset_adapter;
 static void *conc_reset_trigger(void *arg)
 {
@@ -4640,21 +4353,8 @@ static void scenario_conc_reset(void)
           "RESETTING cleared (single-flight reset completed)");
     (void)wd0;
 }
-/* Scenario C5: a reset must not tear down an RX queue whose service is still
- * running on another CPU.
- *
- * The RX service holds rx->service_lock for its whole run, and a run can be
- * long (it calls into the stack for every packet).  The reset's teardown
- * clears NETIF_FLAG_UP — which a run already past its UP check does not see —
- * and then frees the completion ring, buffer ring and pbuf table under it.
- * The TX side takes ring_mtx for exactly this reason (gve_destroy_tx_queue*);
- * the RX destroy takes nothing.
- *
- * Thread A runs the DQO RX service with the stack (g_input_hook) blocking for
- * 100 ms on the first packet; thread B starts the reset once A is inside it.
- * Observer: the recording heap stamps every range the teardown frees with
- * "is the service still inside the stack" (g_rec_tag); the completion ring
- * must be freed only after A has left. */
+/* Scenario C5: reset must not free RX rings while the service runs on another
+ * CPU (it is held inside the stack while the reset starts). */
 int  trap_call(void (*fn)(void *), void *arg);
 void sleep_ms(int ms);
 
@@ -4742,9 +4442,7 @@ static void scenario_conc_reset_rx(void)
           "adapter is DEVICE_RUNNING after the reset");
 }
 
-/* Scenario C6: the GQI counterpart of C5.  gve_destroy_rx_queue (GQI) must
- * also exclude a running RX service before it frees the descriptor and data
- * rings; the DQO destroy takes the same lock but is a different function. */
+/* Scenario C6: the same for GQI. */
 static gve_rx_queue g_cr_rx_gqi;
 static int g_cr_gqi_done;       /* the service thread returned */
 static void *cr_service_thread_gqi(void *arg)
@@ -4781,10 +4479,7 @@ static void scenario_conc_reset_rx_gqi(void)
     pthread_create(&ta, NULL, cr_service_thread_gqi, NULL);
     pthread_create(&tb, NULL, cr_reset_thread, NULL);
     pthread_join(tb, NULL);
-    /* Bounded wait for the service: one that kept running over rings the
-     * reset freed can spin forever (it reads garbage descriptors and
-     * re-queues itself), and a hung join would end the whole run without a
-     * verdict.  A thread that does not return is reported and abandoned. */
+    /* Wait for the service with a bound: a broken one can spin forever. */
     for (int i = 0; i < 100 &&
              !__atomic_load_n(&g_cr_gqi_done, __ATOMIC_SEQ_CST); i++)
         sleep_ms(100);
@@ -4818,13 +4513,8 @@ static void scenario_conc_reset_rx_gqi(void)
           "adapter is DEVICE_RUNNING after the reset");
 }
 
-/* Scenario C7: a link event must not race the reset's atomic clear of
- * NETIF_FLAG_UP.  netif_set_link_up/down update netif->flags with a plain
- * read-modify-write, so the link task must not run while the reset holds
- * global_lock.  An event that meets the lock is not dropped: the holder's
- * unlock runs the task again.  Observer: with global_lock held by a "reset"
- * the task changes nothing and queues nothing; the holder's unlock queues
- * it; the queued run applies what the device reports. */
+/* Scenario C7: the link task must not run while a reset holds global_lock; the
+ * holder's unlock runs it again. */
 static void scenario_link_task_vs_reset(void)
 {
     rprintf("scenario_link_task_vs_reset\n");
@@ -4875,10 +4565,7 @@ static void scenario_link_task_vs_reset(void)
     CHECK(nif->flags & NETIF_FLAG_UP, "the datapath fence is untouched");
 }
 
-/* Scenario C8: a down/up flap serviced on two CPUs.  The first task is inside
- * its critical section and has read "down" when the device reports "up" and
- * the second task runs: it finds the lock taken.  The final link state must
- * follow the device's last report. */
+/* Scenario C8: down/up flap on two CPUs; the last report wins. */
 static void flap_hook(void)
 {
     gve a = (gve)g_life_netif->state;
@@ -4907,9 +4594,7 @@ static void scenario_link_flap_not_lost(void)
     g_dev_status = 0;
 }
 
-/* Scenario C9: a link event that arrives between the reset's status read and
- * its unlock must not be lost either (the reset holds global_lock for its
- * whole run, so the task cannot run and the reset has already read). */
+/* Scenario C9: a link event between the reset's status read and unlock. */
 static void reset_window_hook(void)
 {
     gve a = (gve)g_life_netif->state;
@@ -4940,11 +4625,7 @@ static void scenario_link_event_in_reset_window(void)
     g_dev_status = 0;
 }
 
-/* Scenario C10: a link event that arrives while gve_setup does its own
- * link update (DEVICE_RUNNING is already set, so link tasks and resets can
- * run in parallel) must not be overwritten by setup's stale status read.
- * The hook plays the other CPU: the device goes up right after setup read
- * "down", and the link task runs. */
+/* Scenario C10: a link event during gve_setup's own link update. */
 static void setup_window_hook(void)
 {
     gve a = (gve)g_life_netif->state;
@@ -4976,11 +4657,7 @@ static void scenario_setup_link_event(void)
     g_dev_status = 0;
 }
 
-/* Scenario 117 (SMP build): the end of setup arms the interrupts while it
- * still holds global_lock.  DEVICE_RUNNING is set by then, so a reset can
- * start on another CPU as soon as the lock is free and it frees what the
- * turnup reads.  Observer: the interrupt-throttle writes of the turnup see
- * the lock taken. */
+/* Scenario 117: setup arms the interrupts while holding global_lock. */
 static gve g_tu_a;
 static u32 g_tu_total, g_tu_unlocked;
 static void tu_db_hook(u64 offset, u32 val)
@@ -5010,10 +4687,7 @@ static void scenario_setup_turnup_locked(void)
           g_tu_unlocked);
 }
 
-/* Scenario 118 (SMP build): a watchdog tick that finds global_lock taken (a
- * reset or a link update) does nothing: a reset on another CPU frees the
- * rings and counters the tick reads.  Observer: the tick consumes
- * first_interrupt of the RX queue; under the lock it must not. */
+/* Scenario 118: a watchdog tick does nothing while global_lock is taken. */
 static void scenario_watchdog_skips_when_locked(void)
 {
     rprintf("scenario_watchdog_skips_when_locked\n");
@@ -5030,10 +4704,7 @@ static void scenario_watchdog_skips_when_locked(void)
           "the tick left global_lock taken");
 }
 
-/* Scenario 119 (SMP build): the queue create functions do not initialise the
- * queue locks.  A reset rebuilds the queues while a late sender or a stale
- * service pass can hold or wait on the lock; initialising a taken lock lets
- * two holders in.  Observer: the init functions leave a taken lock taken. */
+/* Scenario 119: queue creation must not re-initialise the queue locks. */
 static void scenario_queue_locks_kept(void)
 {
     rprintf("scenario_queue_locks_kept\n");
@@ -5065,13 +4736,8 @@ static void scenario_queue_locks_kept(void)
 #endif /* GVE_HARNESS_SMP */
 
 #ifndef GVE_HARNESS_SMP
-/* Scenario 66a: a send on another CPU passed gve_netif_up() just before the
- * reset (here: this CPU) cleared NETIF_FLAG_UP and destroyed the TX queues
- * (nanos lwIP has no big lock).  The hook runs the reset's teardown in that
- * window, then the send continues on the queue it picked.  The software ring
- * outlives the queue, so the send must not touch freed memory: the packet is
- * accepted into the ring, waits there while the reset runs, and is sent by
- * the first drain after the reset; nothing leaks. */
+/* Scenario 66a: a send that passed the UP check before a reset tore the queues
+ * down is kept in the software ring and sent after the reset. */
 static gve g_r5_adapter;
 static void r5_teardown_hook(void)
 {
@@ -5124,10 +4790,7 @@ static void scenario_linkoutput_vs_teardown(void)
     pbuf_free(p);
 }
 
-/* r7: a send that lands while the real reset still has ONGOING_RESET set
- * (here: at the reset's own DEVICE_STATUS read, after the queues are back
- * and NETIF_FLAG_UP is restored).  No later send happens on the queue.  The
- * packet must still leave once the reset is over. */
+/* A send while ONGOING_RESET is still set must leave after the reset. */
 static struct pbuf *g_r7_p;
 static void r7_send_hook(void)
 {
@@ -5196,9 +4859,7 @@ static void scenario_linkoutput_vs_teardown_gqi(void)
 }
 #endif
 
-/* Scenario 65: ring-size sweep — every supported descriptor-ring size
- * (64 = GVE_MIN_RING_SIZE, 256, 1024, 4096) works for TX and RX in all four
- * queue formats: a packet round-trips and the queue tears down with no leak. */
+/* Scenario 65: ring sizes 64 to 4096 in all four formats. */
 static void scenario_ring_sizes(void)
 {
     rprintf("scenario_ring_sizes\n");
@@ -5261,11 +4922,8 @@ static void scenario_ring_sizes(void)
     }
 }
 
-/* Scenario 66: allocation accounting — the TX-RDA hot path makes ZERO heap
- * allocations per packet (it maps the pbuf's physical address; it does not
- * copy or allocate).  A regression that added a per-packet alloc would be
- * caught here.  RX-RDA in contrast allocates exactly one pbuf per posted
- * buffer (the receive buffer). */
+/* Scenario 66: TX-RDA makes no allocation per packet; RX-RDA one pbuf per
+ * posted buffer. */
 static void scenario_alloc_accounting(void)
 {
     rprintf("scenario_alloc_accounting\n");
@@ -5296,9 +4954,7 @@ static void scenario_alloc_accounting(void)
         pbuf_free(pkts[i]);
 }
 
-/* Scenario 60: RX multiqueue — four RX queues each consume their own
- * completions independently (own compl_head / buffer pool) and deliver
- * packets tagged with their own per-queue napi_id. */
+/* Scenario 60: four RX queues work independently, each with its napi_id. */
 static void scenario_rx_multiqueue(void)
 {
     rprintf("scenario_rx_multiqueue\n");
@@ -5335,10 +4991,7 @@ static void scenario_rx_multiqueue(void)
     CHECK(pbufs_live == live_before, "no leak across the RX queues");
 }
 
-/* Scenario 61: RX cleaning budget — one service call retires a bounded
- * number of completions (two sweeps of GVE_CLEAN_BUDGET x GVE_RX_BUDGET
- * around the IRQ re-arm), and a second call finishes the rest, so a single
- * run cannot monopolise the runloop CPU. */
+/* Scenario 61: one RX service run is budgeted. */
 static void scenario_rx_budget(void)
 {
     rprintf("scenario_rx_budget\n");
@@ -5351,9 +5004,7 @@ static void scenario_rx_budget(void)
     for (int i = 0; i < N; i++)
         dqo_dev_rx_complete(rx, 100, true, false);
 
-    /* Defer everything the service schedules: a driver that re-queues itself
-     * must not recurse into the run that queued it, and the log then shows
-     * exactly what it asked for. */
+    /* Defer what the service schedules, to see it without recursion. */
     sched_reset();
     g_defer_bh = 1;
     g_defer_async = 1;
@@ -5363,12 +5014,8 @@ static void scenario_rx_budget(void)
     CHECK(rx->compl_head == (u32)per_call,
           "one service call bounded to %d completions (got %u)",
           per_call, rx->compl_head);
-    /* The run ended with its budget spent and completions still in the ring:
-     * the interrupt was re-armed before the last pass, so the device will not
-     * fire again for work that was already there.  The service has to queue
-     * itself, otherwise the remainder waits for unrelated traffic or the
-     * watchdog (a stall the old version of this scenario encoded by calling
-     * the service a second time by hand). */
+    /* Budget spent with completions left: no interrupt follows, so the service
+     * must queue itself. */
     CHECK(sched_log_has((thunk)&rx->service),
           "budget exhausted with %d completions left but the service did "
           "not re-schedule itself", N - (int)rx->compl_head);
@@ -5428,10 +5075,7 @@ static void scenario_tx_cleanup_budget(void)
     CHECK(pbufs_live == live_before, "no leak across the budgeted cleanup");
 }
 
-/* Scenario 63: watchdog queue rotation — with 8 queues and
- * GVE_TX_MONITORED_QUEUES=4 checked per tick, the cursor advances by 4 each
- * tick and wraps after two ticks (a full sweep), so all queues are monitored
- * over ceil(N/4) ticks without checking them all every tick. */
+/* Scenario 63: the watchdog checks GVE_TX_MONITORED_QUEUES queues per tick. */
 static void scenario_watchdog_rotation(void)
 {
     rprintf("scenario_watchdog_rotation\n");
@@ -5456,9 +5100,7 @@ static void scenario_watchdog_rotation(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 64: per-queue MSI-X layout — bring-up installs one mgmt IRQ at
- * slot 2N and one RX IRQ per queue at slots N..2N-1 (the TX notify slots
- * 0..N-1 are allocated but have no handler — TX completion is polled). */
+/* Scenario 64: management vector at slot 2N, RX at N..2N-1, none for TX. */
 static void scenario_msix_layout(void)
 {
     rprintf("scenario_msix_layout\n");
@@ -5485,12 +5127,7 @@ static void scenario_msix_layout(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 75: the GQI RX completion ring and the data ring are both indexed
- * with rx->mask (= rx_desc_cnt - 1).  A device that reports fewer data slots
- * (rx_pages_per_qpl) than ring entries (rx_queue_entries) would have the
- * driver index rx->data out of bounds, so the ring size must be clamped to
- * the slot count at describe time.  The observer is the negotiated size and
- * the mask the queue is actually built with. */
+/* Scenario 75: the GQI RX ring is clamped to the data slot count. */
 static void scenario_gqi_slot_clamp(void)
 {
     rprintf("scenario_gqi_slot_clamp\n");
@@ -5525,16 +5162,8 @@ static boolean dqo_qpl_send_one(gve a, struct pbuf **kept)
     return tx->tx_stats.cnt == 1;
 }
 
-/* Scenario 76: DQO-QPL sizing.  The TX bounce region must hold at least one
- * slot per descriptor-ring tag even when the descriptor reports
- * tx_pages_per_qpl == 0 (DQO devices carry their QPL sizing in the DQO_QPL
- * option, not in the GQI descriptor field), otherwise no packet can ever be
- * sent; and the total number of registered pages must respect
- * max_registered_pages (the device refuses registrations beyond it, and the
- * driver is expected to size its page lists to fit instead of finding out by
- * failing).  Observers: the queue's qpl_num_slots, the TX packet counter, and
- * the device model's record of the highest page total the driver ever asked
- * for (counted even when the request is refused). */
+/* Scenario 76: DQO-QPL page lists provide a slot per tag and respect
+ * max_registered_pages. */
 static void scenario_dqo_qpl_sizing(void)
 {
     rprintf("scenario_dqo_qpl_sizing\n");
@@ -5623,9 +5252,7 @@ static void scenario_dqo_qpl_sizing(void)
         gve_teardown_queues(e);
     qpl_model_reset();
 
-    /* (f) a budget that holds two minimum-size pairs but not four: with four
-     * CPUs available the driver must create two queue pairs rather than four
-     * rings too small to exist. */
+    /* (f) Room for two minimum queue pairs: create two, not four. */
     u32 min_pair = 2 * ((GVE_MIN_RING_SIZE * GVE_DQO_BUF_SIZE + PAGESIZE - 1) /
                         PAGESIZE);       /* TX + RX pages at minimum size */
     g_desc_max_reg_pages = 2 * min_pair + 10;
@@ -5643,15 +5270,7 @@ static void scenario_dqo_qpl_sizing(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 77: the number of DQO TX packets in flight is bounded by the
- * completion ring.  Every packet produces one PKT completion and, every
- * GVE_TX_MIN_RE_INTERVAL descriptors, a descriptor-report completion too, so
- * the device can have at most (complq - complq / GVE_TX_MIN_RE_INTERVAL) / 2
- * completions outstanding before the ring wraps onto unread entries (Linux
- * gve_tx_dqo.c sizes num_pending_packets this way).  The driver's only bound
- * today is descriptor-ring space, which admits more packets than that.
- * Observer: the tag pool, i.e. how many packets are in flight at the moment
- * the queue stops accepting. */
+/* Scenario 77: DQO packets in flight are bounded by the completion ring. */
 static void scenario_dqo_pending_cap(void)
 {
     rprintf("scenario_dqo_pending_cap\n");
@@ -5663,9 +5282,7 @@ static void scenario_dqo_pending_cap(void)
     struct pbuf *kept[300];
     int sent = 0;
     while (tx->running && sent < 300) {
-        /* Two descriptors per packet: 126 of them would still fit the
-         * 256-entry descriptor ring, so only the in-flight cap can stop the
-         * queue below the bound of 124. */
+        /* Two descriptors each: only the in-flight cap can stop below 124. */
         struct pbuf *p = make_pkt(64);
         kept[sent++] = p;
         gve_linkoutput_dqo(&adapter->ndev.n, p);
@@ -5694,21 +5311,8 @@ static void scenario_dqo_pending_cap(void)
     CHECK(pbufs_live == live_before, "no leak (pending cap)");
 }
 
-/* Scenario 78: an idle GQI TX queue whose completions the device has already
- * posted must not be declared stuck.
- *
- * TX completion is polled: the event counter is only read by the next
- * transmit (or a wakeup kick).  A burst that ends without a further transmit
- * leaves every descriptor completed but un-retired, with its submit stamp
- * still set — and once GVE_TX_WATCHDOG_MS has passed the watchdog counts
- * those stamps as missing completions and resets the adapter, though nothing
- * is wrong with the device.  The watchdog only kicks queues that are stopped;
- * a running queue with in-flight work needs the same kick before its stamps
- * are judged (ENA's watchdog is likewise fed by its TX-IRQ cleanup).
- *
- * Observers: wd_expired, tx->tail, and deferred cleanup scheduling.  The
- * cleanup budget is GVE_TX_CLEAN_BUDGET descriptors per run, so draining all
- * 200 takes two runs. */
+/* Scenario 78: completed but unread GQI completions on an idle queue must not
+ * count as stuck; the watchdog runs the cleanup. */
 static void scenario_tx_idle_no_false_reset_gqi(void)
 {
     rprintf("scenario_tx_idle_no_false_reset_gqi\n");
@@ -5783,16 +5387,7 @@ static void scenario_tx_idle_no_false_reset_gqi(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 79: a DQO packet whose MISS completion was recorded and whose
- * REINJECT the device has since posted, with no transmit afterwards to read
- * it, must not be reported as a MISS that was never reinjected.
- *
- * The REINJECT is only consumed by the next cleanup, which runs from a
- * transmit; on an idle queue the recorded miss_times[] stamp ages while the
- * completion sits unread in the ring.  The watchdog must defer that judgement
- * until its async cleanup runs.
- * Observers: wd_expired and tag state before and after the async cleanup.
- * The REINJECT only clears state when it is actually consumed. */
+/* Scenario 79: a posted but unread REINJECT must not count as a missed one. */
 static void scenario_tx_idle_miss_reinject_dqo(void)
 {
     rprintf("scenario_tx_idle_miss_reinject_dqo\n");
@@ -5850,14 +5445,8 @@ static void scenario_tx_idle_miss_reinject_dqo(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 81: a DQO queue stopped for lack of descriptor space must still
- * get async cleanup when the device has posted completions.  The queue is
- * stopped with a packet waiting in br and fewer than GVE_TX_RESUME_THRESH
- * descriptors free (so the generic wakeup pass does not kick it); the
- * watchdog must schedule the cleanup, must not count the posted completions
- * as missing, and the cleanup must wake the queue and submit that packet
- * without a manual drain.  Three-descriptor packets stop the 256-entry ring
- * for space before the in-flight cap (124) is reached. */
+/* Scenario 81: a DQO queue stopped for space gets a cleanup from the watchdog,
+ * which wakes it and sends the waiting packet. */
 static void scenario_watchdog_stopped_dqo(void)
 {
     rprintf("scenario_watchdog_stopped_dqo\n");
@@ -5961,21 +5550,8 @@ static void scenario_watchdog_stopped_dqo(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 80: the watchdog must not touch device resources after it has
- * triggered a reset.
- *
- * gve_trigger_reset() sets RESETTING and queues the reset, which runs on any
- * CPU's runloop and starts by freeing the event counters.  The rotated loop
- * re-checks the reset flags at the top of every iteration, but the iteration
- * that raised the trigger is followed by the loop exit (here the rotation
- * budget breaks the loop right after the trigger), not by a re-check — and
- * the wakeup pass that follows reads adapter->event_counters[] for every
- * stopped TX queue.  If the reset has already freed them, that is a NULL
- * dereference.
- *
- * Observers: g_bh_hook models the reset starting on another CPU the moment it
- * is scheduled (event_counters becomes NULL), and trap_call() turns a
- * dereference into a failed check instead of a crash. */
+/* Scenario 80: after triggering a reset the watchdog must not read what the
+ * reset frees (g_bh_hook plays the reset, trap_call() catches the fault). */
 int trap_call(void (*fn)(void *), void *arg);
 
 static gve g_m2_adapter;
@@ -6042,17 +5618,8 @@ static void scenario_watchdog_gqi_trigger_then_wakeup(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 81: a packet the drain dequeued but could not write must not lose
- * its reference when the ring cannot take it back.
- *
- * The drain dequeues a packet, finds no room in the hardware ring and
- * enqueues it again — but the software ring (br) is a shared multi-producer
- * queue: other CPUs keep calling linkoutput, so by the time the drain
- * re-queues, the slot it just freed may be gone and enqueue() returns false.
- * The return value is ignored, so the packet (and the reference linkoutput
- * took for the queue) is simply lost.
- * Observer: g_dequeue_hook refills the ring between the dequeue and the
- * re-queue, and the pbuf count shows whether the reference was released. */
+/* Scenario 81: a re-queue that finds the software ring full must drop its
+ * reference (g_dequeue_hook refills the ring). */
 void (*g_dequeue_hook)(queue q);
 static struct pbuf *g_g1_filler;
 static void g1_fill_hook(queue q)
@@ -6070,9 +5637,7 @@ static void g1_fill_hook(queue q)
 static void g1_variant(u16 opt, boolean dqo, sstring what)
 {
     int saved_tp = total_processors;
-    /* Baseline before bring_up: an RDA RX ring posts one pbuf per slot, and
-     * the teardown below frees them, so counting after bring_up would
-     * expect them to still be live. */
+    /* Count before bring_up: the RX ring holds one pbuf per slot. */
     int live_before = pbufs_live;
     gve a = bring_up(opt, 1);
     g_g1_filler = make_pkt(8);
@@ -6136,10 +5701,8 @@ static void wd_tick_deferred(gve a)
     g_defer_bh = 0;
 }
 
-/* Scenario 82: a DQO MISS that is never reinjected must be detected while
- * ordinary traffic keeps a fresh completion visible at the consumer head at
- * every watchdog tick.  Judging only when no completion is visible never
- * judges at all on a busy queue. */
+/* Scenario 82: a never-reinjected MISS is detected while fresh completions are
+ * always visible. */
 static void scenario_dqo_miss_under_traffic(void)
 {
     rprintf("scenario_dqo_miss_under_traffic\n");
@@ -6179,10 +5742,7 @@ static void scenario_dqo_miss_under_traffic(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 83: the same for a packet whose PKT completion never arrives: a
- * burst of packets older than the deadline, nothing posted for them, and one
- * fresh completion visible at every tick.  The visible completion belongs to
- * a fresh tag, so it explains none of the aged stamps. */
+/* Scenario 83: the same for a PKT completion that never arrives. */
 static void scenario_dqo_lost_completion_under_traffic(void)
 {
     rprintf("scenario_dqo_lost_completion_under_traffic\n");
@@ -6233,17 +5793,8 @@ static void scenario_dqo_lost_completion_under_traffic(void)
     total_processors = saved_tp;
 }
 
-/* Scenarios 83a-c: the watchdog's view of the TX completion ring and the RX
- * completion ring when the consumer head is not in the first lap: heads at or
- * past one ring size, and visible entries that cross the wrap (where the
- * generation bit flips).  The generation the watchdog expects must follow
- * the head's lap, and must flip at the wrap inside the scan.
- *
- * wd_tx_ring_at puts the completion ring where it stands `start` completions
- * into the queue's life: every slot behind the head holds this pass's entry
- * (this pass's generation), every slot ahead of it the previous pass's
- * (the opposite generation, carrying a tag nothing has in flight, which
- * reads as a retire if the generation is judged wrongly). */
+/* Scenarios 83a-c: watchdog generation checks past the first ring lap.
+ * wd_tx_ring_at builds the ring as `start` completions into the queue's life. */
 static void wd_tx_ring_at(gve_tx_dqo_queue tx, u32 start, u16 stale_tag)
 {
     u32 size = (u32)tx->mask + 1;
@@ -6263,10 +5814,8 @@ static void wd_tx_ring_at(gve_tx_dqo_queue tx, u32 start, u16 stale_tag)
     the_dev.tx_compl_gen = egen;
 }
 
-/* N packets aged past the deadline; the device has posted `ncompl`
- * completions starting at ring position `start`: for the i-th aged tag, or
- * all for tag `dup` when dup >= 0.  `reset` says whether the watchdog must
- * judge the queue stuck. */
+/* N aged packets and ncompl completions from position start (all for tag dup if
+ * dup >= 0); reset: whether the queue must be judged stuck. */
 static void wd_tx_wrap_variant(sstring what, u32 start, u32 ncompl, int dup,
                                boolean reset, boolean torn)
 {
@@ -6290,9 +5839,7 @@ static void wd_tx_wrap_variant(sstring what, u32 start, u32 ncompl, int dup,
     for (u32 i = 0; i < ncompl; i++)
         dqo_dev_complete_pkt(&the_dev, dup >= 0 ? (u16)dup : tags[i],
                              GVE_DQO_COMPL_TYPE_PKT);
-    /* torn pair: a cleanup on another CPU wrapped compl_head after the
-     * watchdog read expected_gen (or the reverse), so the two disagree.  The
-     * watchdog must follow the one compl_head snapshot. */
+    /* compl_head and expected_gen disagree: the watchdog follows compl_head. */
     if (torn)
         tx->expected_gen ^= 1;
     u64 wd0 = a->dev_stats.wd_expired;
@@ -6335,10 +5882,7 @@ static void scenario_dqo_wd_wrap_tx(void)
     total_processors = saved_tp;
 }
 
-/* The same aged packets with a stream of completions that all name ONE tag
- * (duplicates, as a misbehaving device or a stale replay would post): they
- * explain one packet, not as many as there are entries.  The other aged
- * packets are stuck and must be detected. */
+/* Many completions naming one tag explain only one packet. */
 static void scenario_dqo_wd_duplicate_completions(void)
 {
     rprintf("scenario_dqo_wd_duplicate_completions\n");
@@ -6350,10 +5894,7 @@ static void scenario_dqo_wd_duplicate_completions(void)
     total_processors = saved_tp;
 }
 
-/* RX: the CQ-empty guard of the no-interrupt check.  With a completion
- * visible at the head (generation of the head's lap) the queue is not empty
- * and the missed-interrupt counter runs to a reset; with every slot holding
- * the previous pass's entry it is empty and nothing happens, in any lap. */
+/* RX no-interrupt check: only a non-empty completion ring counts, in any lap. */
 static void wd_rx_variant(sstring what, u32 lap, u32 off, boolean visible,
                           boolean torn)
 {
@@ -6396,11 +5937,8 @@ static void scenario_dqo_wd_wrap_rx(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 84: a stopped GQI queue whose device completed some descriptors
- * and then stalled.  The watchdog must schedule the cleanup (a stopped queue
- * is not a running one), must judge only the descriptors past the device's
- * counter, and must therefore reset when more than the threshold are stale
- * and not when the stale count is below it, however many are completed. */
+/* Scenario 84: a stopped GQI queue: only descriptors past the device counter
+ * are judged. */
 static void gqi_stopped_variant(sstring what, u32 stale, boolean reset)
 {
     gve a = bring_up(GVE_DEV_OPT_ID_GQI_RDA, 1);
@@ -6449,12 +5987,8 @@ static void scenario_gqi_stopped_partial(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 85: the watchdog must not touch the queues after its rotated loop
- * triggered a reset on the last iteration (the loop leaves through the
- * rotation budget, not through its top-of-loop re-check).  Every queue is
- * stopped with room and an empty-ring counter set, which the passes after
- * the loop would turn into one kick per queue; the only thing scheduled may
- * be the reset itself. */
+/* Scenario 85: after a reset trigger on the last rotation iteration, nothing
+ * but the reset is scheduled. */
 static void scenario_watchdog_dqo_trigger_then_passes(void)
 {
     rprintf("scenario_watchdog_dqo_trigger_then_passes\n");
@@ -6486,9 +6020,7 @@ static void scenario_watchdog_dqo_trigger_then_passes(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 86: GQI RX budget — the same bound and the same self-queueing as
- * the DQO scenario above (two sweeps of GVE_CLEAN_BUDGET x GVE_RX_BUDGET
- * around the interrupt ack), for the GQI service. */
+/* Scenario 86: RX budget and self-queueing for GQI. */
 static void scenario_rx_budget_gqi(void)
 {
     rprintf("scenario_rx_budget_gqi\n");
@@ -6536,11 +6068,7 @@ static void scenario_rx_budget_gqi(void)
     sched_reset();
 }
 
-/* Scenario 87: the device descriptor page is handed to the device zeroed.
- * The device fills only as much as it supports; the option walk must not
- * read what the heap held before.  The page is poisoned with a stream of
- * DQO-RDA options and the device claims three options it never wrote with a
- * length covering the whole page, so an unzeroed page reads as DQO-RDA. */
+/* Scenario 87: the descriptor page is zeroed before the device fills it. */
 static void scenario_describe_zeroed(void)
 {
     rprintf("scenario_describe_zeroed\n");
@@ -6568,10 +6096,7 @@ static void scenario_describe_zeroed(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 88: gve_adminq_release.  A device whose ADMINQ_PFN never reads
- * back 0 after the write of 0 keeps its page: the page is not freed, the
- * wait is bounded (500 polls of 20 ms) and the adapter is marked dead.  A
- * device that lets go after a few polls gets the page freed exactly once. */
+/* Scenario 88: release waits 500 x 20 ms; a page never released is kept. */
 static void scenario_adminq_release_stuck(void)
 {
     rprintf("scenario_adminq_release_stuck\n");
@@ -6630,10 +6155,8 @@ static void scenario_adminq_release_delayed(void)
           a->adminq, (int)a->adminq_running);
 }
 
-/* ---- Reset and the admin queue (R7): the reset follows ENA and Linux and
- * does not reuse admin queue state: tear down with the old queue, release
- * it (PFN 0, wait for read-back 0, free), register a fresh page, then
- * configure again. */
+/* ---- Reset and admin queue: tear down, release (PFN 0, read back 0), register
+ * a fresh page, configure again. */
 static int ev_first(int type, boolean nonzero, int from)
 {
     for (int i = from < 0 ? 0 : from; i < g_nev; i++)
@@ -6740,9 +6263,7 @@ static void scenario_reset_adminq_fresh(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 90: the device never lets go of the old admin queue during a
- * reset: the page is kept, the adapter is dead, and no admin command is
- * issued after the stuck release. */
+/* Scenario 90: a stuck release during reset: no further admin command. */
 static void scenario_reset_adminq_release_stuck(void)
 {
     rprintf("scenario_reset_adminq_release_stuck\n");
@@ -6776,10 +6297,7 @@ static void scenario_reset_adminq_release_stuck(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 95: a reset that finds the adapter dead (an earlier reset failed
- * and left RESETTING and ONGOING_RESET set, with the admin queue leaked or
- * released) must not issue a command, register a page, free memory or touch
- * the queues. */
+/* Scenario 95: a reset on a dead adapter touches nothing. */
 static void scenario_reset_on_dead_adapter(void)
 {
     rprintf("scenario_reset_on_dead_adapter\n");
@@ -6806,10 +6324,7 @@ static void scenario_reset_on_dead_adapter(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 91: failures after the release: the adapter is dead, the new
- * admin queue is released again and freed exactly once (or leaked when the
- * device does not acknowledge), the old one is freed exactly once, and no
- * page is freed twice. */
+/* Scenario 91: failures after the release free each admin queue page once. */
 static void scenario_reset_adminq_failures(void)
 {
     rprintf("scenario_reset_adminq_failures\n");
@@ -6910,13 +6425,8 @@ static gve bring_up_rec(u16 opt, int ncpu)
     return a;
 }
 
-/* After a reset in which a stall was logged: every block the driver held
- * when the device stalled (allocated, not yet freed) belongs to a device that
- * may still use it.  It must not be freed before the PFN-0 write is
- * acknowledged; once acknowledged it is freed exactly once, with its
- * original size, after the acknowledgement; if the device never lets go it is
- * never freed.  Blocks freed before the stall (command buffers whose command
- * finished) are not constrained.  No block is ever freed twice. */
+/* After a stall: blocks held by the driver are freed only after the PFN-0
+ * acknowledgement, exactly once, or never if it does not come. */
 static void check_deferred_blocks(gve a, int fmt, u32 op, int stuck)
 {
     boolean acked = !stuck;
@@ -6978,11 +6488,7 @@ static const u16 g_reset_formats[] = {
     0, GVE_DEV_OPT_ID_GQI_RDA, GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_DQO_QPL
 };
 
-/* Scenario 92: an admin command times out during the reset teardown: the
- * device may still use the rings, page lists and counters, and scribbles
- * over them until the PFN-0 write is acknowledged.  Nothing may be freed
- * before the acknowledgement, everything is freed exactly once after it
- * (a stuck release leaks it), for every queue format. */
+/* Scenario 92: admin timeout during reset teardown, all formats. */
 static void scenario_reset_destroy_timeout(void)
 {
     rprintf("scenario_reset_destroy_timeout\n");
@@ -7008,12 +6514,7 @@ static void scenario_reset_destroy_timeout(void)
     total_processors = saved_tp;
 }
 
-/* The interrupt doorbell count sent to the device is the number of notify
- * blocks (2 per queue pair), not counting the management block.  The fake
- * device rejects a count above its vectors minus one.  Cases: msix = 2*nq+1
- * as on GCP gVNIC (5 vectors for 2 pairs), and nq below what the vectors
- * allow (5 vectors, one CPU: 2 doorbells, not 4), for DQO and GQI-QPL.  The
- * count is checked at setup and after a reset. */
+/* num_irq_dbs is the number of notify blocks, at setup and after a reset. */
 static void scenario_cfg_irq_db_count(void)
 {
     rprintf("scenario_cfg_irq_db_count\n");
@@ -7059,10 +6560,7 @@ static void scenario_cfg_irq_db_count(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 92b: an admin command times out while the reset rebuilds the
- * queues: what the device was given since the new registration is kept until
- * the second release of the admin queue, for every format and for each of the
- * commands (ptype map: DQO only). */
+/* Scenario 92b: admin timeout during the rebuild, all formats and commands. */
 static void scenario_reset_rebuild_timeout(void)
 {
     rprintf("scenario_reset_rebuild_timeout\n");
@@ -7112,9 +6610,7 @@ static void scenario_reset_rebuild_timeout(void)
     total_processors = saved_tp;
 }
 
-/* Bring an adapter up through probe and setup with the recording heap, the
- * event log and the device scribbling on, with the given RSS-capable option
- * set (bring_up_opts). */
+/* Probe and setup with the recording heap, event log and scribbling device. */
 static gve bring_up_opts_rec(const u16 *opts, int n, int ncpu)
 {
     g_rec_nofree = true;
@@ -7130,10 +6626,7 @@ static gve bring_up_opts_rec(const u16 *opts, int n, int ncpu)
     return a;
 }
 
-/* Scenario 96: CONFIGURE_RSS times out while a reset rebuilds the queues
- * (best-effort at init, but a timeout leaves the admin queue dead): the
- * reset fails, the key page and the queues stay with the device until the
- * second release of the admin queue, and the adapter is not reported up. */
+/* Scenario 96: RSS timeout during reset fails the reset. */
 static void scenario_reset_rss_timeout(void)
 {
     rprintf("scenario_reset_rss_timeout\n");
@@ -7163,12 +6656,8 @@ static void scenario_reset_rss_timeout(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 97: packets the device may still use are not freed when the
- * destroy command timed out and the device never lets go: posted RX buffers
- * (DQO-RDA) and TX packets in flight (GQI-RDA, DQO-RDA).  A healthy reset
- * does free the driver's reference (the control). */
-/* the number of pbuf_free calls on p in the event log, and the index of the
- * first one (-1 if none) */
+/* Scenario 97: packets the device may still use are not freed after a timed-out
+ * destroy.  Returns the pbuf_free count for p and the first event index. */
 static int ev_pbuf_frees(struct pbuf *p, int *first)
 {
     int n = 0;
@@ -7293,10 +6782,7 @@ static void cfheap_dealloc(struct heap *h, u64 a, bytes b)
 }
 static struct heap g_cfheap;
 
-/* Scenario 101: gve_dma_defer_pbufs when the array or the node cannot be
- * allocated: the pbufs are leaked (not freed, even after an acknowledged
- * release) and the array is given back when the node fails; the control
- * defers them and the release frees them once. */
+/* Scenario 101: pbuf deferral allocation failures leak, and free the array. */
 static void scenario_defer_pbufs_alloc_fail(void)
 {
     rprintf("scenario_defer_pbufs_alloc_fail\n");
@@ -7333,10 +6819,7 @@ static void scenario_defer_pbufs_alloc_fail(void)
     }
 }
 
-/* Scenario 100: the admin command wait budget is about 10 s: a command the
- * device answers after more than the old 0.3 s (64 polls) but within the
- * budget succeeds; one answered later than the budget times out after
- * exactly GVE_ADMINQ_MAX_POLLS delays. */
+/* Scenario 100: the admin command wait budget is about 10 s. */
 static void scenario_adminq_wait_budget(void)
 {
     rprintf("scenario_adminq_wait_budget\n");
@@ -7358,10 +6841,7 @@ static void scenario_adminq_wait_budget(void)
     CHECK(used == 2000, "the wait is 2000 polls (%d delays)", used);
 }
 
-/* Scenario 98: a command times out during the first bring-up (gve_setup):
- * the memory the device was given is kept until the admin queue is released,
- * which a failed setup now does; everything is freed once after the
- * acknowledgement, or never if the device does not let go. */
+/* Scenario 98: admin timeout during gve_setup. */
 static void scenario_setup_timeout(void)
 {
     rprintf("scenario_setup_timeout\n");
@@ -7408,9 +6888,7 @@ static void scenario_setup_timeout(void)
 }
 
 
-/* Scenario 99: a command times out during probe (gve_init): the descriptor
- * or driver_info page the device was given is freed only after the PFN-0
- * read-back, and never when the device does not let go. */
+/* Scenario 99: admin timeout during probe. */
 static void scenario_probe_timeout(void)
 {
     rprintf("scenario_probe_timeout\n");
@@ -7450,9 +6928,8 @@ static void scenario_probe_timeout(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 93: a reset request the device raises while the reset runs is not
- * lost: the status is read again once RESETTING is clear and another reset
- * runs.  A device that keeps the bit set gets a bounded number of resets. */
+/* Scenario 93: a reset requested during a reset runs after it, a bounded number
+ * of times. */
 static void reset_hook_clear(void)
 {
     g_dev_status &= ~GVE_DEVICE_STATUS_RESET;
@@ -7461,9 +6938,8 @@ static void reset_hook_raise(void)
 {
     /* the link status read of the reset has been taken: a request arrives */
     g_dev_status |= GVE_DEVICE_STATUS_RESET;
-    g_status_read_hook = reset_hook_clear;   /* the device drops the bit
-                                               * after the next status read
-                                               * (the recheck) returned it */
+    /* the device drops the bit after the next status read (the recheck) returned it */
+    g_status_read_hook = reset_hook_clear;
 }
 static void scenario_reset_status_recheck(void)
 {
@@ -7552,10 +7028,7 @@ static const s32 g_refusals[] = {
 #define N_REFUSALS ((unsigned)(sizeof(g_refusals) / sizeof(g_refusals[0])))
 #define N_FORMATS  ((unsigned)(sizeof(g_reset_formats) / sizeof(g_reset_formats[0])))
 
-/* Scenario 102: every heap the harness uses for device memory serves no
- * single request above 2 MiB, like the contiguous heap of the real kernel
- * (measured on GCP).  The mutation N55 (one 4 MiB block again) relies on it:
- * if the model accepted the request, that mutant would not fail. */
+/* Scenario 102: the model heaps refuse more than 2 MiB (mutant N55 needs it). */
 static void scenario_contig_heap_limit(void)
 {
     rprintf("scenario_contig_heap_limit\n");
@@ -7582,11 +7055,7 @@ static void scenario_contig_heap_limit(void)
     CHECK(g_contig_live == live, "the 2 MiB block was given back");
 }
 
-/* Scenario 103: a setup command that TIMED OUT is not a status error.  The
- * wait clears adminq_running; gve_setup_cmd must then not record the command
- * as refused (setup_dev_err), which would turn a dead admin queue into the
- * "device refused it" message.  Observer: setup_dev_err, which the driver
- * keeps for the caller of gve_setup_queues. */
+/* Scenario 103: a timed-out setup command does not set setup_dev_err. */
 static void scenario_setup_cmd_timeout(void)
 {
     rprintf("scenario_setup_cmd_timeout\n");
@@ -7617,13 +7086,8 @@ static void scenario_setup_cmd_timeout(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 112: teardown order.  The real device (GCE n4 and c3, DQO-QPL)
- * refuses UNREGISTER_PAGE_LIST of page list 0 while any queue exists, and
- * then DECONFIGURE_DEVICE_RESOURCES while a list is registered (the device
- * model enforces both).  Every format, 2 and 4 queue pairs: a reset and a
- * failed setup (the last RX queue refused) must destroy every queue first,
- * then unregister the page lists, and every UNREGISTER_PAGE_LIST and
- * DECONFIGURE_DEVICE_RESOURCES must pass. */
+/* Scenario 112: all queues are destroyed before page lists are unregistered, in
+ * reset and failed setup, every format. */
 static int opseq_last(u32 a, u32 b)
 {
     int last = -1;
@@ -7739,10 +7203,8 @@ static void scenario_teardown_order(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 113: CONFIGURE_RSS refused by c4 (INVALID_ARGUMENT for a table
- * naming more than two queues).  The driver retries once with the key only
- * (lut size 0).  Not after a timeout.  With 2 queues the table is accepted
- * and one command is sent. */
+/* Scenario 113: RSS table refused (c4): one retry with the key only, not after
+ * a timeout. */
 static gve rss_adapter(u32 nq)
 {
     gve adapter = make_adapter_common();
@@ -7863,10 +7325,7 @@ static void scenario_rss_c4_fallback(void)
     g_dev_rss_c4 = false;
 }
 
-/* Scenario 114: a late link task after a failed setup.  The management
- * interrupt is live during setup, so a link task can run after the setup
- * failed and took the netif down for good.  It must change nothing: marking
- * the link up would let a send reach the rings the failed setup freed. */
+/* Scenario 114: a late link task after a failed setup changes nothing. */
 static void scenario_failed_setup_link_task(void)
 {
     rprintf("scenario_failed_setup_link_task\n");
@@ -7892,13 +7351,7 @@ static void scenario_failed_setup_link_task(void)
     }
 }
 
-/* Scenario 115: a page list the device refuses to unregister (a status on a
- * live admin queue) is still registered, so the device may still use its
- * pages: they are leaked, never freed.  Reset teardown and the rollback of a
- * failed setup (the page lists of the destroyed queues and the one of the
- * queue whose create failed), GQI-QPL and DQO-QPL, 2 queue pairs.  The
- * leaked blocks are the page lists: DQO-QPL has one per queue and
- * direction. */
+/* Scenario 115: page lists the device refuses to unregister are leaked. */
 static void scenario_unregister_refused_leak(void)
 {
     rprintf("scenario_unregister_refused_leak\n");
@@ -7956,10 +7409,7 @@ static void scenario_unregister_refused_leak(void)
     }
 }
 
-/* Scenario 116: GQI-QPL with a small max_registered_pages.  The queue count
- * and the ring sizes follow the budget, as for DQO-QPL: the device is never
- * asked for more pages than it allows (a REGISTER_PAGE_LIST refused for the
- * budget is a status error, which setup does not retry). */
+/* Scenario 116: GQI-QPL queue count and rings follow max_registered_pages. */
 static void scenario_gqi_qpl_budget(void)
 {
     rprintf("scenario_gqi_qpl_budget\n");
@@ -7988,16 +7438,8 @@ static void scenario_gqi_qpl_budget(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 108 (N108): GQI RX interrupt taken in the reset rebuild, after the
- * queue exists and before NETIF_FLAG_UP is set.  The service returns at once
- * (netif down), reads nothing and acknowledges nothing; the device raises no
- * further interrupt for the queue until it is acknowledged, so the
- * completion would wait for the watchdog's reset 5 s later.  Observed on
- * n2d-standard-4 (GQI-QPL): "no interrupt after 3 watchdog ticks" 5 s after a
- * forced reset.  The fake device posts the completion and raises the
- * interrupt when the driver rings the RX doorbell of the new queue (the
- * buffers are posted), and raises none again until the interrupt is
- * acknowledged.  The turnup at the end of the reset must run the service. */
+/* Scenario 108 (N108): a GQI RX interrupt before NETIF_FLAG_UP during a reset
+ * is not acked; turnup must run the service. */
 static gve g_wi_a;
 static int g_wi_state;           /* 0 off, 1 waiting for the RX doorbell, 2 done */
 static boolean g_wi_armed;       /* the device may raise an interrupt */
@@ -8058,9 +7500,7 @@ static void scenario_gqi_irq_before_netif_up(void)
           "the interrupt of queue 0 was never acknowledged: the device "
           "raises no further interrupt for it");
 
-    /* The watchdog counts a completion waiting without an interrupt and
-     * schedules a reset after GVE_MAX_NO_INTERRUPT_ITERATIONS ticks (the
-     * first tick only consumes first_interrupt). */
+    /* The first tick only consumes first_interrupt. */
     sched_reset();
     g_defer_bh = 1;
     for (int t = 0; t < GVE_MAX_NO_INTERRUPT_ITERATIONS + 3; t++) {
@@ -8078,13 +7518,8 @@ static void scenario_gqi_irq_before_netif_up(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 109 (N109): DQO-RDA RX queue whose device ring has run empty while
- * every pbuf allocation fails.  One service run reads the completions and
- * calls the fill before and after the interrupt re-arm; both post nothing, so
- * empty_rx_queue ends at 2.  The device holds no buffer, sends no completion
- * and raises no interrupt, so only the watchdog can restart the refill: its
- * kick must fire at that count.  A healthy queue (ring refilled, a fill that
- * finds the ring full) must not count and must not be kicked. */
+/* Scenario 109 (N109): DQO RX ring empty with allocations failing: the watchdog
+ * kick must restart the refill, and a healthy queue is not kicked. */
 static void dqo_rx_drain_device(gve_rx_dqo_queue rx)
 {
     rx_buf_cursor[rx->idx] = rx_compl_cursor[rx->idx] = 0;
@@ -8109,10 +7544,8 @@ static void scenario_dqo_rx_alloc_fail_stall(void)
     u32 head0 = rx->buf_head;
     u64 partial0 = rx->rx_stats.refil_partial;
     pbuf_alloc_fail_after = 0;               /* every allocation fails */
-    /* A run with more than GVE_RX_BUDGET completions fills once per budget
-     * slice and would push the count past 2 by itself.  Drain the ring in
-     * runs of fewer completions each; the last run, which takes the ring to
-     * empty, starts from a clear count: one slice, two passes, two fills. */
+    /* Fewer than GVE_RX_BUDGET completions per run, so the last run starts from a
+     * clear count. */
     for (u32 left = posted0; left > 0; ) {
         u32 n = left < GVE_RX_BUDGET - 1 ? left : GVE_RX_BUDGET - 1;
         for (u32 i = 0; i < n; i++)
@@ -8175,10 +7608,7 @@ static void scenario_dqo_rx_alloc_fail_stall(void)
     total_processors = saved_tp;
 }
 
-/* The device consumes every posted buffer of a DQO-RDA queue and the
- * service runs, in slices of fewer than GVE_RX_BUDGET completions, with every
- * allocation failing (pbuf_alloc_fail_after stays 0 on return).  Nothing sets
- * the count by hand: it is what the real runs leave.  Returns the number of
+/* Consume every posted buffer with allocations failing; returns the number of
  * completions delivered. */
 static u32 dqo_rx_drain_alloc_failing(gve_rx_dqo_queue rx)
 {
@@ -8195,12 +7625,8 @@ static u32 dqo_rx_drain_alloc_failing(gve_rx_dqo_queue rx)
     return posted;
 }
 
-/* Scenario 110 (N109): the steady state of a queue whose refill keeps
- * failing.  The drain above leaves the count at whatever the service runs
- * counted (2 per run).  The watchdog kick that follows is itself a service
- * run: with allocations still failing it posts nothing and leaves the count at
- * exactly 2.  With the kick at a count above 2 that state is never kicked
- * again and the queue stays empty until a reset. */
+/* Scenario 110 (N109): each kick that posts nothing leaves the count at 2, and
+ * must be followed by another. */
 static void scenario_dqo_rx_stall_steady(void)
 {
     rprintf("scenario_dqo_rx_stall_steady\n");
@@ -8243,10 +7669,8 @@ static void scenario_dqo_rx_stall_steady(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 111 (N109): allocations keep failing over several watchdog ticks.
- * Each tick must queue exactly one service run per queue (each run makes two
- * allocation attempts), none may reset the adapter, and the first tick after
- * allocation works again must refill the queue and stop the kicks. */
+/* Scenario 111 (N109): one kick per queue per tick, no reset, recovery once
+ * allocation works. */
 static void scenario_dqo_rx_stall_sustained(void)
 {
     rprintf("scenario_dqo_rx_stall_sustained\n");
@@ -8301,12 +7725,8 @@ static void scenario_dqo_rx_stall_sustained(void)
     total_processors = saved_tp;
 }
 
-/* PROBE (not a test, never fails): can a GQI ring stall the way the DQO ring
- * did?  gve_rx_fill counts an empty fill only while head != tail, so a ring
- * that drains completely and cannot be refilled would never be counted and
- * the watchdog would never kick it.  The probe lets the device consume every
- * posted buffer, runs the real service and the real watchdog, and prints what
- * is left.  It asserts nothing: a stall prints PROBE-RESULT STALL. */
+/* PROBE, asserts nothing: prints whether a GQI ring drained while allocations
+ * fail can stall. */
 static void probe_gqi_full_drain(u16 opt, int fmt)
 {
     gve a = bring_up(opt, 1);
@@ -8358,13 +7778,8 @@ static int ev_first_free(void *p)
     return -1;
 }
 
-/* Scenario 104: the device refuses a command of the reset teardown with a
- * status (FAILED_PRECONDITION on UNREGISTER_PAGE_LIST and on
- * DECONFIGURE_DEVICE_RESOURCES is what real hardware answered for DQO-QPL, and
- * the reset still completed).  A refusal is an answer, not a timeout: the
- * teardown goes on with the next command, the blocks are freed at once (not
- * deferred), the reset completes, nothing leaks, the admin queue works and
- * the rings keep their size.  Two queue pairs, every format. */
+/* Scenario 104: teardown commands refused during a reset are not timeouts: the
+ * reset completes and nothing leaks. */
 static void scenario_reset_refused_teardown(void)
 {
     rprintf("scenario_reset_refused_teardown\n");
@@ -8459,9 +7874,7 @@ static void scenario_reset_refused_teardown(void)
     total_processors = saved_tp;
 }
 
-/* Probe up to a refusal of the command op with the given status and a
- * PFN read-back that holds the old value for `hold` reads.  Returns whether
- * the probe succeeded; *leak is the number of contiguous blocks it left. */
+/* Probe with op refused; returns success and counts leaked blocks. */
 static boolean probe_refused(u32 op, s32 status, int hold, u64 *leak)
 {
     g_desc_nopts = 1; g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
@@ -8483,11 +7896,7 @@ static boolean probe_refused(u32 op, s32 status, int hold, u64 *leak)
     return pr;
 }
 
-/* Scenario 105: refusals before the queues exist.  DESCRIBE_DEVICE refused:
- * the probe fails cleanly (admin queue released, nothing left).
- * VERIFY_DRIVER_COMPATIBILITY refused: best effort, the probe and a reset go
- * on.  CONFIGURE_DEVICE_RESOURCES refused: the setup and the reset each fail
- * cleanly, once (no retry), and give the admin queue back. */
+/* Scenario 105: refusals before the queues exist. */
 static void scenario_refused_probe_configure(void)
 {
     rprintf("scenario_refused_probe_configure\n");
@@ -8575,9 +7984,7 @@ static void scenario_refused_probe_configure(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 106: a refusal after a page list was registered: the list is
- * unregistered again (the device keeps no page of a queue that does not
- * exist), one attempt, the rings keep their size, nothing leaks. */
+/* Scenario 106: a refusal after a page list was registered unregisters it. */
 static void scenario_setup_refused_after_register(void)
 {
     rprintf("scenario_setup_refused_after_register\n");
@@ -8627,11 +8034,7 @@ static void scenario_setup_refused_after_register(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 107: the admin queue release is not instant on real hardware: the
- * PFN register kept its value for 7 polls (about 120 ms) before it read 0.
- * The wait of 500 polls of 20 ms must cover it everywhere the driver releases:
- * a reset (every format), the failed probe (gve_init), the failed setup
- * (gve_setup).  A device that never lets go gets the whole wait (10 s). */
+/* Scenario 107: a slow release is waited for on every release path. */
 static void scenario_adminq_release_slow(void)
 {
     rprintf("scenario_adminq_release_slow\n");
@@ -8772,13 +8175,8 @@ static void matrix_traffic(gve a, sstring what, int round)
     }
 }
 
-/* Scenario 108: every queue format with 1, 2 and 4 queue pairs, with the
- * MSI-X vectors of a GCP VM (2*nq + 1: 3, 5, 9): setup, traffic in both
- * directions on every pair, a forced reset, traffic again, then the whole
- * teardown with nothing left behind (contiguous blocks, pbufs).  The device
- * is asked for exactly 2*nq interrupt doorbells, at setup and after the
- * reset.  Last, DQO-QPL with 2048-entry rings: its page lists are single
- * blocks, so on the 2 MiB contiguous heap the rings are halved to 1024. */
+/* Scenario 108: all formats with 1, 2 and 4 queue pairs: setup, traffic,
+ * reset, traffic, teardown with nothing left. */
 static void scenario_format_queue_matrix(void)
 {
     rprintf("scenario_format_queue_matrix\n");
@@ -8830,9 +8228,7 @@ static void scenario_format_queue_matrix(void)
         }
     }
 
-    /* DQO-QPL, 2048 entries: one 4 MiB block per page list does not exist on
-     * a contiguous heap that serves 2 MiB at most, so the setup halves the
-     * rings (the GQI RX list is chunked, the DQO lists are not). */
+    /* 2048-entry DQO-QPL page lists exceed 2 MiB: the rings are halved. */
     g_desc_tx_entries = g_desc_rx_entries = 2048;
     g_contig_rejects = 0;
     gve big = bring_up_msix(GVE_DEV_OPT_ID_DQO_QPL, 1, 3);
@@ -8848,15 +8244,7 @@ static void scenario_format_queue_matrix(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 109: a timed-out destroy with packets outstanding, two queue pairs,
- * every format.  Packets in flight on both TX queues and (DQO-RDA) the posted
- * RX buffers belong to the device until the admin queue is released: not
- * freed when the device never lets go, freed exactly once after the
- * acknowledgement, freed before the release by a healthy reset.  The GQI RX
- * queue has no pbuf to defer (its pbufs are pool entries over the page list,
- * whose chunks go through the same deferral list: see
- * scenario_reset_destroy_timeout).  Every deferred block of every ring is
- * checked as in that scenario. */
+/* Scenario 109: timed-out destroy with packets outstanding, every format. */
 static void scenario_reset_pbufs_formats(void)
 {
     rprintf("scenario_reset_pbufs_formats\n");
@@ -8952,11 +8340,7 @@ static void scenario_reset_pbufs_formats(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 110: DEVICE_STATUS carries bits the driver does not know (0x4 was
- * read on real hardware at runtime).  They are ignored everywhere the status
- * is read: the management interrupt (no reset, no link change), the link
- * task, the status read at the end of a reset (no chained reset), setup (no
- * reset).  The known bits keep working next to them. */
+/* Scenario 110: unknown DEVICE_STATUS bits (0x4 seen on hardware) are ignored. */
 static int pfn_zero_writes(void)
 {
     int n = 0;
@@ -9041,9 +8425,7 @@ static boolean same_scenario(const char *a, const char *b)
 
 int main(int argc, char **argv)
 {
-    /* The one list of scenarios: a full run executes all of them in order,
-     * and "gve_harness <name>" runs exactly one (the mutation check relies on
-     * that to ask whether a named scenario catches a given bug). */
+    /* All scenarios; "gve_harness <name>" runs one (used by mutate-check.sh). */
 #define S(f) { #f, f }
     static const struct {
         const char *name;

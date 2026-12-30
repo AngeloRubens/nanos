@@ -1,43 +1,12 @@
-/* gve_dqo.c — gVNIC DQO (Andromeda 2.x) TX and RX hot path
- *
- * DQO differences vs GQI:
- *   - All descriptors are little-endian (no htobe conversions).
- *     TX packet desc: 16 B; TX completion: 8 B; RX buffer: 32 B; RX compl: 32 B.
- *   - Doorbells are little-endian too, and carry masked ring indices: the
- *     official driver writes them with iowrite32 (GQI uses iowrite32be with
- *     free-running counters).  The IRQ doorbell takes an ITR control word
- *     (GVE_DQO_ITR_*), not the GQI ACK/EVENT bits.
- *   - TX has a separate completion ring; driver polls generation bits
- *     rather than reading the event counter.
- *   - RX uses a buffer ring (driver posts) + completion ring (device fills).
- *   - DQO-RDA: buffers addressed directly by physical address.
- *     DQO-QPL: buffers come from a registered queue page list (the device
- *     requires registered pages on IOMMU-restricted VMs); the descriptors
- *     still carry physical addresses, so the payload is bounce-copied to/from
- *     the QPL.  Selected per adapter->dqo_qpl.
- *   - Multi-buffer packets are reassembled with pbuf_cat up to the
- *     end_of_packet completion (same as the GQI path).
- *   - Checksums are computed in software by lwIP (no HW offload), same
- *     model as the ENA driver.
- *
- * Nanos-specific simplifications:
- *   - Identity-mapped address space: physical_from_virtual() is trivial.
- *   - No scatter-gather within a segment: each pbuf segment is physically
- *     contiguous and maps to one descriptor.
- *   - Single-process unikernel: no per-CPU queue affinity complexity.
+/*
+ * gVNIC DQO TX and RX paths.  Descriptors and doorbells are little-endian,
+ * doorbells carry masked ring indices and completions are found by their
+ * generation bit.  DQO-QPL bounce-copies payloads through registered pages.
  */
 
 #include "gve_priv.h"
 
-/* ------------------------------------------------------------------ */
-/* DQO TX path                                                          */
-/* ------------------------------------------------------------------ */
-
-/*
- * gve_tx_dqo_retire — retire one packet identified by its completion tag:
- * release descriptor-ring space (count-based), QPL bounce slots, the
- * pending pbuf, and finally return the tag to the free pool.
- */
+/* Release what a packet holds and return its tag to the free pool. */
 static void gve_tx_dqo_retire(gve_tx_dqo_queue tx, u16_t tag)
 {
     tx->desc_tail += tx->seg_counts[tag];
@@ -56,21 +25,12 @@ static void gve_tx_dqo_retire(gve_tx_dqo_queue tx, u16_t tag)
         pbuf_free(tx->pending[tag]);
         tx->pending[tag] = NULL;
     }
-    /* Clear any pending-miss state: a tag that retires (PKT or REINJECT)
-     * must not leave a ghost miss behind for the watchdog to time out. */
+    /* No ghost miss for the watchdog. */
     tx->miss_times[tag] = 0;
     tx->free_tags[tx->tags_ntc & tx->mask] = tag;
     tx->tags_ntc++;
 }
 
-/*
- * gve_tx_dqo_cleanup — retire DQO TX completions by polling the
- * generation bit in the completion ring.
- *
- * When a completion is valid (generation matches expected_gen), the
- * compl_tag identifies the tag-pool entry whose packet can be retired.
- * After consuming all entries in one ring pass the expected_gen flips.
- */
 static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
 {
     int budget = GVE_TX_CLEAN_BUDGET;
@@ -78,24 +38,20 @@ static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
         u32 slot = tx->compl_head & tx->mask;
         struct gve_tx_compl_desc_dqo *c = &tx->compl[slot];
 
-        /* id_type_gen (bytes 0-1): id[10:0] | type[13:11] | reserved[14] | gen[15]. */
         u16_t itg = c->id_type_gen;
         u8    gen = !!(itg & GVE_DQO_COMPL_GEN_BIT);  /* bit 15 */
         if (gen != tx->expected_gen)
             break;
 
-        /* Do not read the rest of the completion until the generation bit
-         * has been validated (same ordering as ENA ena_eth_com.c dma_rmb
-         * after the phase check, and Google gve_tx_dqo.c). */
+        /* Read the rest of the completion only after the generation bit. */
         read_barrier();
 
         u8 type = (u8)((itg >> GVE_DQO_COMPL_TYPE_SHIFT) & 0x7);  /* bits[13:11] */
         if (type == GVE_DQO_COMPL_TYPE_PKT) {
-            /* Alternate-miss encoding: type=PKT but bit 15 of completion_tag set. */
+            /* A miss reported as a PKT completion. */
             if (c->completion_tag & GVE_DQO_ALT_MISS_COMPL_BIT) {
                 u16_t tag = c->completion_tag & tx->mask;
-                /* Record a miss only for an in-flight tag (the official
-                 * driver validates the pending-packet state likewise). */
+                /* Record a miss only for an in-flight tag. */
                 if (!tx->seg_counts[tag])
                     tx->tx_stats.bad_compl_tag++;
                 else if (!tx->miss_times[tag])
@@ -103,10 +59,8 @@ static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
             } else {
                 u16_t tag = c->completion_tag & tx->mask;
                 if (!tx->seg_counts[tag]) {
-                    /* Stale or duplicate completion: count and move on, as
-                     * the official driver does.  If a real packet's
-                     * completion was lost, its per-tag watchdog timeout
-                     * reclaims the queue via reset. */
+                    /* Stale or duplicate: a really lost completion is caught
+                     * by the watchdog. */
                     msg_err("GVE: DQO TX invalid completion tag %u", tag);
                     tx->tx_stats.bad_compl_tag++;
                 } else {
@@ -122,8 +76,6 @@ static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
         } else if (type == GVE_DQO_COMPL_TYPE_REINJECT) {
             u16_t tag = c->completion_tag & tx->mask;
             if (!tx->seg_counts[tag]) {
-                /* As above: count and move on; the watchdog is the
-                 * backstop for a genuinely lost completion. */
                 msg_err("GVE: DQO TX invalid reinject tag %u", tag);
                 tx->tx_stats.bad_compl_tag++;
             } else {
@@ -131,27 +83,18 @@ static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
             }
         }
 
-        /* Release: the retire above cleared the tag's stamp and miss time
-         * with plain stores, and the lock-free watchdog reads compl_head
-         * first and the stamps after.  Without the ordering a weakly
-         * ordered CPU can show the watchdog the new head with the old stamp
-         * (the tag then looks lost although it was retired). */
+        /* Release: the lock-free watchdog reads compl_head before the stamps
+         * that the retire above cleared. */
         u32 next_head = tx->compl_head + 1;
         __atomic_store_n(&tx->compl_head, next_head, __ATOMIC_RELEASE);
-        /* Flip expected_gen each time compl_head wraps around the ring. */
         if (!(next_head & tx->mask))
             tx->expected_gen ^= 1;
     }
 }
 
 /*
- * gve_tx_write_dqo — post one pbuf chain as DQO TX descriptors.
- * Must be called with tx->ring_mtx held.
- * p->ref has already been bumped by the br-enqueue caller; in RDA mode that
- * ref transfers to pending[tag] (tag from the free_tags pool).
- * Returns true on success (including the drop of an unpostable packet);
- * false when descriptor space, completion tags, or QPL bounce slots are
- * exhausted (caller re-queues).
+ * Post one pbuf chain.  Called with ring_mtx held and with a reference on p,
+ * which this function consumes unless it returns false (no room: re-queue).
  */
 static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
 {
@@ -164,37 +107,26 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
             oversize = true;
     }
 
-    /* The device caps a packet at GVE_TX_MAX_DATA_DESCS data descriptors.  In
-     * QPL mode each segment must also fit one GVE_DQO_BUF_SIZE bounce slot (so
-     * a buffer never crosses a registered QPL page).  lwIP virtually never
-     * produces such chains/segments for non-TSO traffic; drop rather than
-     * wedge the queue (returning false would re-enqueue it forever). */
+    /* Unpostable (too many descriptors, or too long for a bounce slot): drop,
+     * as re-queueing it would wedge the queue. */
     if (seg_count > GVE_TX_MAX_DATA_DESCS || (qpl && oversize)) {
         pbuf_free(p);
         return true;   /* consumed (dropped) */
     }
 
-    /* Every packet is one general context descriptor (dtype 0x4) followed by
-     * seg_count packet descriptors — the context descriptor is mandatory
-     * (matches the official Google driver). */
-    /* Keep GVE_TX_DQO_MIN_DESC_GAP slots free so the device never fetches a
-     * descriptor from the cacheline being written (Google
-     * GVE_TX_MIN_DESC_PREVENT_CACHE_OVERLAP). */
+    /* One context descriptor plus one per segment, keeping
+     * GVE_TX_DQO_MIN_DESC_GAP slots free. */
     u32 total_descs = 1 + seg_count;
     if (tx->head - tx->desc_tail + total_descs + GVE_TX_DQO_MIN_DESC_GAP >
             (u32)(tx->mask + 1))
         return false;
 
-    /* Completion-tag pool: re-queue when no tag is free (tags are held by
-     * in-flight packets, and by MISSed packets until their REINJECT). */
+    /* Tags are held by in-flight and missed packets. */
     if (tx->tags_ntc == tx->tags_ntu)
         return false;
 
-    /* Bound the packets in flight by the completion ring: each packet yields
-     * a PKT completion and every GVE_TX_MIN_RE_INTERVAL descriptors a DESC
-     * completion too, so more than (complq - complq / GVE_TX_MIN_RE_INTERVAL)
-     * / 2 pending packets could wrap the ring onto unread entries (Linux
-     * gve_tx_dqo.c sizes num_pending_packets the same way). */
+    /* Each packet yields a PKT completion, plus sparse DESC ones: bound the
+     * packets in flight so the completion ring cannot overflow. */
     {
         u32 complq   = (u32)tx->mask + 1;
         u32 inflight = complq - (u32)(tx->tags_ntc - tx->tags_ntu);
@@ -202,17 +134,12 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
             return false;
     }
 
-    /* DQO-QPL: the payload is bounce-copied into the registered QPL, one
-     * GVE_DQO_BUF_SIZE slot per segment.  Check there are free slots. */
     if (qpl && tx->qpl_free_slots < (u32)seg_count)
         return false;
 
-    /* One completion tag per packet, stamped on every packet descriptor;
-     * the device echoes it in the packet completion. */
     u16_t tag = tx->free_tags[tx->tags_ntu & tx->mask];
     tx->tags_ntu++;
 
-    /* General context descriptor: no metadata, so all flex fields stay zero. */
     {
         u32 slot = tx->head & tx->mask;
         struct gve_tx_ctx_desc_dqo *ctx =
@@ -227,12 +154,7 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
         struct gve_tx_pkt_desc_dqo *desc = &tx->desc[slot];
 
         if (qpl) {
-            /* Copy the segment into a free GVE_DQO_BUF_SIZE slot taken from
-             * the slot list; the descriptor carries the slot's physical
-             * address.  Slots are buffer-size aligned (2 per page) so a
-             * buffer never crosses a registered QPL page — matching the
-             * Google driver.  The slot ids are recorded per tag and
-             * returned when the packet retires. */
+            /* Slots are recorded per tag and returned on retire. */
             u16 sid = tx->qpl_slot_list[tx->qpl_slot_head];
             if (++tx->qpl_slot_head == tx->qpl_num_slots)
                 tx->qpl_slot_head = 0;
@@ -256,10 +178,7 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
         tx->head++;
     }
 
-    /* Request a DESC completion only every GVE_TX_MIN_RE_INTERVAL descriptors.
-     * report_event generates a (type 0x4) descriptor completion; per-packet
-     * packet completions are produced regardless, so we keep these sparse to
-     * avoid flooding the completion ring (matches Google). */
+    /* Keep DESC completions sparse. */
     u32 last_desc_idx = (tx->head - 1) & tx->mask;
     if (((last_desc_idx - tx->last_re_idx) & tx->mask) >= GVE_TX_MIN_RE_INTERVAL) {
         ((struct gve_tx_pkt_desc_dqo *)&tx->desc[last_desc_idx])->dtype_flags
@@ -267,10 +186,7 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
         tx->last_re_idx = last_desc_idx;
     }
 
-    /* In QPL mode the payload has been copied, so the pbuf is freed here and
-     * nothing is pending; the QPL slots are returned when the tag retires.
-     * In RDA mode the descriptor references the pbuf directly, so it stays
-     * pending until the completion. */
+    /* QPL: the payload was copied, nothing stays pending. */
     if (qpl) {
         tx->pending[tag] = NULL;
         pbuf_free(p);          /* payload copied into the QPL; pbuf done */
@@ -282,10 +198,7 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
     return true;
 }
 
-/*
- * gve_tx_drain_dqo — drain the DQO software TX queue into the HW ring.
- * Must be called with tx->ring_mtx held (same ownership model as ENA).
- */
+/* Called with ring_mtx held. */
 static void gve_tx_drain_dqo(gve_tx_dqo_queue tx)
 {
     gve adapter = tx->adapter;
@@ -309,9 +222,8 @@ static void gve_tx_drain_dqo(gve_tx_dqo_queue tx)
     while ((p = dequeue(tx->br)) != INVALID_ADDRESS) {
         u16_t tot_len = p->tot_len;
         if (!gve_tx_write_dqo(tx, p)) {
-            /* Put the packet back for the next drain.  The ring is a shared
-             * multi-producer queue: other CPUs may have taken the slot we
-             * just freed, and then the queue's reference is ours to drop. */
+            /* Re-queue.  Other producers may have filled the ring: then the
+             * queue's reference is dropped here. */
             if (!enqueue(tx->br, p)) {
                 pbuf_free(p);
                 tx->tx_stats.tx_dropped++;
@@ -327,8 +239,7 @@ static void gve_tx_drain_dqo(gve_tx_dqo_queue tx)
 
         if (++pkts >= GVE_TX_DOORBELL_BATCH) {
             write_barrier();
-            /* DQO doorbells take the masked ring index, native little-endian
-             * (Google gve_tx_put_doorbell_dqo: iowrite32 of dqo_tx.tail). */
+            /* Masked index, little-endian. */
             pci_bar_write_4(&adapter->db_bar,
                             tx->db_idx * sizeof(u32),
                             tx->head & tx->mask);
@@ -364,10 +275,8 @@ err_t gve_linkoutput_dqo(struct netif *netif, struct pbuf *p)
     if (tx->stuck)
         return ERR_IF;
     boolean is_empty = queue_empty(tx->br);
-    /* Take the queue's pbuf reference BEFORE publishing it: a concurrent
-     * drain on another CPU may dequeue and (QPL mode) free it right after
-     * the bounce copy.  (ENA enqueues first, but its consumer frees only at
-     * TX completion, so it cannot race the producer's ref.) */
+    /* Take the reference before publishing p: a drain on another CPU may free
+     * it right after the dequeue (QPL copy). */
     pbuf_ref(p);
     if (!enqueue(tx->br, p)) {
         pbuf_free(p);   /* drop our ref; lwIP still owns p */
@@ -377,28 +286,14 @@ err_t gve_linkoutput_dqo(struct netif *netif, struct pbuf *p)
         gve_tx_drain_dqo(tx);
         spin_unlock(&tx->ring_mtx);
     } else {
-        /* Not interrupt context: use the runqueue (as ENA does), keeping
-         * the bhqueue for interrupt-deferred work. */
+        /* Not interrupt context: runqueue, not bhqueue. */
         async_apply((thunk)&tx->enqueue_task);
     }
     return ERR_OK;
 }
 
-/* ------------------------------------------------------------------ */
-/* DQO RX path                                                          */
-/* ------------------------------------------------------------------ */
-
-/*
- * gve_rx_dqo_fill — post buffer descriptors to the device.
- *
- * The buf_id comes from the free_ids circular list (same pattern as ENA
- * free_rx_ids[]).  In RDA mode each slot gets a freshly allocated PBUF_RAM
- * buffer whose physical address is derived via physical_from_virtual()
- * (trivial on Nanos: identity-mapped address space); in QPL mode buf_id i is
- * the fixed slot qpl_base + i*GVE_DQO_BUF_SIZE and no pbuf is allocated.
- * The doorbell is rung when the post counter crosses GVE_RX_BUF_THRESH_DQO
- * multiples, plus a starvation-guard flush when the device runs low.
- */
+/* Post free buffers to the device, ringing the doorbell in batches of
+ * GVE_RX_BUF_THRESH_DQO. */
 void gve_rx_dqo_fill(gve_rx_dqo_queue rx)
 {
     gve adapter = rx->adapter;
@@ -406,16 +301,12 @@ void gve_rx_dqo_fill(gve_rx_dqo_queue rx)
 
     while (((rx->buf_head + 1) & rx->mask) !=
            (rx->compl_head & rx->mask)) {
-        /* No free IDs — should not happen in normal operation since IDs
-         * are returned before net_if->input() in the completion path. */
         if (rx->next_to_clean == rx->next_to_use)
             break;
 
         u16 buf_id = rx->free_ids[rx->next_to_use & rx->mask];
         u64 buf_addr;
         if (adapter->dqo_qpl) {
-            /* QPL: the buffer is a fixed slot in the registered region; the
-             * descriptor carries its physical address (no per-buffer pbuf). */
             buf_addr = rx->qpl_base_phys + (u64)buf_id * GVE_DQO_BUF_SIZE;
         } else {
             struct pbuf *pb = pbuf_alloc(PBUF_RAW, GVE_DQO_BUF_SIZE, PBUF_RAM);
@@ -439,10 +330,7 @@ void gve_rx_dqo_fill(gve_rx_dqo_queue rx)
         rx->buf_head++;
         posted++;
 
-        /* Ring only when the post counter crosses a GVE_RX_BUF_THRESH_DQO
-         * multiple (Google gve_rx_post_buffers_dqo; HW requires doorbell
-         * spacing >= 8).  The value written is the masked buffer-ring index,
-         * native little-endian (DQO doorbells are not byte-swapped). */
+        /* The device requires doorbells at least 8 slots apart. */
         if (!(rx->buf_head & (GVE_RX_BUF_THRESH_DQO - 1))) {
             write_barrier();
             pci_bar_write_4(&adapter->db_bar,
@@ -452,9 +340,8 @@ void gve_rx_dqo_fill(gve_rx_dqo_queue rx)
         }
     }
 
-    /* Starvation guard: if the device is running low on rung buffers
-     * (an empty device sends no completions and would deadlock), flush the
-     * partial batch regardless of the threshold. */
+    /* A device without buffers sends no completions: flush a partial batch
+     * when it runs low. */
     if (rx->buf_head != rx->db_head &&
         rx->db_head - rx->compl_head < GVE_RX_BUF_THRESH_DQO) {
         write_barrier();
@@ -478,13 +365,10 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
                                             gve_rx_dqo_queue, service);
     gve adapter = rx->adapter;
     struct netif *net_if = &adapter->ndev.n;
-    /* Serialize concurrent runs: IRQ handler, watchdog kicks and the
-     * turnup one-shot kick may enqueue instances picked up by different
-     * CPUs. */
+    /* Runs queued by IRQ, watchdog and turnup may overlap on two CPUs. */
     spin_lock(&rx->service_lock);
     if (!gve_netif_up(net_if))
-        /* Interrupts are armed only at turnup (with the netif up), so this
-         * can only be a reset tearing the queues down: do not re-arm. */
+        /* Only a reset teardown can cause this: do not re-arm. */
         goto out;
     boolean irq_acked = false;
   begin:
@@ -505,22 +389,18 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
                 break;
             }
 
-            /* Do not read the rest of the completion until the generation
-             * bit has been validated (ENA dma_rmb pattern). */
+            /* Read the rest only after the generation bit. */
             read_barrier();
 
             u16_t buf_id   = c->buf_id & rx->mask;
             boolean eop    = !!(c->status0 & GVE_DQO_RX_EOP);
             boolean rx_err = !!(c->err_flags & GVE_DQO_RX_ERR);
-            /* DQO has no leading IP-alignment pad: packet_len is this buffer's
-             * data length, data at offset 0 (verified against Google). */
+            /* No alignment pad in DQO. */
             u16_t pkt_len  = c->pkt_len_gen & GVE_DQO_RX_PKT_LEN_MASK;
             struct pbuf *inp;
 
             if (rx->drop_pkt) {
-                /* Discarding the remaining buffers of a packet dropped
-                 * mid-chain (official driver: ctx->drop_pkt): recycle the
-                 * buffer and skip until end_of_packet. */
+                /* Recycle the rest of a dropped packet. */
                 if (adapter->dqo_qpl) {
                     rx->free_ids[rx->next_to_clean & rx->mask] = buf_id;
                     rx->next_to_clean++;
@@ -539,8 +419,6 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
             }
 
             if (adapter->dqo_qpl) {
-                /* QPL: data is in the registered page; copy it out into a fresh
-                 * pbuf and recycle the buffer id immediately. */
                 rx->free_ids[rx->next_to_clean & rx->mask] = buf_id;
                 rx->next_to_clean++;
                 if (rx_err || pkt_len == 0) {
@@ -568,15 +446,13 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
                           pkt_len);
                 rx->rx_stats.rx_copy++;
             } else {
-                /* RDA: the posted pbuf is the data buffer. */
                 inp = rx->pbufs[buf_id];
-                /* Guard against spurious completions (no pbuf was posted). */
+                /* Spurious completion: no buffer posted. */
                 if (!inp) {
                     rx->rx_stats.bad_req_id++;
                     goto advance;
                 }
-                /* Claim the slot and return the ID before net_if->input(),
-                 * same pattern as ENA (rx_info->mbuf = NULL before input). */
+                /* Release the slot and the ID before net_if->input(). */
                 rx->pbufs[buf_id] = NULL;
                 rx->free_ids[rx->next_to_clean & rx->mask] = buf_id;
                 rx->next_to_clean++;
@@ -594,8 +470,6 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
                 inp->len = inp->tot_len = pkt_len;
             }
 
-            /* Accumulate the buffers of a multi-buffer packet (same pbuf_cat
-             * loop as ena_rx_mbuf); deliver the chain on end_of_packet. */
             if (rx->ctx_head == NULL)
                 rx->ctx_head = inp;
             else
@@ -622,8 +496,6 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
             if (!(rx->compl_head & rx->mask))
                 rx->expected_gen ^= 1;
         }
-        /* Post new buffer descriptors after each budget pass so the device
-         * always has free buffers — avoids RX starvation under high load. */
         gve_rx_dqo_fill(rx);
         if (no_more) {
             exhausted = false;
@@ -632,11 +504,8 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
     }
 
     if (!irq_acked) {
-        /* Re-arm the interrupt via the DQO ITR doorbell: enable bit +
-         * NO_UPDATE (keep the throttling interval set at queue create),
-         * native little-endian (Google gve_napi_poll_dqo ->
-         * gve_write_irq_doorbell_dqo).  DQO does not use the GQI ACK/EVENT
-         * bits; GQI keeps ACK alone (gve_rx_service). */
+        /* Re-arm, keeping the throttling interval, then look again for what
+         * arrived before. */
         pci_bar_write_4(&adapter->db_bar,
                         be32toh(*rx->irq_db_index) * sizeof(u32),
                         GVE_DQO_ITR_ENABLE | GVE_DQO_ITR_NO_UPDATE);
@@ -644,11 +513,8 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
         memory_barrier();
         goto begin;
     }
-    /* The last pass ran out of budget with completions still pending: the
-     * interrupt was re-armed before that pass, so the device will not fire
-     * again for work that was already there.  Queue another run (bhqueue,
-     * as the IRQ handler does) instead of waiting for unrelated traffic or
-     * the watchdog. */
+    /* Out of budget after the re-arm: no further interrupt comes for the
+     * pending work, so queue another run. */
     if (exhausted)
         async_apply_bh((thunk)&rx->service);
   out:
@@ -660,9 +526,6 @@ void gve_rx_dqo_init(gve_rx_dqo_queue rx)
     init_closure_func(&rx->service, thunk, gve_rx_dqo_service);
 }
 
-/* gve_tx_init_dqo: called from gve_adminq.c after a DQO TX queue is
- * allocated.  Initialises the enqueue_task closure; the ring spinlock is set
- * up once, in gve_init. */
 void gve_tx_init_dqo(gve_tx_dqo_queue tx)
 {
     init_closure_func(&tx->enqueue_task, thunk, gve_tx_enqueue_dqo);

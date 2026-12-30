@@ -1,13 +1,5 @@
-/* Fault trap for the gve harness.
- *
- * Lets a scenario run a piece of driver code that is EXPECTED not to touch
- * some memory (e.g. device resources a concurrent reset has already freed and
- * NULLed) and learn, instead of crashing the whole run, whether it did.  A
- * SIGSEGV raised while a trap is armed is turned into a return value.
- *
- * Kept in its own translation unit because it needs <signal.h>, <setjmp.h>
- * and friends, which must not be mixed into harness.c with the nanos runtime
- * headers.  Also home of sleep_ms() for the same reason. */
+/* Turns a SIGSEGV in a scenario into a return value, and provides sleep_ms().
+ * A separate file: libc headers do not mix with the runtime headers. */
 #include <setjmp.h>
 #include <signal.h>
 #include <stddef.h>

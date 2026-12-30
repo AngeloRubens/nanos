@@ -1,28 +1,12 @@
-/* gve_datapath.c — gVNIC GQI TX and RX hot path
- *
- * TX: QPL mode copies packet payload into registered bounce pages;
- *     RDA mode passes physical_from_virtual(pbuf->payload) directly to
- *     the device — no memcpy per packet.
- *     Checksums are computed in software by lwIP (no HW offload), same
- *     model as the ENA driver.
- * RX: QPL mode uses a pre-registered page pool; RDA mode uses directly
- *     allocated buffers with physical addresses.  Both keep the pages in
- *     chunks (gve_rx_page); the data ring holds an offset into the page
- *     list in QPL mode and the physical address of the buffer in RDA mode.
- * DQO: handled separately in gve_dqo.c.
+/*
+ * gVNIC GQI TX and RX paths.  QPL mode copies through registered pages, RDA
+ * mode gives the device physical addresses.
  */
 
 #include "gve_priv.h"
 
-/* ------------------------------------------------------------------ */
-/* TX path                                                              */
-/* ------------------------------------------------------------------ */
-
-/* gve_tx_cleanup_rda / _qpl: retire completed TX descriptors.
- * Split by format so there is no raw_addressing branch in the hot path.
- * In RDA mode every retired slot has a non-NULL pending pbuf (set
- * unconditionally in gve_tx_write_rda before tx->head++), so the
- * if (pending) guard is safe to remove. */
+/* No read_barrier after the event counter: only driver-written state is read.
+ * In RDA mode every slot before head has a pending pbuf. */
 static void gve_tx_cleanup_rda(gve_tx_queue tx)
 {
     u32 tail = be32toh(tx->adapter->event_counters[tx->event_counter_idx]);
@@ -48,23 +32,16 @@ static void gve_tx_cleanup_qpl(gve_tx_queue tx)
     }
 }
 
-/*
- * gve_tx_qpl_cpy: copy one pbuf segment into the TX QPL ring.
- *
- * *allocated receives the number of QPL bytes consumed (including
- * cacheline-alignment padding).
- */
+/* *allocated: QPL bytes consumed, padding and wasted ring end included. */
 static void gve_tx_qpl_cpy(gve_tx_queue tx, struct pbuf *p,
                             u32 *offset, u32 *allocated)
 {
     u32 padded_len = pad(p->len, GVE_TX_PAD);
     *allocated = padded_len;
 
-    /* Wrap-aware: check whether we need to split across the ring end. */
     u32 remain = tx->qpl_size - tx->qpl_head;
     if (padded_len > remain) {
-        /* Not enough contiguous space at tail; waste the tail fragment
-         * and restart from offset 0. */
+        /* Segments are not split: skip the end of the ring. */
         *allocated += remain;
         tx->qpl_head = 0;
     }
@@ -75,12 +52,8 @@ static void gve_tx_qpl_cpy(gve_tx_queue tx, struct pbuf *p,
         tx->qpl_head = 0;
 }
 
-/*
- * gve_tx_write_qpl — copy one pbuf chain into the QPL ring and post
- * descriptors.  Must be called with tx->ring_mtx held.
- * p->ref has already been bumped by the br-enqueue caller.
- * Returns true on success; false if descriptor or QPL space exhausted.
- */
+/* Post one pbuf chain, with ring_mtx held.  Returns false if descriptors or
+ * QPL space are exhausted. */
 static boolean gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
 {
     gve adapter = tx->adapter;
@@ -102,8 +75,7 @@ static boolean gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
     pkt->type_flags     = GVE_TXD_STD;
     pkt->l4_csum_offset = 0;
     pkt->l4_hdr_offset  = 0;
-    /* One watchdog stamp per packet, on the pkt-descriptor slot; seg slots
-     * stay 0 (cleared on retire) and the watchdog skips them. */
+    /* One watchdog stamp per packet; segment slots stay 0. */
     tx->tx_timestamps[slot] = now(CLOCK_ID_MONOTONIC);
 
     u32 offset;
@@ -130,14 +102,9 @@ static boolean gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
     return true;
 }
 
-/*
- * gve_tx_write_rda — post one pbuf chain as GQI-RDA descriptors.
- * Must be called with tx->ring_mtx held.
- * p->ref has already been bumped by the br-enqueue caller; that ref
- * transfers to pending[head_slot].  Each segment (p->next, ...) gets an
- * additional pbuf_ref for its own pending slot.
- * Returns true on success; false if descriptor space exhausted.
- */
+/* Post one pbuf chain, with ring_mtx held.  The caller's reference goes to the
+ * first pending slot, each further segment takes its own.  Returns false if
+ * the ring is full. */
 static boolean gve_tx_write_rda(gve_tx_queue tx, struct pbuf *p)
 {
     gve adapter = tx->adapter;
@@ -150,7 +117,6 @@ static boolean gve_tx_write_rda(gve_tx_queue tx, struct pbuf *p)
     u32 pkt_slot = tx->head & tx->mask;
     struct gve_tx_pkt_desc *pkt = &tx->desc[pkt_slot].pkt;
     tx->pending[pkt_slot]    = p;  /* uses the ref from br-enqueue */
-    /* One watchdog stamp per packet (seg slots stay 0, watchdog skips). */
     tx->tx_timestamps[pkt_slot] = now(CLOCK_ID_MONOTONIC);
     tx->head++;
 
@@ -175,10 +141,6 @@ static boolean gve_tx_write_rda(gve_tx_queue tx, struct pbuf *p)
     return true;
 }
 
-/*
- * gve_tx_drain_gqi — drain the GQI software TX queue into the HW ring.
- * Must be called with tx->ring_mtx held (same ownership model as ENA).
- */
 static void gve_tx_drain_gqi(gve_tx_queue tx)
 {
     gve adapter = tx->adapter;
@@ -208,9 +170,8 @@ static void gve_tx_drain_gqi(gve_tx_queue tx)
         boolean sent  = qpl ? gve_tx_write_qpl(tx, p)
                             : gve_tx_write_rda(tx, p);
         if (!sent) {
-            /* Put the packet back for the next drain.  The ring is a shared
-             * multi-producer queue: other CPUs may have taken the slot we
-             * just freed, and then the queue's reference is ours to drop. */
+            /* Re-queue.  Other producers may have filled the ring: then the
+             * queue's reference is dropped here. */
             if (!enqueue(tx->br, p)) {
                 pbuf_free(p);
                 tx->tx_stats.tx_dropped++;
@@ -253,10 +214,8 @@ closure_func_basic(thunk, void, gve_tx_enqueue_gqi)
     spin_unlock(&tx->ring_mtx);
 }
 
-/* gve_linkoutput_gqi — GQI linkoutput (handles both QPL and RDA formats).
- * Fast path: if the software ring was empty and the lock is free, drain
- * inline without scheduling a BH (same pattern as ENA ena_linkoutput).
- * Slow path: enqueue and schedule the enqueue_task BH. */
+/* Drain inline if the software ring was empty and the lock is free, otherwise
+ * from the enqueue task. */
 static err_t gve_linkoutput_gqi(struct netif *netif, struct pbuf *p)
 {
     gve adapter = netif->state;
@@ -267,10 +226,8 @@ static err_t gve_linkoutput_gqi(struct netif *netif, struct pbuf *p)
     if (tx->stuck)
         return ERR_IF;
     boolean is_empty = queue_empty(tx->br);
-    /* Take the queue's pbuf reference BEFORE publishing it: a concurrent
-     * drain on another CPU may dequeue and (QPL mode) free it right after
-     * the bounce copy.  (ENA enqueues first, but its consumer frees only at
-     * TX completion, so it cannot race the producer's ref.) */
+    /* Take the reference before publishing p: a drain on another CPU may free
+     * it right after the dequeue (QPL copy). */
     pbuf_ref(p);
     if (!enqueue(tx->br, p)) {
         pbuf_free(p);   /* drop our ref; lwIP still owns p */
@@ -280,16 +237,12 @@ static err_t gve_linkoutput_gqi(struct netif *netif, struct pbuf *p)
         gve_tx_drain_gqi(tx);
         spin_unlock(&tx->ring_mtx);
     } else {
-        /* Not interrupt context: use the runqueue (as ENA does), keeping
-         * the bhqueue for interrupt-deferred work. */
+        /* Not interrupt context: runqueue, not bhqueue. */
         async_apply((thunk)&tx->enqueue_task);
     }
     return ERR_OK;
 }
 
-/* gve_setup_linkoutput — called once at netif init to wire the correct
- * TX function directly into netif->linkoutput, eliminating the per-packet
- * format dispatch that existed in the old gve_linkoutput() wrapper. */
 void gve_setup_linkoutput(gve adapter, struct netif *netif)
 {
     if (adapter->dqo)
@@ -298,33 +251,21 @@ void gve_setup_linkoutput(gve adapter, struct netif *netif)
         netif->linkoutput = gve_linkoutput_gqi;  /* handles both QPL and RDA */
 }
 
-/* ------------------------------------------------------------------ */
-/* RX path                                                              */
-/* ------------------------------------------------------------------ */
-
 void gve_rx_fill(gve_rx_queue rx)
 {
     gve adapter = rx->adapter;
     int slot_count;
     gve_debug("RX fill: head %d, tail %d, avail %d",
               rx->head, rx->tail, rx->qpl_available);
-    /* head/tail are free-running u32 counters: compare via subtraction so
-     * the predicate stays correct across the u32 wrap (the original
-     * "head < tail + cnt" form deadlocked RX after 2^32 posted buffers,
-     * same overflow class as the TX qpl_head bug fixed in this port). */
+    /* Free-running counters: compare by subtraction (u32 wrap). */
     for (slot_count = 0;
          (rx->head - rx->tail < adapter->rx_desc_cnt) && rx->qpl_available;
          rx->head++, slot_count++, rx->qpl_available--) {
         u64 half = 0;
         if (rx->pbufs[rx->qpl_head].ref > 1) {
-            /* Buffer still held by lwIP: we cannot hand the full page
-             * back to the device for a new packet.  If the ring is
-             * getting thin (< 1/4 of descriptors free) stop filling
-             * rather than risk stalling with no available slots.
-             * Otherwise post the second half of the page as a fallback
-             * buffer; gve_rx_service will detect the offset mismatch
-             * (qpl_offset != qpl_index * PAGESIZE) and copy the packet
-             * instead of zero-copying the pbuf. */
+            /* lwIP still holds the first half: post the second one, whose
+             * data gve_rx_service copies.  Stop if under 1/4 of the ring is
+             * left. */
             if (rx->tail + adapter->rx_desc_cnt - rx->head <
                     (rx->mask + 1) / 4)
                 break;
@@ -344,9 +285,7 @@ void gve_rx_fill(gve_rx_queue rx)
                         htobe32(rx->head));
         rx->empty_rx_queue = 0;
     } else if (rx->head != rx->tail) {
-        /* Fill posted nothing but ring has active completions: device may be
-         * running low on buffers.  Watchdog uses this to detect the deadlock
-         * where device sends no IRQ and driver posts no buffers. */
+        /* Nothing posted although the ring had room: watched by the watchdog. */
         rx->empty_rx_queue++;
     }
 }
@@ -372,21 +311,17 @@ closure_func_basic(thunk, void, gve_rx_service)
     for (int iter = 0; iter < GVE_CLEAN_BUDGET; iter++) {
         int budget = GVE_RX_BUDGET;
         u32 tail = be32toh(adapter->event_counters[rx->event_counter_idx]);
-        /* Do not read the device-written descriptors until the event
-         * counter announcing them has been read (the official GQI driver
-         * has the equivalent dma_rmb after its seqno check; same class as
-         * the DQO generation-bit barriers).  The TX cleanups need no
-         * barrier: past the counter they only touch driver-written state. */
+        /* Read the descriptors only after the event counter that announces
+         * them. */
         read_barrier();
         for (; rx->tail != tail && budget > 0;
              rx->qpl_available++, rx->tail++, budget--) {
             struct gve_rx_desc *desc = &rx->desc[rx->tail & rx->mask];
             u16 length = be16toh(desc->len);
-            /* PKT_CONT marks a non-final buffer of a multi-buffer packet. */
+            /* Not the last buffer of the packet. */
             boolean cont = !!(desc->flags_seq & GVE_RXF_PKT_CONT);
             if (rx->drop_pkt) {
-                /* Discarding the remaining fragments of a packet dropped
-                 * mid-chain (official driver: ctx->drop_pkt, gve_rx.c). */
+                /* Skip the rest of a dropped packet. */
                 if (!cont)
                     rx->drop_pkt = false;
                 continue;
@@ -400,9 +335,7 @@ closure_func_basic(thunk, void, gve_rx_service)
                 }
                 continue;
             }
-            /* GQI prepends a 2-byte IP-alignment pad on the FIRST buffer of a
-             * packet only (Google gve_rx.c: pad = is_first_frag ? GVE_RX_PAD
-             * : 0). */
+            /* Only the first buffer of a packet is padded. */
             boolean first = (rx->ctx_head == NULL);
             u16 pad = first ? GVE_RX_PADDING : 0;
             if (length <= pad) {
@@ -414,16 +347,12 @@ closure_func_basic(thunk, void, gve_rx_service)
                 }
                 continue;
             }
-            /* qpl_head is stable during this loop (fill runs after).
-             * qpl_available counts buffers returned so far this service
-             * call, so qpl_head + qpl_available is the QPL page index
-             * for the current completion. */
+            /* qpl_head is stable in this loop (fill runs after): the buffers
+             * come back in posting order. */
             u32 qpl_index = rx->qpl_head + rx->qpl_available;
             if (qpl_index >= rx->qpl_count)
                 qpl_index -= rx->qpl_count;
-            /* The buffer is in page qpl_index (the ring is used in order);
-             * qpl_offset is its offset in the page list: the data ring entry
-             * in QPL mode, the distance from that page in RDA mode. */
+            /* qpl_offset: the buffer's offset in the page list. */
             u64 data_addr = be64toh(rx->data[rx->tail & rx->mask]);
             u64 qpl_offset = rx->rda ?
                 (u64)qpl_index * PAGESIZE + (data_addr -
@@ -434,7 +363,6 @@ closure_func_basic(thunk, void, gve_rx_service)
             u16 frag_len = length - pad;
 
             if (first && !cont) {
-                /* Single-buffer packet: keep the zero-copy fast path. */
                 struct pbuf *p;
                 if (qpl_offset == (u64)qpl_index * PAGESIZE) {
                     p = &rx->pbufs[qpl_index];
@@ -457,9 +385,7 @@ closure_func_basic(thunk, void, gve_rx_service)
                 rx->rx_stats.cnt++;
                 rx->rx_stats.bytes += frag_len;
             } else {
-                /* Multi-buffer packet: copy this fragment and chain it (same
-                 * pbuf_cat accumulation as ena_rx_mbuf).  Zero-copy is not
-                 * used here because the QPL pbufs are single-buffer slots. */
+                /* Multi-buffer packet: copy and chain (pool pbufs hold one buffer). */
                 struct pbuf *p = pbuf_alloc(PBUF_RAW, frag_len, PBUF_RAM);
                 if (!p) {
                     rx->rx_stats.rx_dropped++;
@@ -504,26 +430,19 @@ closure_func_basic(thunk, void, gve_rx_service)
         memory_barrier();
         goto begin;
     }
-    /* The last pass ran out of budget with completions still pending: the
-     * interrupt was re-armed before that pass, so the device will not fire
-     * again for work that was already there.  Queue another run (bhqueue,
-     * as the IRQ handler does) instead of waiting for unrelated traffic or
-     * the watchdog. */
+    /* Out of budget after the re-arm: no further interrupt comes for the
+     * pending work, so queue another run. */
     if (exhausted)
         async_apply_bh((thunk)&rx->service);
   out:
     spin_unlock(&rx->service_lock);
 }
 
-/* gve_rx_init: called from gve_adminq.c after the queue is allocated. */
 void gve_rx_init(gve_rx_queue rx)
 {
     init_closure_func(&rx->service, thunk, gve_rx_service);
 }
 
-/* gve_tx_init_gqi: called from gve_adminq.c after a GQI TX queue is
- * allocated.  Initialises the enqueue_task closure; the ring spinlock is set
- * up once, in gve_init. */
 void gve_tx_init_gqi(gve_tx_queue tx)
 {
     init_closure_func(&tx->enqueue_task, thunk, gve_tx_enqueue_gqi);

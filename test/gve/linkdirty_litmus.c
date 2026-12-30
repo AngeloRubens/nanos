@@ -1,33 +1,12 @@
-/* Litmus for the GVE_FLAG_LINK_DIRTY handshake between
- * gve_global_unlock (holder) and gve_link_task (contender), built from the
- * kernel's own primitives for each arch (modelled on src/<arch>/machine.h
- * and src/runtime/lock.h, KERNEL && SMP_ENABLE path).
- *
- * Holder  (gve_global_unlock): smp_write_barrier; lock = 0;
- *                              r_a = atomic_test_and_clear_bit(flags, DIRTY)
- * Contender (gve_link_task):   r_b1 = spin_try(lock)          -- fails, held
- *                              atomic_test_and_set_bit(flags, DIRTY)
- *                              r_b2 = spin_try(lock)
- * Lost wakeup: r_b1 == 0 && r_b2 == 0 && r_a == 0 (the contender returns,
- * the holder saw no flag and queues nothing).  This is store buffering:
- * each side stores one word and then reads the other's.
- *
- * The driver puts memory_barrier() after the store on each side.  The default
- * build here uses dmb ish (arm64) / mfence (x86): the kernel's memory_barrier()
- * on aarch64 is dmb sy, which is stronger, so the model is conservative.  The
- * barrier in the driver is justified by this model and by review; removing it
- * from the driver fails no driver test.  -DNOFENCE builds the pattern as it was
- * without them: on arm64 the holder's lock release is a plain store behind a
- * store barrier and the flag access a relaxed atomic, so each side can read
- * the other's old value (a lost wakeup is rare and not seen on every run: one
- * CI run saw none in 2x24M trials on arm64; x86 never).  A clean run of the
- * barrier build therefore does not show by itself that the barrier matters,
- * and the b_first_fail check only proves that the window opened.  This is a standalone model of the two sequences built
- * from the kernel's own primitives, not a test of the driver binary.
- *
- * Exit: 0 = no lost wakeup, 1 = lost wakeup seen, 2 = the contender's first
- * try never failed (the window was never opened: the run proves nothing),
- * 77 = fewer than 2 CPUs.
+/*
+ * Litmus model of the GVE_FLAG_LINK_DIRTY handshake between gve_global_unlock
+ * and gve_link_task (store buffering), built from the kernel primitives; it
+ * does not test the driver binary.  A lost wakeup is when the contender finds
+ * the lock held twice and the holder sees no flag.  The build uses dmb ish /
+ * mfence, weaker than or equal to memory_barrier(); no driver test fails
+ * without the barrier.  -DNOFENCE drops it: the loss is rare and not seen on
+ * every run (x86: never), so a clean run proves nothing by itself.
+ * Exit: 0 = none, 1 = lost wakeup, 2 = window never opened, 77 = under 2 CPUs.
  */
 #define _GNU_SOURCE
 #include <pthread.h>
