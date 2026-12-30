@@ -62,6 +62,7 @@ N6 DQO watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& tx->h
 N7 DQO watchdog passes run after the rotated loop triggered a reset|gve_main.c|/^static boolean gve_watchdog_scan_dqo/,/^}/{/Re-check before touching any of it/,/return false;/s/return false;/(void)0;/}|scenario_watchdog_dqo_trigger_then_passes
 N131 watchdog reads a stamp newer than the tick as expired|gve_main.c|s/return (ts < now_ts) \&\& (now_ts - ts > deadline);/return now_ts - ts > deadline;/|scenario_watchdog_newer_stamps
 N8 GQI RX service does not re-queue itself on an exhausted budget|gve_datapath.c|s/if (exhausted)/if (false)/|scenario_rx_budget_gqi
+N10 queue count not capped by the registered-page budget|gve_adminq.c|s/nq = (u32)MIN((u64)nq, MAX(adapter->max_registered_pages \/ min_pair, 1));/(void)min_pair;/|scenario_dqo_qpl_sizing
 N11 device descriptor page not zeroed|gve_adminq.c|s/allocate_zero(adapter->contiguous, PAGESIZE);/allocate(adapter->contiguous, PAGESIZE);/|scenario_describe_zeroed
 N13 in-flight packet cap removed|gve_dqo.c|s/if (inflight >= (complq - complq \/ GVE_TX_MIN_RE_INTERVAL) \/ 2)/if (false)/|scenario_dqo_pending_cap
 N14 DQO watchdog assumes generation 1 whatever lap the head is in|gve_main.c|s/u8 gen = 1 ^ ((h \/ size) \& 1);/u8 gen = 1;/|scenario_dqo_wd_wrap_tx
@@ -114,6 +115,13 @@ N60 the device status is not recorded by the setup commands|gve_adminq.c|s/^    
 N61 GQI RX ring not clamped to the data slots the device provides|gve_adminq.c|s/if (!adapter->dqo \&\& adapter->rx_data_slot_cnt \&\&/if (0 \&\& !adapter->dqo \&\& adapter->rx_data_slot_cnt \&\&/|scenario_gqi_slot_clamp
 N62 GQI TX re-queue that finds the ring full leaks the packet|gve_datapath.c|s/^            if (!enqueue(tx->br, p))$/            if (enqueue(tx->br, p), 0)/|scenario_tx_requeue_full
 N63 DQO TX re-queue that finds the ring full leaks the packet|gve_dqo.c|s/^            if (!enqueue(tx->br, p))$/            if (enqueue(tx->br, p), 0)/|scenario_tx_requeue_full
+N66 DQO-QPL TX bounce area sized at half a slot per descriptor|gve_adminq.c|s/return (u16)((tx_desc_cnt \* GVE_DQO_BUF_SIZE + PAGESIZE - 1) >> PAGELOG);/return (u16)(((tx_desc_cnt * GVE_DQO_BUF_SIZE + PAGESIZE - 1) >> PAGELOG) \/ 2);/|scenario_dqo_qpl_sizing
+N67 DQO-QPL rings not halved to the registered-page limit|gve_adminq.c|s/^    if (adapter->max_registered_pages) {$/    if (0) {/|scenario_dqo_qpl_sizing
+N68 DQO-QPL setup goes on below one minimum queue pair|gve_adminq.c|/registered-page limit cannot fit minimum/,/return false;/s/return false;/break;/|scenario_dqo_qpl_sizing
+N69 DQO-QPL TX ring shrinks below the minimum with the RX ring|gve_adminq.c|s/^            if (adapter->tx_desc_cnt > GVE_MIN_RING_SIZE)$/            if (1)/|scenario_dqo_qpl_sizing
+N70 DQO-QPL TX pages not recomputed after the rings were halved|gve_adminq.c|s/^    adapter->tx_pages_per_qpl = gve_dqo_tx_qpl_pages(adapter->tx_desc_cnt);$/    (void)0;/|scenario_dqo_qpl_sizing
+N71 DQO-QPL page budget computed in 32 bits|gve_adminq.c|s/u64 budget = adapter->max_registered_pages/u32 budget = adapter->max_registered_pages/|scenario_dqo_qpl_sizing
+N72 DQO-QPL queue cap computed in 32 bits|gve_adminq.c|s/MAX(adapter->max_registered_pages \/ min_pair, 1)/MAX((u32)(adapter->max_registered_pages \/ min_pair), 1)/|scenario_dqo_qpl_sizing
 N73 MSI-X left enabled when too few vectors are available|gve_main.c|/need %d MSI-X vectors, only %d available/,/return false;/{/pci_disable_msix/d}|scenario_setup_failpaths
 N74 setup carries on when the CONFIGURE_RSS command timed out|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/if (!adapter->adminq_running) {/if (0) {/|scenario_setup_timeout
 N76 a setup command that timed out is recorded as refused by the device|gve_adminq.c|/^static boolean gve_setup_cmd/,/^}/s/if (adapter->adminq_running) {/if (1) {/|scenario_setup_cmd_timeout
@@ -131,6 +139,8 @@ N87 the management interrupt resets the device for any status bit|gve_main.c|/^c
 N88 the link task takes the link up for any status bit|gve_main.c|/^closure_func_basic(thunk, void, gve_link_task)/,/^}/s/if (status \& GVE_DEVICE_STATUS_LINK_STATUS)/if (status)/|scenario_status_unknown_bits
 N89 the end of a reset asks for another reset for any status bit|gve_main.c|s/^    if (pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&$/    if (pci_bar_read_4(\&adapter->reg_bar, GVE_REG_DEVICE_STATUS) \&\&/|scenario_status_unknown_bits
 N90 the link read of a reset takes the link up for any status bit|gve_main.c|/^closure_func_basic(thunk, void, gve_reset)/,/^}/s/if (status \& GVE_DEVICE_STATUS_LINK_STATUS)/if (status)/|scenario_status_unknown_bits
+N91 DQO TX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_release_tx_queue_dqo(/,/^}/s/^        gve_qpl_unregister_later(adapter, index, tx->qpl_base,$/        gve_unregister_qpl(adapter, index), gve_qpl_unregister_later(adapter, index, tx->qpl_base,/|scenario_teardown_order
+N92 DQO RX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_release_rx_queue_dqo(/,/^}/s/^        gve_qpl_unregister_later(adapter, adapter->num_queues + index,$/        gve_unregister_qpl(adapter, adapter->num_queues + index), gve_qpl_unregister_later(adapter, adapter->num_queues + index,/|scenario_teardown_order
 N93 GQI TX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_release_tx_queue(/,/^}/s/^        gve_qpl_unregister_later(adapter, index, tx->qpl_base,$/        gve_unregister_qpl(adapter, index), gve_qpl_unregister_later(adapter, index, tx->qpl_base,/|scenario_teardown_order
 N94 GQI RX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_release_rx_queue(/,/^}/s/^        gve_qpl_unregister_later(adapter, adapter->num_queues + index, NULL, 0,$/        gve_unregister_qpl(adapter, adapter->num_queues + index), gve_qpl_unregister_later(adapter, adapter->num_queues + index, NULL, 0,/|scenario_teardown_order
 N95 destroying the queues does not unregister the recorded page lists|gve_adminq.c|/^static void gve_destroy_queues(/,/^}/s/^    gve_qpl_unregister_all(adapter);$/    (void)0;/|scenario_teardown_order
