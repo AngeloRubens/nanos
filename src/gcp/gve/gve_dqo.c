@@ -354,6 +354,16 @@ void gve_rx_dqo_fill(gve_rx_dqo_queue rx)
     }
 }
 
+/* Drop the packet being assembled; more: further buffers of it follow. */
+static void gve_rx_dqo_drop_pkt(gve_rx_dqo_queue rx, boolean more)
+{
+    rx->drop_pkt = more;
+    if (rx->ctx_head) {
+        pbuf_free(rx->ctx_head);
+        rx->ctx_head = NULL;
+    }
+}
+
 closure_func_basic(thunk, void, gve_rx_dqo_service)
 {
     gve_rx_dqo_queue rx = struct_from_field(closure_self(),
@@ -419,21 +429,13 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
                 if (rx_err || pkt_len == 0) {
                     if (rx_err)
                         rx->rx_stats.rx_dropped++;
-                    rx->drop_pkt = !eop;
-                    if (rx->ctx_head) {
-                        pbuf_free(rx->ctx_head);
-                        rx->ctx_head = NULL;
-                    }
+                    gve_rx_dqo_drop_pkt(rx, !eop);
                     goto advance;
                 }
                 inp = pbuf_alloc(PBUF_RAW, pkt_len, PBUF_RAM);
                 if (!inp) {
                     rx->rx_stats.rx_dropped++;
-                    rx->drop_pkt = !eop;
-                    if (rx->ctx_head) {
-                        pbuf_free(rx->ctx_head);
-                        rx->ctx_head = NULL;
-                    }
+                    gve_rx_dqo_drop_pkt(rx, !eop);
                     goto advance;
                 }
                 pbuf_take(inp,
@@ -454,12 +456,8 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
                 if (rx_err) {
                     gve_debug("DQO RX: rx_error 0x%x, dropping", c->err_flags);
                     rx->rx_stats.rx_dropped++;
-                    rx->drop_pkt = !eop;
                     pbuf_free(inp);
-                    if (rx->ctx_head) {
-                        pbuf_free(rx->ctx_head);
-                        rx->ctx_head = NULL;
-                    }
+                    gve_rx_dqo_drop_pkt(rx, !eop);
                     goto advance;
                 }
                 inp->len = inp->tot_len = pkt_len;

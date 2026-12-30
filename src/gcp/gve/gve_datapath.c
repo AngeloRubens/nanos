@@ -290,6 +290,17 @@ void gve_rx_fill(gve_rx_queue rx)
     }
 }
 
+/* Drop the packet being assembled; more: further buffers of it follow. */
+static void gve_rx_drop_pkt(gve_rx_queue rx, boolean more)
+{
+    rx->rx_stats.rx_dropped++;
+    rx->drop_pkt = more;
+    if (rx->ctx_head) {
+        pbuf_free(rx->ctx_head);
+        rx->ctx_head = NULL;
+    }
+}
+
 closure_func_basic(thunk, void, gve_rx_service)
 {
     gve_rx_queue rx = struct_from_field(closure_self(),
@@ -327,24 +338,14 @@ closure_func_basic(thunk, void, gve_rx_service)
                 continue;
             }
             if (desc->flags_seq & GVE_RXF_ERR) {
-                rx->rx_stats.rx_dropped++;
-                rx->drop_pkt = cont;        /* skip the rest of this packet */
-                if (rx->ctx_head) {         /* discard the partial packet */
-                    pbuf_free(rx->ctx_head);
-                    rx->ctx_head = NULL;
-                }
+                gve_rx_drop_pkt(rx, cont);
                 continue;
             }
             /* Only the first buffer of a packet is padded. */
             boolean first = (rx->ctx_head == NULL);
             u16 pad = first ? GVE_RX_PADDING : 0;
             if (length <= pad) {
-                rx->rx_stats.rx_dropped++;
-                rx->drop_pkt = cont;
-                if (rx->ctx_head) {
-                    pbuf_free(rx->ctx_head);
-                    rx->ctx_head = NULL;
-                }
+                gve_rx_drop_pkt(rx, cont);
                 continue;
             }
             /* qpl_head is stable in this loop (fill runs after): the buffers
@@ -388,12 +389,7 @@ closure_func_basic(thunk, void, gve_rx_service)
                 /* Multi-buffer packet: copy and chain (pool pbufs hold one buffer). */
                 struct pbuf *p = pbuf_alloc(PBUF_RAW, frag_len, PBUF_RAM);
                 if (!p) {
-                    rx->rx_stats.rx_dropped++;
-                    rx->drop_pkt = cont;
-                    if (rx->ctx_head) {
-                        pbuf_free(rx->ctx_head);
-                        rx->ctx_head = NULL;
-                    }
+                    gve_rx_drop_pkt(rx, cont);
                     continue;
                 }
                 pbuf_take(p, payload, frag_len);
