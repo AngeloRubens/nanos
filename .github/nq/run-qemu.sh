@@ -6,7 +6,7 @@ label=$1; fw=$2; bus=$3; image=$4; tmo=$5; nvme_extra=${6:-}
 mkdir -p /tmp/nq
 serial=/tmp/nq/$label.serial
 rm -f "$serial" /tmp/nq/$label.ovmf /tmp/nq/$label.stderr
-args=(-machine q35 -m 2G -display none -cpu max
+args=(-machine q35 -smp 4 -m 2G -display none -cpu max
   -device pcie-root-port,port=0x10,chassis=1,id=pci.1,bus=pcie.0,multifunction=on,addr=0x3
   -device pcie-root-port,port=0x11,chassis=2,id=pci.2,bus=pcie.0,addr=0x3.0x1
   -device pcie-root-port,port=0x12,chassis=3,id=pci.3,bus=pcie.0,addr=0x3.0x2
