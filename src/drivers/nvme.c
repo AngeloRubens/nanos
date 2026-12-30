@@ -377,7 +377,9 @@ static void nvme_service_pending(nvme n, boolean allocate)
         sqe->cdw10 = req->blocks.start;
         sqe->cdw12 = nlb - 1;
         cmd->req = req;
-        n->io_inflight++;
+        static u32 skipped;    /* test only: leave the first command uncounted */
+        if (skipped++)
+            n->io_inflight++;
         req->pending_cmds++;
         req->blocks.start += nlb;
         new_reqs = true;
