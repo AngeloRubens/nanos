@@ -107,9 +107,6 @@
 #define AMZN_NVME_VID   0x1D0F
 #define AMZN_BDEV_SIZE  32
 
-#define GOOGLE_NVME_VID 0x1AE0
-#define GOOGLE_NVME_DID 0x001F
-
 //#define NVME_DEBUG
 #ifdef NVME_DEBUG
 #define nvme_debug(x, ...) do {rprintf("NVMe: " x "\n", ##__VA_ARGS__);} while(0)
@@ -186,9 +183,6 @@ typedef struct nvme {
     int ioq_order;     /* I/O queue size */
     struct nvme_sq iosq;    /* I/O submission queue */
     struct nvme_cq iocq;    /* I/O completion queue */
-    boolean defer_cq_head;  /* acknowledge CQ entries late (see nvme_io_irq) */
-    u32 io_inflight;        /* commands submitted and not yet completed */
-    u32 io_unacked;         /* CQ entries consumed but not yet acknowledged */
     int attach_id;
     closure_struct(thunk, io_irq);
     struct list pending_reqs, free_reqs, done_reqs;
@@ -341,11 +335,6 @@ static void nvme_service_pending(nvme n, boolean allocate)
     boolean new_reqs = false;
     list l;
     while ((l = list_get_next(&n->pending_reqs))) {
-        if (n->defer_cq_head && (n->io_inflight + n->io_unacked >= MASK(n->ioq_order))) {
-            /* Every completion still to come must fit in the CQ; the pass that
-             * sees the last one acknowledges and submits again. */
-            break;
-        }
         nvme_iocmd cmd = nvme_get_iocmd(n, allocate);
         if (cmd == INVALID_ADDRESS)
             break;
@@ -377,7 +366,6 @@ static void nvme_service_pending(nvme n, boolean allocate)
         sqe->cdw10 = req->blocks.start;
         sqe->cdw12 = nlb - 1;
         cmd->req = req;
-        n->io_inflight++;
         req->pending_cmds++;
         req->blocks.start += nlb;
         new_reqs = true;
@@ -421,9 +409,6 @@ closure_func_basic(thunk, void, nvme_io_irq)
     struct nvme_cqe *cqe;
     while ((cqe = nvme_get_cqe(&n->iocq))) {
         n->iosq.head = NVME_SQ_HEAD(cqe->dw2);
-        n->io_unacked++;
-        if (n->io_inflight)     /* do not wrap on a completion with nothing in flight */
-            n->io_inflight--;
         nvme_iocmd cmd = vector_get(n->cmds, NVME_CMD_ID(cqe->dw3));
         nvme_debug("  cmd ID 0x%0x complete", cmd->id);
         nvme_ioreq req = cmd->req;
@@ -438,12 +423,7 @@ closure_func_basic(thunk, void, nvme_io_irq)
         if (req_complete)
             list_push_back(&n->done_reqs, &req->l);
     }
-    /* C4 and C4D hang unless the CQ head is written only with no command in
-     * flight; the reason is not known. */
-    if (!n->defer_cq_head || (n->io_unacked && !n->io_inflight)) {
-        nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
-        n->io_unacked = 0;
-    }
+    nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
     nvme_service_pending(n, false);
     if (done_empty && !list_empty(&n->done_reqs))
         async_apply_bh((thunk)&n->bh_service);
@@ -854,12 +834,6 @@ closure_function(3, 1, boolean, nvme_probe,
         n->ioq_order--;
     nvme_debug("new controller (version %d.%d.%d), MQES %d, I/O queue order %d",
                NVME_VS_MJR(n->vs), NVME_VS_MNR(n->vs), NVME_VS_TER(n->vs), mqes, n->ioq_order);
-    /* The same PCI ID is also used by controllers that report NVMe 1.0.0
-     * (C3, C3D, C4A, N4) and do not need the late acknowledgement. */
-    n->defer_cq_head = (pci_get_vendor(d) == GOOGLE_NVME_VID) &&
-                       (pci_get_device(d) == GOOGLE_NVME_DID) &&
-                       (n->vs >= NVME_VER(1, 3, 0));
-    n->io_inflight = n->io_unacked = 0;
     n->cmds = allocate_vector(general, NVME_CID_MAX + 1);
     if (n->cmds == INVALID_ADDRESS) {
         msg_err("%s: failed to allocate request vector", func_ss);
