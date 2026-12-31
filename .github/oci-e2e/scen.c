@@ -101,13 +101,17 @@ static void shortread(void)
     P("short read=%d errno=%d nonzero bytes past the 100 received=%d", n, n < 0 ? errno : 0, junk);
 }
 
-static void oom(void)
+static void oom(long fixed)
 {
     static char b[1 << 20];
     memset(b, 'z', sizeof(b));
     struct sysinfo si;
     sysinfo(&si);
-    long mb = (si.freeram >> 20) * 38 / 100;
+    long mb = (si.freeram >> 20) * 40 / 100;
+    if (fixed)
+        mb = fixed;
+    else if (mb > 110)
+        mb = 110;
     P("free=%ld MB, writing %ld MB", (long)(si.freeram >> 20), mb);
     int fd = open(RW "/huge", O_CREAT | O_RDWR, 0644);
     for (long i = 0; i < mb; i++)
@@ -126,11 +130,11 @@ static void *sync_thread(void *a)
     return 0;
 }
 
-static void stack(void)
+static void stack(int count)
 {
     int fd = open(RW "/sparse", O_CREAT | O_RDWR, 0644);
     int n = 0;
-    for (int i = 0; i < 3000; i++)
+    for (int i = 0; i < count; i++)
         n += pwrite(fd, "x", 1, i * 8192L);
     P("dirty ranges=%d", n);
     pthread_t t;
@@ -194,9 +198,13 @@ int main(int argc, char **argv)
     else if (!strcmp(s, "short"))
         shortread();
     else if (!strcmp(s, "oom"))
-        oom();
+        oom(0);
+    else if (!strncmp(s, "big", 3))
+        oom(atol(s + 3));
     else if (!strcmp(s, "stack"))
-        stack();
+        stack(3000);
+    else if (!strcmp(s, "stackfew"))
+        stack(20);
     else if (!strcmp(s, "stall"))
         stall();
     else if (!strcmp(s, "authstall"))

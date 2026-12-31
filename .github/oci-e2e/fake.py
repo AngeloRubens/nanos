@@ -101,7 +101,7 @@ class H(BaseHTTPRequestHandler):
             lm = [('last-modified', self.date_time_string()), ('etag', 'fake')]
             if m == 'PUT' and len(body) > 2097152 and os.path.exists(sys.argv[1] + '/reject'): return self.reply(403, b'{}')
             if key == 'blackhole' and m == 'HEAD': time.sleep(100000)
-            if m == 'PUT' and body and ((key == 'old' and SC in ('rename', 'unlink', 'trunc')) or (key == 'sparse' and SC == 'stack')):
+            if m == 'PUT' and body and ((key == 'old' and SC in ('rename', 'unlink', 'trunc')) or (key == 'sparse' and SC.startswith('stack'))):
                 time.sleep(12)
             if m == 'PUT': store[key] = body; log('STORED', key, len(body)); return self.reply(200)
             if key not in store: return self.reply(404, b'{"code":"ObjectNotFound"}', head=m == 'HEAD')

@@ -12,7 +12,7 @@ S=$!
 sleep 1
 cp /usr/share/AAVMF/AAVMF_VARS.fd $W/vars.fd
 : > $W/console.log
-timeout 600 qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 1 -m $([ $3 = oom ] && echo 512M || echo 2G) -display none \
+timeout 600 qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 1 -m $([ $3 = oom ] && echo 300M || echo 2G) -display none \
   -serial file:$W/console.log -monitor none \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
   -drive if=pflash,format=raw,file=$W/vars.fd \
