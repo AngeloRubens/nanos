@@ -62,7 +62,7 @@ static void gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
     int seg_count = 0;
     for (struct pbuf *q = p; q != NULL; q = q->next)
         seg_count++;
-    if (seg_count > GVE_TX_MAX_DATA_DESCS || p->tot_len > GVE_TX_MAX_PKT_LEN)
+    if (p->tot_len > GVE_TX_MAX_PKT_LEN)
         return;     /* drop: no room is reserved for it */
 
     u32 slot = tx->head & tx->mask;
@@ -104,11 +104,6 @@ static void gve_tx_write_rda(gve_tx_queue tx, struct pbuf *p)
     int seg_count = 0;
     for (struct pbuf *q = p; q; q = q->next)
         seg_count++;
-    if (seg_count > GVE_TX_MAX_DATA_DESCS) {
-        pbuf_free(p);
-        return;
-    }
-
     u32 pkt_slot = tx->head & tx->mask;
     struct gve_tx_pkt_desc *pkt = &tx->desc[pkt_slot].pkt;
     tx->pending[pkt_slot]    = p;  /* uses the ref from br-enqueue */
@@ -238,9 +233,11 @@ static err_t gve_linkoutput_gqi(struct netif *netif, struct pbuf *p)
     boolean is_empty = queue_empty(tx->br);
     /* Take the reference before publishing p: a drain on another CPU may free
      * it right after the dequeue (QPL copy). */
-    pbuf_ref(p);
+    p = gve_tx_hold(p);
+    if (!p)
+        return ERR_MEM;
     if (!enqueue(tx->br, p)) {
-        pbuf_free(p);   /* drop our ref; lwIP still owns p */
+        pbuf_free(p);   /* drop ours; lwIP still owns its own */
         return ERR_MEM;
     }
     if (is_empty && spin_try(&tx->ring_mtx)) {
