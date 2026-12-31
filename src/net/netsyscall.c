@@ -7,6 +7,7 @@
 
 #include <unix_internal.h>
 #include <lwip.h>
+#include "lwip/sys.h"
 #include <lwip/priv/tcp_priv.h>
 #include <lwip/udp.h>
 #include <net_system_structs.h>
