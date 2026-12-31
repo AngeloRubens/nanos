@@ -89,6 +89,8 @@ typedef struct netsock {
     int napi_id;
     err_t lwip_error;             /* lwIP error code; ERR_OK if normal */
     u32 dbg_enq_ms;               /* benchmark only: when it entered the accept queue */
+    u32 dbg_rx_ms;                /* benchmark only: oldest data not yet read, 0 if none */
+    u32 dbg_rd_ms;                /* benchmark only: data read and not yet answered, 0 if none */
     u8 ipv6only:1;
     union {
 	struct {
@@ -431,13 +433,25 @@ static void netsock_tcp_put(struct tcp_pcb * tcp_lw)
 
 /* benchmark only: time spent in the accept queue */
 static u32 tcp_dbg_queue[6];
+static u32 tcp_dbg_read[6];          /* data arrived -> read by the application */
+static u32 tcp_dbg_answer[6];        /* read -> first write */
+static u32 tcp_dbg_closed_unread[6];
+static u32 tcp_dbg_closed_unanswered[6];
+
+static void tcp_dbg_add(u32 *hist, u32 since_ms)
+{
+    fetch_and_add_32(&hist[tcp_dbg_bucket(sys_now() - since_ms)], 1);
+}
 
 /* benchmark only: print the lwIP counters when they changed, at most once per second */
 static void tcp_dbg_report(void)
 {
     static u64 last_ns;
     static u32 last_sum;
-    u32 sum = tcp_dbg_full_drop + tcp_dbg_synrcvd_expired + tcp_dbg_synack_rexmit + tcp_dbg_cookie_prev + tcp_dbg_cookie_sent + tcp_dbg_cookie_ok + tcp_dbg_normal_ok + tcp_dbg_syn_drop_backlog + tcp_dbg_ack_drop_backlog + tcp_dbg_max_pending;
+    u32 extra = 0;
+    for (int i = 0; i < 6; i++)
+        extra += tcp_dbg_read[i] + tcp_dbg_answer[i] + tcp_dbg_closed_unread[i] + tcp_dbg_closed_unanswered[i];
+    u32 sum = extra + tcp_dbg_full_drop + tcp_dbg_synrcvd_expired + tcp_dbg_synack_rexmit + tcp_dbg_cookie_prev + tcp_dbg_cookie_sent + tcp_dbg_cookie_ok + tcp_dbg_normal_ok + tcp_dbg_syn_drop_backlog + tcp_dbg_ack_drop_backlog + tcp_dbg_max_pending;
     for (int i = 0; i < 8; i++)
         sum += tcp_dbg_rst[i];
     u64 tn = nsec_from_timestamp(now(CLOCK_ID_MONOTONIC_RAW));
@@ -454,6 +468,12 @@ static void tcp_dbg_report(void)
             tcp_dbg_promote[3], tcp_dbg_promote[4], tcp_dbg_promote[5],
             tcp_dbg_queue[0], tcp_dbg_queue[1], tcp_dbg_queue[2],
             tcp_dbg_queue[3], tcp_dbg_queue[4], tcp_dbg_queue[5]);
+#define H(a) a[0], a[1], a[2], a[3], a[4], a[5]
+    rprintf("TCPDBG read %d %d %d %d %d %d answer %d %d %d %d %d %d\n",
+            H(tcp_dbg_read), H(tcp_dbg_answer));
+    rprintf("TCPDBG closedunread %d %d %d %d %d %d closedunanswered %d %d %d %d %d %d\n",
+            H(tcp_dbg_closed_unread), H(tcp_dbg_closed_unanswered));
+#undef H
     rprintf("TCPDBG syndrop %d ackdrop %d maxpend %d rst %d %d %d %d %d %d %d %d\n",
             tcp_dbg_syn_drop_backlog, tcp_dbg_ack_drop_backlog, tcp_dbg_max_pending,
             tcp_dbg_rst[0], tcp_dbg_rst[1], tcp_dbg_rst[2], tcp_dbg_rst[3],
@@ -664,6 +684,12 @@ static sysreturn sock_read_bh_internal(netsock s, struct msghdr *msg, boolean us
     context_clear_err(ctx);
 
   rx_done:
+    if (xfer_total && (s->sock.type == SOCK_STREAM) && !(flags & MSG_PEEK) && s->dbg_rx_ms) {
+        tcp_dbg_add(tcp_dbg_read, s->dbg_rx_ms);
+        s->dbg_rx_ms = 0;
+        if (!s->dbg_rd_ms)
+            s->dbg_rd_ms = sys_now() | 1;
+    }
     if (xfer_total) {
         if (s->sock.type == SOCK_STREAM)
             /* Calls to tcp_recved() may have enqueued new packets in the loopback interface. */
@@ -877,6 +903,10 @@ closure_function(6, 1, sysreturn, socket_write_tcp_bh,
     }
     context_clear_err(ctx);
   write_done:
+    if ((rv > 0) && s->dbg_rd_ms) {
+        tcp_dbg_add(tcp_dbg_answer, s->dbg_rd_ms);
+        s->dbg_rd_ms = 0;
+    }
     if (err == ERR_OK) {
         /* XXX prob add a flag to determine whether to continuously
            post data, e.g. if used by send/sendto... */
@@ -1272,6 +1302,10 @@ closure_func_basic(fdesc_close, sysreturn, socket_close,
     struct tcp_pcb *tcp_lw;
     switch (s->sock.type) {
     case SOCK_STREAM:
+        if (s->dbg_rx_ms)
+            tcp_dbg_add(tcp_dbg_closed_unread, s->dbg_rx_ms);
+        else if (s->dbg_rd_ms)
+            tcp_dbg_add(tcp_dbg_closed_unanswered, s->dbg_rd_ms);
         /* tcp_close() doesn't really stop everything synchronously; in order to
          * prevent any lwIP callback that might be called after tcp_close() from
          * using a stale reference to the socket structure, set the callback
@@ -1598,6 +1632,8 @@ static err_t tcp_input_lower(void *z, struct tcp_pcb *pcb, struct pbuf *p, err_t
         }
         s->sock.rx_len += p->tot_len;
         netsock_set_napi_id(s, p);
+        if (!s->dbg_rx_ms)
+            s->dbg_rx_ms = sys_now() | 1;
     }
     wakeup_sock(s, WAKEUP_SOCK_RX);
 
@@ -2194,6 +2230,7 @@ static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
     sn->info.tcp.lw = lw;
     tcp_ref(lw);
     sn->info.tcp.state = TCP_SOCK_OPEN;
+    sn->dbg_rx_ms = sn->dbg_rd_ms = 0;
     set_lwip_error(s, ERR_OK);
     tcp_arg(lw, sn);
     tcp_recv(lw, tcp_input_lower);
