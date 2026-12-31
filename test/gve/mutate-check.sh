@@ -155,6 +155,19 @@ N106 GQI-QPL rings are not sized to the registered-page budget|gve_adminq.c|s/wh
 N107 GQI-QPL queue count is not capped by the registered-page budget|gve_adminq.c|s/nq = (u32)MIN((u64)nq, fits);/(void)fits;/|scenario_gqi_qpl_budget
 N108 the turnup does not run the GQI RX service for an interrupt taken before the netif was up|gve_main.c|s/^            async_apply((thunk)\&adapter->rx\[i\].service);$/            (void)0;/|scenario_gqi_irq_before_netif_up
 N109 the DQO watchdog kicks an empty RX queue only above a count of 2|gve_main.c|s/if (rx->empty_rx_queue > 0) {/if (rx->empty_rx_queue > 2) {/|scenario_dqo_rx_alloc_fail_stall
+# Behaviour the tests read directly now that the driver keeps no counters.
+W1 a DQO refill that cannot allocate loses the buffer ID|gve_dqo.c|/^            if (!pb)$/{n;s/^                break;$/                { rx->next_to_use++; break; }/}|scenario_rx_alloc_fail
+W2 an unposted DQO buffer goes back to the free list|gve_dqo.c|/Spurious completion: no buffer posted/{n;n;s/goto advance;/{ rx->next_to_clean++; goto advance; }/}|scenario_rx_dqo_edge
+W3 an errored DQO packet is delivered|gve_dqo.c|s/^                if (rx_err) {$/                if (0) {/|scenario_rx_drop_eop,scenario_rx_dqo_edge
+W4 an errored GQI packet is delivered|gve_datapath.c|s/if (desc->flags_seq \& GVE_RXF_ERR) {/if (0) {/|scenario_gqi_rx_errors
+W5 a GQI buffer holding only the pad is delivered|gve_datapath.c|s/if (length <= pad) {/if (length < pad) {/|scenario_rx_gqi_edge
+W6 the held-page GQI fallback does not copy|gve_datapath.c|s/if (qpl_offset == (u64)qpl_index \* PAGESIZE) {/if (1) {/|scenario_gqi_rx_copy_fallback
+W7 a long drain rings only the tail doorbell|gve_dqo.c|s/if (++pkts >= GVE_TX_DOORBELL_BATCH) {/if (++pkts >= 100000) {/|scenario_tx_doorbell_batch
+W8 a long GQI drain rings only the tail doorbell|gve_datapath.c|s/if (++pkts >= GVE_TX_DOORBELL_BATCH) {/if (++pkts >= 100000) {/|scenario_tx_doorbell_batch
+W9 a stale completion tag retires|gve_dqo.c|s/^            if (tx->seg_counts\[tag\])$/            if (1)/|scenario_tx_stale_tag,scenario_tx_stale_types
+W10 an alternate miss retires the packet|gve_dqo.c|s/(c->completion_tag \& GVE_DQO_ALT_MISS_COMPL_BIT))) {$/0)) {/|scenario_tx_alt_miss
+W11 a descriptor completion is taken for a miss|gve_dqo.c|s/if (type == GVE_DQO_COMPL_TYPE_MISS /if (type == 4) { tx->miss_times[tag] = 1; } else if (type == GVE_DQO_COMPL_TYPE_MISS /|scenario_dqo_desc_completion
+W12 a failed create unregisters its page list at once|gve_adminq.c|/^  fail:$/{n;s/^    gve_release_rx_queue(adapter, rx, index);$/    gve_unregister_qpl(adapter, adapter->num_queues + index); gve_release_rx_queue(adapter, rx, index);/}|scenario_teardown_order
 "
 
 # Second pass: scenarios that exist only in the concurrency build
