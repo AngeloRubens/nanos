@@ -249,8 +249,9 @@ boolean gve_describe_device(gve adapter)
             u16 len = be16toh(opt->option_length);
             if ((u8 *)(opt + 1) + len > desc_end)
                 break;
-            /* As Linux: an option that requires a feature, or is shorter than
-             * its layout, is not used. */
+            /* An option that requires a feature, or is shorter than its
+             * layout, is not used, as in Linux.  Unlike Linux, one that runs
+             * past the descriptor only ends the walk. */
             boolean usable = !opt->required_features_mask;
             if (id == GVE_DEV_OPT_ID_DQO_RDA)
                 opt_dqo_rda |= usable && (len >= GVE_DEV_OPT_LEN_DQO_RDA);
@@ -419,7 +420,12 @@ void gve_free_device_resources(gve adapter)
     u32 nq = adapter->num_queues;
     struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
     cmd->opcode = htobe32(GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES);
-    gve_adminq_execute_cmd(adapter, cmd);
+    if (!gve_adminq_execute_cmd(adapter, cmd) && adapter->adminq_running) {
+        /* As for a refused destroy. */
+        msg_err("GVE: deconfigure refused by the device, status 0x%x",
+                be32toh(cmd->status));
+        adapter->adminq_running = false;
+    }
     gve_dma_free(adapter, adapter->irq_db_indices,
                sizeof(struct gve_irq_db) * GVE_IRQ_DB_COUNT(nq));
     adapter->irq_db_indices = NULL;
@@ -809,6 +815,8 @@ static boolean gve_create_tx_queue(gve adapter, gve_tx_queue tx,
     tx->running           = true;
     tx->event_counter_idx = be32toh(tx->q_res->counter_index);
     tx->db_idx            = be32toh(tx->q_res->db_index);
+    tx->irq_db_idx        = be32toh(adapter->irq_db_indices[
+        GVE_IRQ_DB_TX(adapter->num_queues, index)].index);
     gve_tx_init_gqi(tx);
     return true;
 
@@ -916,6 +924,19 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     return false;
 }
 
+/* Release the chains behind pool pbufs only the driver holds.  A freed chain
+ * can release another buffer of the pool: repeat. */
+static void gve_rx_unchain_pool(gve_rx_queue rx)
+{
+    boolean unchained;
+    do {
+        unchained = false;
+        for (u32 i = 0; i < rx->qpl_count; i++)
+            if (rx->pbufs[i].ref == 1 && gve_rx_unchain(&rx->pbufs[i]))
+                unchained = true;
+    } while (unchained);
+}
+
 static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
                                   u32 index)
 {
@@ -930,31 +951,28 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
         rx->ctx_head = NULL;
     }
 
-    /* A freed chain can release another buffer of the pool: repeat. */
-    boolean unchained;
-    do {
-        unchained = false;
-        for (u32 i = 0; i < rx->qpl_count; i++)
-            if (rx->pbufs[i].ref == 1 && gve_rx_unchain(&rx->pbufs[i]))
-                unchained = true;
-    } while (unchained);
+    gve_rx_unchain_pool(rx);
 
     /* Bounded wait for delivered pbufs: lwIP may keep them in a receive
      * buffer. */
-    boolean held = false;
     for (u32 i = 0; i < rx->qpl_count; i++) {
         struct pbuf *pb = &rx->pbufs[i];
         for (int retries = 1000; pb->ref > 1 && retries > 0; retries--)
             read_barrier();
-        if (pb->ref > 1)
-            held = true;
     }
+    /* A head dropped during the wait left its chain behind. */
+    gve_rx_unchain_pool(rx);
+    boolean held = false;
+    for (u32 i = 0; i < rx->qpl_count; i++)
+        if (rx->pbufs[i].ref > 1)
+            held = true;
     if (held) {
         /* The pbuf structs are in rx->pbufs and their data in the page list:
          * freeing either would leave the stack a dangling pointer.
          * Leak both. */
         msg_err("GVE: RX teardown: queue %d still has buffers held by the "
-                "stack; leaking its pbuf pool and page list", index);
+                "stack; leaking its pbuf pool, page list and chained buffers",
+                index);
         if (!adapter->raw_addressing)
             gve_qpl_unregister_later(adapter, adapter->num_queues + index,
                                      NULL, 0, NULL, 0);
@@ -1063,6 +1081,8 @@ static boolean gve_create_tx_queue_dqo(gve adapter,
     tx->running          = true;
     tx->last_re_idx      = 0;
     tx->db_idx           = be32toh(tx->q_res->db_index);
+    tx->irq_db_idx       = be32toh(adapter->irq_db_indices[
+        GVE_IRQ_DB_TX(adapter->num_queues, index)].index);
     for (u16 i = 0; i < desc_cnt; i++)
         tx->free_tags[i] = i;
     tx->tags_ntu = 0;

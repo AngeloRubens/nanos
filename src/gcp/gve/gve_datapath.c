@@ -145,6 +145,17 @@ static boolean gve_tx_write_rda(gve_tx_queue tx, struct pbuf *p)
     return true;
 }
 
+/* Ask for an interrupt on the next completion.  Returns true if one arrived
+ * before the interrupt was armed. */
+static boolean gve_tx_irq_arm_gqi(gve_tx_queue tx)
+{
+    pci_bar_write_4(&tx->adapter->db_bar, tx->irq_db_idx * sizeof(u32),
+                    GVE_IRQ_ACK | GVE_IRQ_EVENT);
+    memory_barrier();
+    return be32toh(tx->adapter->event_counters[tx->event_counter_idx]) !=
+           tx->tail;
+}
+
 /* Called with ring_mtx held.  Returns true if the caller, after unlocking,
  * must queue the enqueue task for the completions left. */
 static boolean gve_tx_drain_gqi(gve_tx_queue tx)
@@ -159,15 +170,15 @@ static boolean gve_tx_drain_gqi(gve_tx_queue tx)
 
     if (!tx->running) {
         u32 free = adapter->tx_desc_cnt - (tx->head - tx->tail);
-        if (free < GVE_TX_RESUME_THRESH)
-            return more;
-        tx->running = true;
-        memory_barrier();
+        if (free >= GVE_TX_RESUME_THRESH) {
+            tx->running = true;
+            memory_barrier();
+        }
     }
 
     u32 pkts = 0;
     struct pbuf *p;
-    while ((p = dequeue(tx->br)) != INVALID_ADDRESS) {
+    while (tx->running && (p = dequeue(tx->br)) != INVALID_ADDRESS) {
         boolean sent  = qpl ? gve_tx_write_qpl(tx, p)
                             : gve_tx_write_rda(tx, p);
         if (!sent) {
@@ -196,6 +207,9 @@ static boolean gve_tx_drain_gqi(gve_tx_queue tx)
                         tx->db_idx * sizeof(u32),
                         htobe32(tx->head));
     }
+    /* A stopped queue has packets waiting for completions. */
+    if (!tx->running && !more)
+        more = gve_tx_irq_arm_gqi(tx);
     return more;
 }
 
@@ -368,6 +382,7 @@ closure_func_basic(thunk, void, gve_rx_service)
                 if (qpl_offset == (u64)qpl_index * PAGESIZE) {
                     p = &rx->pbufs[qpl_index];
                     gve_rx_unchain(p);
+                    p->flags = 0;   /* set by the stack */
                     p->payload = payload;
                     p->len = p->tot_len = frag_len;
                     pbuf_ref(p);

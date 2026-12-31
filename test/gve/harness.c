@@ -427,7 +427,7 @@ void async_apply_bh(thunk t)
 {
     sched_log(t);
     if (t == g_reset_watch)
-        g_resets++;
+        __atomic_fetch_add(&g_resets, 1, __ATOMIC_RELAXED);
     if (g_bh_hook)
         g_bh_hook(t);
     if (g_defer_bh) {
@@ -640,6 +640,18 @@ static u32  g_op_count[64];
 /* Real device rules: g_dev_strict_teardown refuses unregister of page list 0
  * while queues exist, and deconfigure while lists are registered; g_dev_rss_c4
  * refuses RSS tables naming more than two queues. */
+/* Interrupt model.  Notify block doorbells are at index H_IRQ_DB and up, apart
+ * from the ring doorbells.  A TX interrupt is raised only while the driver has
+ * it armed: one that a masked block would have raised is lost. */
+#define H_IRQ_DB  16
+#define H_NIRQ    (2 * GVE_MAX_IO_QUEUES + 1)
+static boolean g_irq_armed[H_NIRQ];
+static u32 g_irq_writes[H_NIRQ];
+static thunk g_msix_handlers[H_NIRQ];
+/* Run before an arming or masking write takes effect. */
+static void (*g_irq_arm_hook)(u32 n);
+static void (*g_irq_mask_hook)(u32 n);
+void (*g_rb_hook)(void);
 /* Called with every write to the doorbell BAR (null = none). */
 static void (*g_db_hook)(u64 offset, u32 val);
 static boolean g_dev_strict_teardown = true;
@@ -885,6 +897,12 @@ static void adminq_process_inner(struct gve_adminq_command *cmd)
             cmd->status = htobe32(GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT);
             return;
         }
+        struct gve_irq_db *db = pointer_from_u64(
+            be64toh(cmd->cfg_dev_resources.irq_db_addr));
+        for (u32 i = 0; i < n && i < H_NIRQ; i++) {
+            db[i].index = htobe32(H_IRQ_DB + i);
+            g_irq_armed[i] = false;
+        }
         break;
     }
     case GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES:
@@ -943,6 +961,8 @@ u64  pci_setup_msix_aff(pci_dev dev, int s, thunk h, sstring n, range a)
         g_msix_slots[g_msix_nslots++] = s;
     if (s >= 0 && s < (int)(sizeof(g_msix_configured) / sizeof(g_msix_configured[0])))
         g_msix_configured[s] = true;
+    if (s >= 0 && s < H_NIRQ)
+        g_msix_handlers[s] = h;
     return 0;
 }
 void pci_teardown_msix(pci_dev dev, int msi_slot)
@@ -1141,6 +1161,20 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
         }
         return;
     }
+    u64 irq = offset / sizeof(u32) - H_IRQ_DB;
+    if (offset >= H_IRQ_DB * sizeof(u32) && irq < H_NIRQ) {
+        /* GQI ACK|EVENT or a DQO ITR word with the enable bit. */
+        boolean arm = val == (GVE_IRQ_ACK | GVE_IRQ_EVENT) || (val & 1);
+        if (arm && g_irq_arm_hook)
+            g_irq_arm_hook(irq);
+        if (val == GVE_IRQ_MASK && g_irq_mask_hook)
+            g_irq_mask_hook(irq);
+        __atomic_store_n(&g_irq_armed[irq], arm, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_irq_writes[irq], 1, __ATOMIC_RELAXED);
+        if (g_db_hook)
+            g_db_hook(offset, val);
+        return;
+    }
     if (g_db_hook)
         g_db_hook(offset, val);
     /* Doorbell BAR — telemetry only.  Atomic so concurrent service/drain
@@ -1191,6 +1225,7 @@ static void make_tx_dqo_mode(gve adapter, gve_tx_dqo_queue tx, u16 desc_cnt,
     tx->running = true;
     tx->last_re_idx = 0;
     tx->db_idx = 0;
+    tx->irq_db_idx = H_IRQ_DB;
     for (u16 i = 0; i < desc_cnt; i++)
         tx->free_tags[i] = i;
     tx->tags_ntu = 0;
@@ -1801,6 +1836,7 @@ static void make_tx_gqi(gve adapter, gve_tx_queue tx, u16 desc_cnt)
     tx->running = true;
     tx->event_counter_idx = 0;
     tx->db_idx = 0;
+    tx->irq_db_idx = H_IRQ_DB;
     gve_tx_init_gqi(tx);
 }
 
@@ -2784,11 +2820,13 @@ static void scenario_setup_failpaths(void)
           g_msix_unbalanced_teardown);
     CHECK(!g_msix_enabled, "MSI-X still enabled after a mgmt setup failure");
 
-    /* RX MSI-X setup fails (mgmt ok, first RX slot fails -> teardown). */
+    /* RX MSI-X setup fails (mgmt and TX slot ok -> teardown of both). */
     gve d = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
-    g_msix_setup_fail_after = 1;
+    g_msix_setup_fail_after = 2;
     CHECK(!apply((netif_dev_setup)&d->ndev.setup, (tuple)0),
           "setup fails when RX MSI-X setup fails");
+    for (u32 i = 0; i < 3; i++)
+        CHECK(!g_msix_configured[i], "MSI-X slot %d left configured", i);
     g_msix_setup_fail_after = -1;
 
     /* The error path must tear down only the MSI-X slots it configured. */
@@ -5373,7 +5411,8 @@ static void scenario_watchdog_rotation(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 64: management vector at slot 2N, RX at N..2N-1, none for TX. */
+/* Scenario 64: TX at slots 0..N-1, RX at N..2N-1, management at 2N.  Each TX
+ * handler runs its own queue's drain. */
 static void scenario_msix_layout(void)
 {
     rprintf("scenario_msix_layout\n");
@@ -5382,21 +5421,29 @@ static void scenario_msix_layout(void)
     gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 4);
     u32 nq = a->num_queues;
     CHECK(nq == 4, "4 queues (got %d)", nq);
-    CHECK(g_msix_nslots == (int)(nq + 1),
-          "nq+1 MSI-X handlers installed (mgmt + one per RX queue), got %d",
-          g_msix_nslots);
+    CHECK(g_msix_nslots == (int)(2 * nq + 1),
+          "2nq+1 MSI-X handlers installed, got %d", g_msix_nslots);
     CHECK(g_msix_slots[0] == (int)(2 * nq),
           "management IRQ at slot 2N=%d (got %d)", 2 * nq, g_msix_slots[0]);
-    boolean rx_ok = true;
-    for (u32 i = 0; i < nq; i++) {
+    boolean all = true;
+    for (u32 i = 0; i < 2 * nq; i++) {
         boolean found = false;
         for (int j = 1; j < g_msix_nslots; j++)
-            if (g_msix_slots[j] == (int)(nq + i))
+            if (g_msix_slots[j] == (int)i)
                 found = true;
         if (!found)
-            rx_ok = false;
+            all = false;
     }
-    CHECK(rx_ok, "each RX queue i has an MSI-X handler at slot N+i");
+    CHECK(all, "each TX and RX queue has an MSI-X handler at its slot");
+    for (u32 i = 0; i < nq; i++) {
+        g_defer_bh = 1;
+        sched_reset();
+        apply(g_msix_handlers[i]);
+        g_defer_bh = 0;
+        CHECK(deferred_count((thunk)&a->tx_dqo[i].enqueue_task) == 1,
+              "the handler of slot %d does not run TX queue %d", i, i);
+        sched_reset();
+    }
     total_processors = saved_tp;
 }
 
@@ -8114,10 +8161,13 @@ static void scenario_reset_refused_teardown(void)
             CHECK(iz >= 0, "case %u: the reset released the admin queue", c);
             int fe = ev_first_free(ec), fi = ev_first_free(irq),
                 fd = ev_first_free(desc);
-            CHECK(fe >= 0 && fe < iz && fi >= 0 && fi < iz && fd >= 0 &&
-                  fd < iz, "case %u: the device resources and the TX ring were "
-                  "freed at index %d %d %d, the release is at %d: a refusal "
-                  "was treated as a dead admin queue", c, fe, fi, fd, iz);
+            /* DECONFIGURE is refused in every case (an unregister refusal
+             * leads to it): the TX ring goes before the release, what the
+             * device resources hold only after it */
+            CHECK(fd >= 0 && fd < iz, "case %u: the TX ring was freed at index "
+                  "%d, the release is at %d", c, fd, iz);
+            CHECK(fe > iz && fi > iz, "case %u: the device resources were "
+                  "freed at index %d %d, the release is at %d", c, fe, fi, iz);
             CHECK(b->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
                   "case %u: the reset with the record heap completed", c);
         }
@@ -8676,13 +8726,13 @@ static boolean same_scenario(const char *a, const char *b)
 
 /* The stack chains pbufs behind an in-place one (tcp_receive does that when a
  * hole is filled) and frees only the head. */
-static struct pbuf *g_chain_got[3];
+static struct pbuf *g_chain_got[4];
 static int g_chain_n, g_chain_stale;
 static void chain_input_hook(struct pbuf *p)
 {
     if (p->next)
         g_chain_stale++;
-    if (g_chain_n < 3)
+    if (g_chain_n < 4)
         g_chain_got[g_chain_n++] = p;
 }
 
@@ -8739,16 +8789,17 @@ static void scenario_rx_chain_teardown(void)
     g_input_hold = 1;
     gqi_rx_cursor = 0;
     gqi_dev_in_packet = false;
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 4; i++)
         gqi_dev_rx_complete(rx, 100, 0);
     apply((thunk)&rx->service);
     g_input_hold = 0;
     g_input_hook = NULL;
-    CHECK(g_chain_n == 3, "packets delivered (%d)", g_chain_n);
+    CHECK(g_chain_n == 4, "packets delivered (%d)", g_chain_n);
     pbuf_cat(g_chain_got[1], make_pkt(100));
     pbuf_cat(g_chain_got[2], g_chain_got[1]);
+    pbuf_cat(g_chain_got[3], g_chain_got[2]);
     pbuf_free(g_chain_got[0]);
-    pbuf_free(g_chain_got[2]);
+    pbuf_free(g_chain_got[3]);
     g_rec_nfrees = 0;
     a->general = record_heap();
     gve_teardown_queues(a);
@@ -8784,6 +8835,8 @@ static u64 retry_alloc(struct heap *h, bytes b)
     if (g_retry_phase == 2 && !a->rx[0].desc) {
         g_retry_phase = 3;
         g_retry_fault = trap_call(retry_service, &a->rx[0]);
+        if (g_retry_fault)      /* the trap left the lock taken */
+            spin_lock_init(&a->rx[0].service_lock);
         a->event_counters[a->rx[0].event_counter_idx] = 0;
     }
     return gh->alloc(gh, b);
@@ -9108,6 +9161,338 @@ static void scenario_tx_cleanup_continues_dqo(void)
     }
 }
 
+/* ---- TX completion interrupt ----
+ * The device works after the doorbell, never inside it: it completes what it
+ * holds when the test says so, and interrupts only if armed. */
+
+static u32 g_dev_fetch[GVE_MAX_IO_QUEUES], g_dev_cq[GVE_MAX_IO_QUEUES];
+/* Complete every packet the DQO device was given. */
+static void h_dqo_complete(gve a, u32 q)
+{
+    gve_tx_dqo_queue tx = &a->tx_dqo[q];
+    u32 size = tx->mask + 1;
+    for (; g_dev_fetch[q] != tx->head; g_dev_fetch[q]++) {
+        struct gve_tx_pkt_desc_dqo *d = &tx->desc[g_dev_fetch[q] & tx->mask];
+        if ((d->dtype_flags & 0x1f) != GVE_DQO_TX_DTYPE_PKT ||
+            !(d->dtype_flags & GVE_DQO_TX_EOP))
+            continue;
+        u32 n = g_dev_cq[q]++;
+        struct gve_tx_compl_desc_dqo *c = &tx->compl[n & tx->mask];
+        c->completion_tag = d->compl_tag;
+        c->id_type_gen =
+            (GVE_DQO_COMPL_TYPE_PKT << GVE_DQO_COMPL_TYPE_SHIFT) |
+            (((n / size) & 1) ? 0 : GVE_DQO_COMPL_GEN_BIT);
+    }
+}
+
+static void h_complete(gve a, u32 q)
+{
+    if (a->dqo)
+        h_dqo_complete(a, q);
+    else
+        gqi_dev_tx_complete_all(a, &a->tx[q]);
+}
+static queue h_br(gve a)
+{
+    return a->dqo ? a->tx_dqo[0].br : a->tx[0].br;
+}
+static thunk h_enqueue_task(gve a)
+{
+    return a->dqo ? (thunk)&a->tx_dqo[0].enqueue_task :
+           (thunk)&a->tx[0].enqueue_task;
+}
+static boolean h_tx_irq(gve a)
+{
+    if (!g_irq_armed[0])
+        return false;
+    if (a->dqo)
+        g_irq_armed[0] = false;     /* the DQO device masks it */
+    apply(g_msix_handlers[0]);
+    return true;
+}
+
+#define H_TXN 1000
+static struct pbuf *g_txp[H_TXN];
+static void h_send(gve a)
+{
+    for (int i = 0; i < H_TXN; i++) {
+        g_txp[i] = make_pkt(64);
+        a->ndev.n.linkoutput(&a->ndev.n, g_txp[i]);
+    }
+}
+static gve h_tx_bring_up(u16 opt)
+{
+    gve a = bring_up(opt, 1);
+    g_dev_fetch[0] = g_dev_cq[0] = 0;
+    g_irq_writes[0] = 0;
+    return a;
+}
+/* Retire what is left and drop the test's references. */
+static void h_tx_finish(gve a)
+{
+    for (int i = 0; i < 20; i++) {
+        h_complete(a, 0);
+        apply(h_enqueue_task(a));
+    }
+    for (int i = 0; i < H_TXN; i++)
+        pbuf_free(g_txp[i]);
+}
+/* Completions and interrupts until the software ring is empty.  Returns the
+ * number of interrupts. */
+static int h_irq_loop(gve a, int f)
+{
+    int irqs = 0;
+    for (int i = 0; i < 100 && !queue_empty(h_br(a)); i++) {
+        g_defer_bh = g_defer_async = 1;
+        sched_reset();
+        h_complete(a, 0);
+        if (h_tx_irq(a)) {
+            irqs++;
+            CHECK(!g_irq_armed[0], "format %d: the interrupt stays unmasked "
+                  "after it fired", f);
+        }
+        drain_deferred();
+        g_defer_bh = g_defer_async = 0;
+    }
+    return irqs;
+}
+
+/* More packets than the ring holds, then silence: completion interrupts alone
+ * send the rest, and the interrupt is used only while packets wait. */
+static void scenario_tx_irq_drains(void)
+{
+    rprintf("scenario_tx_irq_drains\n");
+    static const u16 fmts[] = { 0, GVE_DEV_OPT_ID_GQI_RDA, GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_DQO_QPL };
+    int saved_tp = total_processors;
+    for (int f = 0; f < (int)(sizeof(fmts) / sizeof(fmts[0])); f++) {
+        gve a = h_tx_bring_up(fmts[f]);
+        int live0 = pbufs_live;
+        struct pbuf *one = make_pkt(64);
+        a->ndev.n.linkoutput(&a->ndev.n, one);
+        h_complete(a, 0);
+        apply(h_enqueue_task(a));
+        CHECK(g_irq_writes[0] == 0, "format %d: the interrupt of a queue with "
+              "room was touched", f);
+        h_send(a);
+        CHECK(!queue_empty(h_br(a)), "format %d: the ring overflowed", f);
+        CHECK(g_irq_armed[0], "format %d: not armed with packets waiting", f);
+        int irqs = h_irq_loop(a, f);
+        CHECK(queue_empty(h_br(a)), "format %d: %d packets wait after %d "
+              "interrupts", f, (int)queue_length(h_br(a)), irqs);
+        CHECK(irqs > 0 && !g_irq_armed[0], "format %d: %d interrupts, armed "
+              "%d with nothing waiting", f, irqs, g_irq_armed[0]);
+        h_tx_finish(a);
+        pbuf_free(one);
+        CHECK(pbufs_live == live0, "format %d: pbufs leaked (%d)", f,
+              pbufs_live - live0);
+    }
+    total_processors = saved_tp;
+}
+
+/* Every time, the device completes just before the arming takes effect, so no
+ * interrupt follows. */
+static gve g_race_a;
+static void h_race_hook(u32 n)
+{
+    if (n == 0)
+        h_complete(g_race_a, 0);
+}
+static void scenario_tx_irq_race(void)
+{
+    rprintf("scenario_tx_irq_race\n");
+    static const u16 fmts[] = { 0, GVE_DEV_OPT_ID_GQI_RDA, GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_DQO_QPL };
+    int saved_tp = total_processors;
+    for (int f = 0; f < (int)(sizeof(fmts) / sizeof(fmts[0])); f++) {
+        gve a = h_tx_bring_up(fmts[f]);
+        h_send(a);
+        CHECK(!queue_empty(h_br(a)) && g_irq_armed[0],
+              "format %d: packets waiting and armed", f);
+        g_race_a = a;
+        g_irq_arm_hook = h_race_hook;
+        g_defer_bh = g_defer_async = 1;
+        sched_reset();
+        h_complete(a, 0);
+        CHECK(h_tx_irq(a), "format %d: first interrupt", f);
+        drain_deferred();
+        g_defer_bh = g_defer_async = 0;
+        g_irq_arm_hook = 0;
+        CHECK(queue_empty(h_br(a)), "format %d: %d packets wait: a completion "
+              "that came before the arming was missed", f,
+              (int)queue_length(h_br(a)));
+        h_tx_finish(a);
+    }
+    total_processors = saved_tp;
+}
+
+/* A sender on another CPU fills the ring between the link update of setup and
+ * the turnup's mask write. */
+static gve g_tm_a;
+static boolean g_tm_sent;
+static void h_tm_hook(u32 n)
+{
+    if (n == 0 && !g_tm_sent) {
+        g_tm_sent = true;
+        h_send(g_tm_a);
+    }
+}
+static void scenario_tx_irq_turnup_mask(void)
+{
+    rprintf("scenario_tx_irq_turnup_mask\n");
+    int saved_tp = total_processors;
+    gve a = bring_up_probe_only(0, 1);
+    g_tm_a = a;
+    g_tm_sent = false;
+    g_irq_mask_hook = h_tm_hook;
+    boolean ok = apply((netif_dev_setup)&a->ndev.setup, (tuple)0);
+    g_irq_mask_hook = 0;
+    CHECK(ok && g_tm_sent, "setup masked the TX interrupt");
+    CHECK(!queue_empty(h_br(a)), "the ring overflowed during the turnup");
+    h_irq_loop(a, 0);
+    CHECK(queue_empty(h_br(a)), "%d packets wait: the turnup mask undid the "
+          "arming", (int)queue_length(h_br(a)));
+    h_tx_finish(a);
+    total_processors = saved_tp;
+}
+
+/* The stack drops the head of a chain while the queue destroy waits for it. */
+static struct pbuf *g_late_got[2], *g_late_release;
+static int g_late_n, g_late_barriers;
+static void h_late_input(struct pbuf *p)
+{
+    if (g_late_n < 2)
+        g_late_got[g_late_n++] = p;
+}
+static void h_late_barrier(void)
+{
+    /* The first pass over the 256 buffers takes under 300 barriers, the wait
+     * for one held buffer 1000. */
+    if (++g_late_barriers == 300 && g_late_release) {
+        struct pbuf *p = g_late_release;
+        g_late_release = 0;
+        pbuf_free(p);
+    }
+}
+static void scenario_rx_late_release(void)
+{
+    rprintf("scenario_rx_late_release\n");
+    int saved_tp = total_processors;
+    for (int pool_tail = 0; pool_tail < 2; pool_tail++) {
+        gve a = bring_up(0, 1);
+        gve_rx_queue rx = &a->rx[0];
+        void *pool = rx->pbufs;
+        int live0 = pbufs_live;
+        CHECK(rx->qpl_count == 256, "pool of 256 (%d)", rx->qpl_count);
+        g_late_n = 0;
+        g_input_hook = h_late_input;
+        g_input_hold = 1;
+        gqi_rx_cursor = 0;
+        gqi_dev_in_packet = false;
+        for (int i = 0; i < 1 + pool_tail; i++)
+            gqi_dev_rx_complete(rx, 100, 0);
+        apply((thunk)&rx->service);
+        g_input_hold = 0;
+        g_input_hook = 0;
+        CHECK(g_late_n == 1 + pool_tail, "delivered (%d)", g_late_n);
+        pbuf_cat(g_late_got[0], pool_tail ? g_late_got[1] : make_pkt(100));
+        g_late_release = g_late_got[0];
+        g_late_barriers = 0;
+        g_rec_nfrees = 0;
+        a->general = record_heap();
+        g_rb_hook = h_late_barrier;
+        gve_teardown_queues(a);
+        g_rb_hook = 0;
+        a->general = gh;
+        CHECK(!g_late_release, "the head was released during the teardown");
+        CHECK(was_freed(pool), "pool_tail %d: the stack holds nothing, but "
+              "the pool was leaked", pool_tail);
+        CHECK(pbufs_live == live0, "pool_tail %d: a chained pbuf was never "
+              "freed (%d live, %d before)", pool_tail, pbufs_live, live0);
+    }
+    total_processors = saved_tp;
+}
+
+/* A flag the stack sets on an in-place pbuf (0x20 is PBUF_FLAG_TCP_FIN) must
+ * not come back with a later packet. */
+static int g_flagged;
+static void h_flags_input(struct pbuf *p)
+{
+    if (p->flags & 0x20)
+        g_flagged++;
+}
+static void scenario_rx_stale_flags(void)
+{
+    rprintf("scenario_rx_stale_flags\n");
+    gve a = make_adapter_gqi(false);
+    gve_rx_queue rx = &a->rx[0];
+    make_rx_gqi(a, rx, 64);
+    g_input_hold = 1;
+    gqi_dev_rx_complete(rx, 100, 0);
+    apply((thunk)&rx->service);
+    g_input_hold = 0;
+    CHECK(g_last_input == &rx->pbufs[0], "delivered in place");
+    g_last_input->flags |= 0x20;
+    pbuf_free(g_last_input);
+    g_flagged = 0;
+    g_input_hook = h_flags_input;
+    for (int i = 0; i < 3 * 64; i++) {
+        gqi_dev_rx_complete(rx, 100, 0);
+        apply((thunk)&rx->service);
+    }
+    g_input_hook = 0;
+    CHECK(g_flagged == 0, "%d of 192 packets were delivered with the flag of "
+          "an earlier packet", g_flagged);
+}
+
+/* The device requests a reset right after setup has set DEVICE_RUNNING, and
+ * that reset fails (mode 2). */
+static int g_sf_mode, g_sf_ran;
+void __real_register_timer(timerqueue tq, timer t, clock_id id,
+                           timestamp val, boolean absolute,
+                           timestamp interval, timer_handler n);
+void __wrap_register_timer(timerqueue tq, timer t, clock_id id,
+                           timestamp val, boolean absolute,
+                           timestamp interval, timer_handler n)
+{
+    if (g_sf_mode) {
+        gve a = g_life_netif->state;
+        g_sf_ran = 1;
+        g_dev_status = GVE_DEVICE_STATUS_RESET;
+        if (g_sf_mode == 2)
+            g_adminq_fail_op = GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES;
+        apply((thunk)&a->mgmt_irq_handler);
+        g_adminq_fail_op = 0;
+        g_dev_status = GVE_DEVICE_STATUS_LINK_STATUS;
+    }
+    __real_register_timer(tq, t, id, val, absolute, interval, n);
+}
+static void h_sf_bring_up(void *arg) { bring_up(0, 1); }
+static void scenario_setup_failed_reset(void)
+{
+    rprintf("scenario_setup_failed_reset\n");
+    int saved_tp = total_processors;
+    for (int mode = 1; mode < 3; mode++) {
+        g_sf_mode = mode;
+        g_sf_ran = 0;
+        int fault = trap_call(h_sf_bring_up, 0);
+        g_sf_mode = 0;
+        g_dev_status = 0;
+        gve a = g_life_netif->state;
+        CHECK(g_sf_ran, "mode %d: the reset ran inside setup", mode);
+        CHECK(!fault, "mode %d: setup dereferenced what the failed reset had "
+              "freed", mode);
+        if (fault)
+            spin_lock_init(&a->global_lock);
+        else if (mode == 1)
+            CHECK(!gve_dead(a), "control: the reset worked");
+        else
+            CHECK(gve_dead(a) && !(a->ndev.n.flags & NETIF_FLAG_LINK_UP),
+                  "mode 2: dead %d, link flag 0x%x", gve_dead(a),
+                  a->ndev.n.flags & NETIF_FLAG_LINK_UP);
+        reset_knobs_clear();
+    }
+    total_processors = saved_tp;
+}
+
 int main(int argc, char **argv)
 {
     /* All scenarios; "gve_harness <name>" runs one (used by mutate-check.sh). */
@@ -9186,6 +9571,12 @@ int main(int argc, char **argv)
         S(scenario_tx_cleanup_budget),
         S(scenario_watchdog_rotation),
         S(scenario_msix_layout),
+        S(scenario_tx_irq_drains),
+        S(scenario_tx_irq_race),
+        S(scenario_tx_irq_turnup_mask),
+        S(scenario_rx_late_release),
+        S(scenario_rx_stale_flags),
+        S(scenario_setup_failed_reset),
         S(scenario_rx_teardown_stack_ref),
         S(scenario_watchdog_no_free),
         S(scenario_gqi_slot_clamp),

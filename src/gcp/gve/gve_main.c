@@ -65,6 +65,24 @@ closure_func_basic(thunk, void, gve_mgmt_irq)
     async_apply_bh((thunk)&adapter->link_task);
 }
 
+/* TX interrupts are armed only while packets wait for room.  The GQI one is
+ * masked here, the DQO one by the device. */
+closure_func_basic(thunk, void, gve_tx_irq)
+{
+    gve_tx_queue tx = struct_from_field(closure_self(),
+                                        gve_tx_queue, irq_handler);
+    pci_bar_write_4(&tx->adapter->db_bar, tx->irq_db_idx * sizeof(u32),
+                    GVE_IRQ_MASK);
+    async_apply_bh((thunk)&tx->enqueue_task);
+}
+
+closure_func_basic(thunk, void, gve_tx_dqo_irq)
+{
+    gve_tx_dqo_queue tx = struct_from_field(closure_self(),
+                                            gve_tx_dqo_queue, irq_handler);
+    async_apply_bh((thunk)&tx->enqueue_task);
+}
+
 closure_func_basic(thunk, void, gve_rx_irq)
 {
     gve_debug("GQI RX irq");
@@ -87,7 +105,7 @@ closure_func_basic(thunk, void, gve_rx_dqo_irq)
  * Arm the queue interrupts once the netif is up (end of setup and of reset),
  * never at queue creation: an earlier interrupt would be serviced and lost.
  * Each RX service is then run once for completions that arrived before.
- * GQI TX blocks have no handler and are masked.
+ * GQI TX interrupts start masked; a drain arms them.
  */
 static void gve_turnup_irqs(gve adapter)
 {
@@ -99,8 +117,11 @@ static void gve_turnup_irqs(gve adapter)
                             sizeof(u32), GVE_IRQ_MASK);
         /* GQI RX is live from queue creation.  An interrupt taken before the
          * netif was up was not acked, and no further one would follow. */
-        for (u32 i = 0; i < adapter->num_queues; i++)
+        for (u32 i = 0; i < adapter->num_queues; i++) {
             async_apply((thunk)&adapter->rx[i].service);
+            /* The mask above may have undone an arming. */
+            async_apply((thunk)&adapter->tx[i].enqueue_task);
+        }
         return;
     }
     for (u32 i = 0; i < adapter->num_queues; i++) {
@@ -627,7 +648,6 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
 static boolean gve_init_interrupts(gve adapter)
 {
     u32 nq     = adapter->num_queues;
-    /* TX notify slots get no handler: TX completion is polled. */
     int needed = (int)(2 * nq + 1);
 
     int msix_avail = pci_enable_msix(adapter->pdev);
@@ -645,25 +665,34 @@ static boolean gve_init_interrupts(gve adapter)
         goto error;
 
     u32 i = 0;
-    for (; i < nq; i++) {
+    for (; i < 2 * nq; i++) {       /* TX slots, then RX */
+        u32 q = i % nq;
+        boolean tx = i < nq;
         thunk irq_fn;
         if (adapter->dqo)
-            irq_fn = init_closure_func(&adapter->rx_dqo[i].irq_handler,
-                                       thunk, gve_rx_dqo_irq);
+            irq_fn = tx ?
+                init_closure_func(&adapter->tx_dqo[q].irq_handler,
+                                  thunk, gve_tx_dqo_irq) :
+                init_closure_func(&adapter->rx_dqo[q].irq_handler,
+                                  thunk, gve_rx_dqo_irq);
         else
-            irq_fn = init_closure_func(&adapter->rx[i].irq_handler,
-                                       thunk, gve_rx_irq);
-        if (pci_setup_msix(adapter->pdev, GVE_IRQ_DB_RX(nq, i),
-                           irq_fn, ss("gve_rx")) == INVALID_PHYSICAL)
-            goto err_teardown_rx;
+            irq_fn = tx ?
+                init_closure_func(&adapter->tx[q].irq_handler,
+                                  thunk, gve_tx_irq) :
+                init_closure_func(&adapter->rx[q].irq_handler,
+                                  thunk, gve_rx_irq);
+        if (pci_setup_msix(adapter->pdev, i, irq_fn,
+                           tx ? ss("gve_tx") : ss("gve_rx")) ==
+                INVALID_PHYSICAL)
+            goto err_teardown;
     }
     return true;
 
-  err_teardown_rx:
+  err_teardown:
     /* Only the configured slots: tearing down an untouched one unregisters
      * vector 0, which halts the kernel. */
     for (u32 j = 0; j < i; j++)
-        pci_teardown_msix(adapter->pdev, GVE_IRQ_DB_RX(nq, j));
+        pci_teardown_msix(adapter->pdev, j);
     pci_teardown_msix(adapter->pdev, GVE_IRQ_DB_MGMT(nq));
   error:
     pci_disable_msix(adapter->pdev);
@@ -673,8 +702,8 @@ static boolean gve_init_interrupts(gve adapter)
 static void gve_deinit_interrupts(gve adapter)
 {
     u32 nq = adapter->num_queues;
-    for (u32 i = 0; i < nq; i++)
-        pci_teardown_msix(adapter->pdev, GVE_IRQ_DB_RX(nq, i));
+    for (u32 i = 0; i < 2 * nq; i++)
+        pci_teardown_msix(adapter->pdev, i);
     pci_teardown_msix(adapter->pdev, GVE_IRQ_DB_MGMT(nq));
     pci_disable_msix(adapter->pdev);
 }
@@ -814,11 +843,14 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
      * what a reset frees). */
     spin_lock(&adapter->global_lock);
     u32 status = pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS);
-    if (status & GVE_DEVICE_STATUS_LINK_STATUS)
-        netif_set_link_up(net_if);
-    else
-        netif_set_link_down(net_if);
-    gve_turnup_irqs(adapter);
+    /* A reset may have run since DEVICE_RUNNING was set, and failed. */
+    if (gve_running(adapter)) {
+        if (status & GVE_DEVICE_STATUS_LINK_STATUS)
+            netif_set_link_up(net_if);
+        else
+            netif_set_link_down(net_if);
+        gve_turnup_irqs(adapter);
+    }
     gve_global_unlock(adapter);
     if (status & GVE_DEVICE_STATUS_RESET) {
         msg_err("GVE: device requested reset during setup");
