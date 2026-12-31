@@ -52,10 +52,15 @@
 #define GVE_RX_BUDGET    64
 #define GVE_CLEAN_BUDGET  8
 
+/* QPL id that selects direct physical addresses (DQO-RDA). */
+#define GVE_RAW_ADDRESSING_QPL_ID   0xFFFFFFFFu
+
+#define GVE_DEV_OPT_ID_DQO_RDA             0x4
 #define GVE_DEV_OPT_ID_RSS_CONFIG          0xe
 
 /* Data bytes of the options used; a newer device may send more. */
 #define GVE_DEV_OPT_LEN_RSS_CONFIG   8
+#define GVE_DEV_OPT_LEN_DQO_RDA      8
 
 /* Admin queue polling uses exponential backoff. */
 #define GVE_ADMINQ_MIN_POLL_US  100
@@ -83,8 +88,9 @@ enum gve_adminq_opcode {
 
 /* Only the queue formats implemented, so the device offers no other. */
 #define GVE_CAP1_GQI_QPL    (1ull << 0)
+#define GVE_CAP1_DQO_RDA    (1ull << 3)
 #define GVE_DRIVER_CAPABILITY_FLAGS1 \
-    GVE_CAP1_GQI_QPL
+    (GVE_CAP1_GQI_QPL | GVE_CAP1_DQO_RDA)
 
 #define GVE_VERSION_STR_LEN 128
 
@@ -222,6 +228,11 @@ struct gve_adminq_destroy_rx_queue {
     u32 queue_id;
 } __attribute__((packed));
 
+struct gve_adminq_get_ptype_map {
+    u64 ptype_map_len;
+    u64 ptype_map_addr;
+} __attribute__((packed));
+
 /* RSS: flows go to lut[toeplitz(4-tuple, key) % lut_size]; be32 entries. */
 #define GVE_RSS_KEY_SIZE    40
 #define GVE_RSS_INDIR_SIZE  128
@@ -245,6 +256,9 @@ struct gve_adminq_configure_rss {
     u64 hash_lut_addr;
 } __attribute__((packed));
 
+#define GVE_NUM_PTYPES      1024
+#define GVE_PTYPE_MAP_SIZE  (GVE_NUM_PTYPES * 2)
+
 struct gve_adminq_command {
     u32 opcode;
     u32 status;
@@ -257,6 +271,7 @@ struct gve_adminq_command {
         struct gve_adminq_create_rx_queue           create_rx_queue;
         struct gve_adminq_destroy_tx_queue          destroy_tx_queue;
         struct gve_adminq_destroy_rx_queue          destroy_rx_queue;
+        struct gve_adminq_get_ptype_map             get_ptype_map;
         struct gve_adminq_configure_rss             configure_rss;
         struct gve_adminq_verify_driver_compatibility verify_driver_compat;
         u8 padding[56];     /* struct size = 64 bytes */
@@ -266,6 +281,16 @@ struct gve_adminq_command {
 /* GQI IRQ doorbell bits.  GQI RX is acked with ACK alone. */
 #define GVE_IRQ_ACK     htobe32(U32_FROM_BIT(31))
 #define GVE_IRQ_MASK    htobe32(U32_FROM_BIT(30))
+
+/*
+ * The DQO IRQ doorbell takes a little-endian ITR word, not the bits above:
+ * bit 0 enables, bits [4:3] = 3 keep the throttling interval, bits [16:5]
+ * set it in 2 us units.
+ */
+#define GVE_DQO_ITR_ENABLE          (1u << 0)
+#define GVE_DQO_ITR_NO_UPDATE       (3u << 3)
+#define GVE_DQO_ITR_INTERVAL_SHIFT  5
+#define GVE_DQO_RX_IRQ_THROTTLE_US  20
 
 /* IRQ doorbells: TX queues first, then RX queues, then management (which is
  * not reported to the device). */
@@ -286,6 +311,91 @@ struct gve_queue_resources {
 
 #define GVE_TXD_STD 0x00
 #define GVE_TXD_SEG 0x20
+
+/* dtype_flags: dtype[4:0], end_of_packet[5], checksum offload[6],
+ * report_event[7]. */
+struct gve_tx_pkt_desc_dqo {
+    u64 buf_addr;
+    u8  dtype_flags;
+    u8  reserved0;
+    u16 reserved1;
+    u16 compl_tag;  /* echoed back in TX completion */
+    u16 buf_size;   /* bits[13:0]=bytes */
+} __attribute__((packed));
+
+#define GVE_DQO_TX_DTYPE_PKT    0x0cu
+#define GVE_DQO_TX_EOP          0x20u   /* end_of_packet */
+#define GVE_DQO_TX_REPORT       0x80u   /* report_event: request a DESC completion */
+
+/* General context descriptor: the device requires one ahead of the packet
+ * descriptors of every packet.  Only cmd_dtype is set. */
+struct gve_tx_ctx_desc_dqo {
+    u8  flex_hi[8];     /* bytes 0-7: metadata flex (zero) */
+    u8  cmd_dtype;      /* byte 8: dtype[4:0] | tso[5] */
+    u8  reserved0;      /* byte 9 */
+    u16 reserved1;      /* bytes 10-11 */
+    u8  flex_lo[4];     /* bytes 12-15: metadata flex (zero) */
+} __attribute__((packed));
+
+#define GVE_DQO_TX_DTYPE_CTX    0x04u   /* general context descriptor dtype */
+
+/* Minimum descriptor distance between two report_event requests. */
+#define GVE_TX_MIN_RE_INTERVAL  32
+
+#define GVE_TX_MAX_DATA_DESCS   10
+
+/* Free slots kept between head and tail, so that the device never fetches from
+ * the cacheline being written. */
+#define GVE_TX_DQO_MIN_DESC_GAP 4
+
+/* The device requires RX buffer doorbells at least 8 slots apart. */
+#define GVE_RX_BUF_THRESH_DQO   32
+
+/* id_type_gen: id[10:0], type[13:11], generation[15]. */
+struct gve_tx_compl_desc_dqo {
+    u16 id_type_gen;      /* bytes 0-1: id | type | reserved | generation */
+    u16 completion_tag;   /* bytes 2-3: compl_tag echoed from TX descriptor */
+    u32 reserved;
+} __attribute__((packed));
+
+/* A miss may also be reported as this bit in completion_tag. */
+#define GVE_DQO_ALT_MISS_COMPL_BIT  0x8000u  /* bit 15 of completion_tag */
+
+#define GVE_DQO_COMPL_GEN_BIT       0x8000u  /* bit 15 of id_type_gen */
+#define GVE_DQO_COMPL_TYPE_SHIFT    11       /* type field in bits[13:11] */
+#define GVE_DQO_COMPL_TYPE_PKT      0x2u     /* normal packet completion */
+#define GVE_DQO_COMPL_TYPE_MISS     0x1u     /* miss path: device buffered packet */
+#define GVE_DQO_COMPL_TYPE_REINJECT 0x3u     /* reinjection: buffered packet delivered */
+
+/* header_buf_addr stays 0: no header split. */
+struct gve_rx_buf_desc_dqo {
+    u16 buf_id;           /* returned in RX completion to identify buffer */
+    u16 reserved0;
+    u32 reserved1;
+    u64 buf_addr;         /* physical address of the receive buffer */
+    u64 header_buf_addr;  /* 0 = no separate header buffer */
+    u64 reserved2;
+} __attribute__((packed));
+
+struct gve_rx_compl_desc_dqo {
+    u8   reserved0;       /* byte  0 */
+    u8   err_flags;       /* byte  1: bit[2]=rx_error */
+    u16  reserved1;       /* bytes 2-3 */
+    u16  pkt_len_gen;     /* bytes 4-5: packet_len[13:0] | generation[14] */
+    u16  reserved2;       /* bytes 6-7 */
+    u8   status0;         /* byte  8: descriptor_done[0] | end_of_packet[1] */
+    u8   reserved3[3];    /* bytes 9-11 */
+    u16  buf_id;          /* bytes 12-13 */
+    u8   reserved4[18];   /* bytes 14-31 */
+} __attribute__((packed));
+
+#define GVE_DQO_RX_GEN          0x4000u  /* generation bit in pkt_len_gen */
+#define GVE_DQO_RX_PKT_LEN_MASK 0x3FFFu  /* packet_len field in pkt_len_gen */
+#define GVE_DQO_RX_ERR          0x04u    /* rx_error bit in err_flags */
+#define GVE_DQO_RX_EOP          0x02u    /* end_of_packet bit in status0 */
+
+/* RX buffer size.  Larger frames span several RX buffers. */
+#define GVE_DQO_BUF_SIZE    (PAGESIZE / 2)
 
 struct gve_tx_pkt_desc {
     u8  type_flags;
@@ -328,7 +438,7 @@ struct gve_rx_desc {
 #define GVE_TX_RESUME_THRESH    8      /* wake when >= this many HW slots free */
 #define GVE_TX_DOORBELL_BATCH   64     /* max packets per doorbell write */
 
-/* Completions retired per cleanup call. */
+/* Completions retired per GQI or DQO cleanup call. */
 #define GVE_TX_CLEAN_BUDGET     128
 
 /* Queue pairs whose TX/RX progress is checked per watchdog tick. */
@@ -425,6 +535,74 @@ static inline void *gve_rx_page(gve_rx_queue rx, u32 idx)
  * comes from the free_tags pool, not from a ring slot: a missed packet keeps
  * tag and QPL slots until REINJECT, so tags never collide.
  */
+typedef struct gve_tx_dqo_queue {
+    u32  head;               /* next descriptor slot to write */
+    u32  desc_tail;          /* descriptor slots retired (freed) */
+    u32  compl_head;         /* next completion ring entry to read */
+    u8   expected_gen;       /* expected generation bit (0 or 1) */
+
+    struct gve *adapter;
+    u16  mask;               /* desc_cnt - 1 */
+
+    struct gve_tx_pkt_desc_dqo  *desc;
+    struct gve_tx_compl_desc_dqo *compl;
+
+    /* Free tags: tags_ntc - tags_ntu of them. */
+    u16 *free_tags;           /* circular list of free completion tags */
+    u32  tags_ntu;            /* take cursor (next_to_use) */
+    u32  tags_ntc;            /* return cursor (next_to_clean) */
+
+    /* Indexed by completion tag. */
+    struct pbuf **pending;     /* in-flight pbuf */
+    u16         *seg_counts;   /* total descs (ctx+pkt); 0 = tag not in flight */
+    timestamp   *miss_times;   /* set on MISS, cleared on retire */
+    timestamp   *tx_timestamps; /* per-packet submit time (watchdog) */
+    struct gve_queue_resources  *q_res;
+    boolean    stuck;
+
+    u32              last_re_idx;  /* desc idx of last report_event (DESC compl spacing) */
+
+    queue            br;
+    boolean          running;
+    u32              db_idx;   /* cached from q_res->db_index at create */
+    struct spinlock  ring_mtx;
+    closure_struct(thunk, enqueue_task);
+} *gve_tx_dqo_queue;
+
+typedef struct gve_rx_dqo_queue {
+    u32  buf_head;           /* next buf_ring slot to post */
+    u32  compl_head;         /* next compl_ring entry to consume */
+    u8   expected_gen;       /* expected generation bit */
+
+    struct gve *adapter;
+    u16  mask;               /* num_bufs - 1 */
+    u32  num_bufs;
+
+    struct gve_rx_buf_desc_dqo   *buf_ring;
+    struct gve_rx_compl_desc_dqo *compl_ring;
+    struct pbuf                 **pbufs;     /* per-slot pbuf pointer (NULL when free) */
+    u16                          *free_ids;  /* circular free-buffer-id list */
+    u32                           next_to_use;   /* free_ids take cursor (post path) */
+    u32                           next_to_clean; /* free_ids put cursor (completion path) */
+
+    u32  db_head;            /* buf_head value last written to the doorbell */
+
+    u32 *irq_db_index;
+    closure_struct(thunk, irq_handler);
+    closure_struct(thunk, service);
+    struct gve_queue_resources *q_res;
+    u32                          db_idx;  /* cached from q_res->db_index at create */
+
+    boolean first_interrupt;
+    u16   no_interrupt_event_cnt;
+    int   empty_rx_queue;
+    u16   idx;                    /* RX queue index, for SO_INCOMING_NAPI_ID */
+    struct pbuf *ctx_head;        /* in-progress multi-buffer packet (NULL = none) */
+    boolean drop_pkt;             /* discard buffers until end of packet */
+    /* Serializes service runs (IRQ handler, watchdog and turnup kicks). */
+    struct spinlock service_lock;
+} *gve_rx_dqo_queue;
+
 typedef struct gve {
     struct netif_dev ndev;
     heap general, contiguous;
@@ -452,11 +630,15 @@ typedef struct gve {
     u32   *event_counters;
     struct gve_irq_db *irq_db_indices;
     u32    num_queues;
+    boolean dqo;             /* DQO format (Andromeda 2.x) overrides GQI */
     boolean rss_supported;   /* device offered the RSS_CONFIG option */
     boolean rss_fallback_logged; /* the key-only RSS fallback was reported */
 
     struct gve_tx_queue tx[GVE_MAX_IO_QUEUES];
     struct gve_rx_queue rx[GVE_MAX_IO_QUEUES];
+
+    struct gve_tx_dqo_queue tx_dqo[GVE_MAX_IO_QUEUES];
+    struct gve_rx_dqo_queue rx_dqo[GVE_MAX_IO_QUEUES];
 
     closure_struct(thunk, mgmt_irq_handler);
     closure_struct(thunk, link_task);
@@ -476,6 +658,8 @@ typedef struct gve {
         u32 num_pages;
     } qpl_unreg[2 * GVE_MAX_IO_QUEUES];
     u32 next_monitored_tx_qid;   /* rotation cursor for watchdog TX/RX checks */
+    u64 *wd_seen;                /* watchdog scratch bitmap, one bit per TX tag */
+    u32 wd_seen_words;
     u16 mtu;
 } *gve;
 
@@ -545,6 +729,7 @@ boolean gve_verify_driver_compatibility(gve adapter);
 boolean gve_describe_device(gve adapter);
 boolean gve_cfg_device_resources(gve adapter);
 void    gve_free_device_resources(gve adapter);
+boolean gve_get_ptype_map_dqo(gve adapter);
 boolean gve_configure_rss(gve adapter);
 u32     gve_calc_num_queues(gve adapter, tuple config);
 boolean gve_setup_queues(gve adapter);
@@ -555,3 +740,7 @@ void  gve_rx_fill(gve_rx_queue rx);
 void  gve_rx_init(gve_rx_queue rx);
 void  gve_tx_init_gqi(gve_tx_queue tx);
 
+err_t gve_linkoutput_dqo(struct netif *netif, struct pbuf *p);
+void  gve_rx_dqo_fill(gve_rx_dqo_queue rx);
+void  gve_rx_dqo_init(gve_rx_dqo_queue rx);
+void  gve_tx_init_dqo(gve_tx_dqo_queue tx);
