@@ -61,6 +61,7 @@ typedef struct ocifs_object {
     sstring key;
     boolean stale;
     boolean listed;
+    boolean partial;    /* an entry of the directory may be missing from the cache */
     timestamp listed_at;
     unsigned int pins;
     struct ocifs_file *f;
@@ -72,6 +73,8 @@ typedef struct ocifs_file {
     closure_struct(pagecache_node_reserve, reserve);
     closure_struct(thunk, free);
     struct list writes;
+    thunk drained;
+    u64 size;           /* of the object on the server */
     struct spinlock lock;
 } *ocifs_file;
 
@@ -96,8 +99,10 @@ typedef struct ocifs_io {
     closure_struct(value_handler, vh);
     int tries;
     boolean local;
+    u64 len;            /* size of the object after a successful write */
     struct timer retry;
     closure_struct(timer_handler, retry_th);
+    closure_struct(thunk, start);
 } *ocifs_io;
 
 static status ocifs_status(int err)
@@ -184,6 +189,9 @@ static void ocifs_req_free(tuple req)
     buffer rb = get(req, sym(range));
     if (rb)
         deallocate_buffer(rb);
+    buffer match = get(req, sym_this("if-none-match"));
+    if (match)
+        deallocate_buffer(match);
     oci_auth_req_free(req);
 }
 
@@ -238,18 +246,18 @@ closure_function(2, 1, void, ocifs_call_resp,
     context_schedule_return(bound(ctx));
 }
 
-/* Consumes body and rb but not req, and sets local (if not null) when req fails to sign. */
+/* Consumes body and hv but not req, and sets local (if not null) when req fails to sign. */
 static status ocifs_send(sstring target, http_method method, sstring type, tuple req,
-                         buffer body, buffer rb, value_handler vh, boolean *local)
+                         buffer body, symbol hn, buffer hv, value_handler vh, boolean *local)
 {
     sstring m = http_request_methods[method];
     status s = oci_auth_sign(req, m, ocifs.host, target, body, type);
     if (local)
         *local = !is_ok(s);
     if (is_ok(s)) {
-        /* The range is not a signed header, so it is added after the signature. */
-        if (rb)
-            set(req, sym(range), rb);
+        /* This header is not signed, so it is added after the signature. */
+        if (hv)
+            set(req, hn, hv);
         struct net_http_req_params params;
         params.host = ocifs.host;
         params.query = target;
@@ -260,8 +268,8 @@ static status ocifs_send(sstring target, http_method method, sstring type, tuple
         params.port = 443;
         params.tls = true;
         s = net_http_req(&params);
-    } else if (rb) {
-        deallocate_buffer(rb);
+    } else if (hv) {
+        deallocate_buffer(hv);
     }
     if (!is_ok(s) && body)
         deallocate_buffer(body);
@@ -292,9 +300,9 @@ static void ocifs_backoff(timestamp delay)
     context_suspend();
 }
 
-/* Consumes body. */
+/* Consumes body; an exclusive request fails if the object exists. */
 static void ocifs_call_once(sstring target, http_method method, sstring type, buffer body,
-                            struct ocifs_resp *r)
+                            boolean exclusive, struct ocifs_resp *r)
 {
     tuple req = allocate_tuple();
     if (req == INVALID_ADDRESS) {
@@ -304,11 +312,25 @@ static void ocifs_call_once(sstring target, http_method method, sstring type, bu
         r->code = OCIFS_CODE_LOCAL;
         return;
     }
+    buffer match = 0;
+    if (exclusive) {
+        match = allocate_buffer(ocifs.h, 1);
+        if (match == INVALID_ADDRESS) {
+            msg_err("ocifs: cannot allocate request");
+            deallocate_value(req);
+            if (body)
+                deallocate_buffer(body);
+            r->code = OCIFS_CODE_LOCAL;
+            return;
+        }
+        buffer_write_byte(match, '*');
+    }
     context ctx = current_context();
     value_handler vh = stack_closure(ocifs_call_resp, r, ctx);
     boolean local = false;
     context_pre_suspend(ctx);
-    status s = ocifs_send(target, method, type, req, body, 0, vh, &local);
+    status s = ocifs_send(target, method, type, req, body, sym_this("if-none-match"), match, vh,
+                          &local);
     if (!is_ok(s)) {
         msg_err("ocifs: request error: %v", s);
         timm_dealloc(s);
@@ -322,7 +344,7 @@ static void ocifs_call_once(sstring target, http_method method, sstring type, bu
 
 /* Each attempt sends a copy of body, as sending consumes it. */
 static void ocifs_call(sstring target, http_method method, sstring type, buffer body,
-                       struct ocifs_resp *r)
+                       boolean exclusive, struct ocifs_resp *r)
 {
     timestamp delay = OCIFS_RETRY_START;
     for (int tries = 0; ; tries++) {
@@ -331,7 +353,7 @@ static void ocifs_call(sstring target, http_method method, sstring type, buffer 
             msg_err("ocifs: cannot allocate request body");
             break;
         }
-        ocifs_call_once(target, method, type, b, r);
+        ocifs_call_once(target, method, type, b, exclusive, r);
         if (tries == OCIFS_RETRY_MAX || !ocifs_retryable(method, r->code))
             break;
         /* A 429 is not processed by the server, a connection failure or 5xx may be. */
@@ -373,7 +395,7 @@ static void ocifs_obj_delete(ocifs_volume vol, ocifs_object obj)
     if (obj->md)
         fs_cleanup_dir_entry(obj->md);
     if (obj->f) {
-        /* An open file outlives the object: its I/O fails with ENOENT from now on. */
+        /* An open file outlives the object: reads fail with ENOENT, writes are discarded. */
         obj->f->obj = 0;
         obj->f->f.md = 0;
         fsfile_release(&obj->f->f);
@@ -392,12 +414,28 @@ static boolean ocifs_obj_dirty(ocifs_object obj)
     return obj->f && obj->f->f.cache_node && pagecache_node_is_dirty(obj->f->f.cache_node);
 }
 
+static ocifs_object ocifs_obj_find(ocifs_volume vol, tuple md)
+{
+    list_foreach(&vol->objs, e) {
+        ocifs_object obj = struct_from_list(e, ocifs_object, l);
+        if (obj->md == md)
+            return obj;
+    }
+    return 0;
+}
+
 static boolean ocifs_evict(ocifs_volume vol)
 {
     list_foreach_reverse(&vol->objs, e) {
         ocifs_object obj = struct_from_list(e, ocifs_object, l);
-        if (obj->pins || is_dir(obj->md) || ocifs_obj_open(obj) || ocifs_obj_dirty(obj))
+        if (obj->pins || obj->md == vol->fs.root)
             continue;
+        if (is_dir(obj->md) ? tuple_count(children(obj->md)) != 0 :
+                              ocifs_obj_open(obj) || ocifs_obj_dirty(obj))
+            continue;
+        ocifs_object parent = ocifs_obj_find(vol, get(obj->md, sym(..)));
+        if (parent)
+            parent->partial = true;
         fs_notify_release(obj->md, false);
         ocifs_obj_delete(vol, obj);
         return true;
@@ -426,6 +464,7 @@ static ocifs_object ocifs_obj_new_from_md(ocifs_volume vol, bytes key_len, tuple
     obj->f = 0;
     obj->stale = false;
     obj->listed = false;
+    obj->partial = false;
     obj->listed_at = 0;
     obj->pins = 0;
     list_push(&vol->objs, &obj->l);
@@ -465,12 +504,8 @@ static ocifs_object ocifs_obj_touch(ocifs_volume vol, ocifs_object obj)
 
 static ocifs_object ocifs_obj_get(ocifs_volume vol, tuple md)
 {
-    list_foreach(&vol->objs, e) {
-        ocifs_object obj = struct_from_list(e, ocifs_object, l);
-        if (obj->md == md)
-            return ocifs_obj_touch(vol, obj);
-    }
-    return 0;
+    ocifs_object obj = ocifs_obj_find(vol, md);
+    return obj ? ocifs_obj_touch(vol, obj) : 0;
 }
 
 static s64 ocifs_get_blocks(fsfile f)
@@ -532,6 +567,8 @@ static ocifs_file ocifs_file_new(ocifs_volume vol, ocifs_object obj)
     obj->f = fsf;
     fsf->obj = obj;
     list_init(&fsf->writes);
+    fsf->drained = 0;
+    fsf->size = 0;
     spin_lock_init(&fsf->lock);
     fsf->f.get_blocks = ocifs_get_blocks;
     return fsf;
@@ -587,21 +624,48 @@ static boolean ocifs_req_renew(ocifs_io io)
     return false;
 }
 
-static status ocifs_read_result(ocifs_io io, value resp)
+/* Retries a data request of io after a delay, by invoking the timer handler of io. */
+static boolean ocifs_io_retry(ocifs_io io, http_method method, int code)
 {
-    int ret = ocifs_check(oci_http_code(resp), -EIO);
+    if (io->local || !ocifs_retryable(method, code) || io->tries == OCIFS_RETRY_MAX ||
+        !ocifs_req_renew(io))
+        return false;
+    timestamp delay = OCIFS_RETRY_START * (1ull << io->tries);
+    io->tries++;
+    register_timer(kernel_timers, &io->retry, CLOCK_ID_MONOTONIC, delay, false, 0,
+                   (timer_handler)&io->retry_th);
+    return true;
+}
+
+/* A response shorter than the object allows is truncated. */
+static boolean ocifs_body_complete(ocifs_io io, u64 start, u64 max, bytes len)
+{
+    u64 size = ((ocifs_file)io->f)->size;
+    return start >= size || len >= MIN(max, size - start);
+}
+
+static status ocifs_read_result(ocifs_io io, value resp, bytes *count)
+{
+    int code = oci_http_code(resp);
+    *count = 0;
+    /* The range starts past the end of an object that has been truncated in the meantime. */
+    if (code == 416 && io->q.start >= ((ocifs_file)io->f)->size)
+        return STATUS_OK;
+    int ret = ocifs_check(code, -EIO);
     if (ret < 0)
         return ocifs_status(ret);
     buffer body = get(resp, sym(content));
     bytes len = body ? buffer_length(body) : 0;
     buffer cl = ocifs_header(resp, ss("Content-Length"));
     u64 clen = 0;
-    if (len > MIN(range_span(io->q), OCIFS_GET_MAX) ||
-        (io->q.start && oci_http_code(resp) != 206) ||
-        (cl && (!ocifs_length_parse(cl, &clen) || clen != len)))
+    u64 max = MIN(range_span(io->q), OCIFS_GET_MAX);
+    if (len > max || (io->q.start && code != 206) ||
+        (cl && (!ocifs_length_parse(cl, &clen) || clen != len)) ||
+        !ocifs_body_complete(io, io->q.start, max, len))
         return ocifs_status(-EIO);
     if (len)
         sg_copy_from_buf(buffer_ref(body, 0), io->sg, len);
+    *count = len;
     return STATUS_OK;
 }
 
@@ -615,30 +679,27 @@ static status ocifs_read_send(ocifs_io io, value_handler vh)
     }
     bprintf(rb, "bytes=%ld-%ld", io->q.start, MIN(io->q.end, io->q.start + OCIFS_GET_MAX) - 1);
     return ocifs_send(buffer_to_sstring(io->target), HTTP_REQUEST_METHOD_GET, sstring_null(),
-                      io->req, 0, rb, vh, &io->local);
+                      io->req, 0, sym(range), rb, vh, &io->local);
 }
 
-static boolean ocifs_read_retry(ocifs_io io, int code)
+static void ocifs_read_done(ocifs_io io, status s)
 {
-    if (io->local || !ocifs_retryable(HTTP_REQUEST_METHOD_GET, code) ||
-        io->tries == OCIFS_RETRY_MAX || !ocifs_req_renew(io))
-        return false;
-    timestamp delay = OCIFS_RETRY_START * (1ull << io->tries);
-    io->tries++;
-    register_timer(kernel_timers, &io->retry, CLOCK_ID_MONOTONIC, delay, false, 0,
-                   (timer_handler)&io->retry_th);
-    return true;
+    fsfile f = io->f;
+    async_apply_1(io->completion, s);
+    ocifs_io_free(io);
+    fsfile_release(f);
 }
 
 closure_func_basic(value_handler, void, ocifs_read_vh,
                    value resp)
 {
     ocifs_io io = struct_from_closure(ocifs_io, vh);
-    if (ocifs_read_retry(io, oci_http_code(resp)))
+    if (ocifs_io_retry(io, HTTP_REQUEST_METHOD_GET, oci_http_code(resp)))
         return;
-    status s = ocifs_read_result(io, resp);
-    buffer body = is_ok(s) ? get(resp, sym(content)) : 0;
-    if (body && buffer_length(body) == OCIFS_GET_MAX && range_span(io->q) > OCIFS_GET_MAX) {
+    bytes len;
+    status s = ocifs_read_result(io, resp, &len);
+    if (is_ok(s) && len == OCIFS_GET_MAX && range_span(io->q) > OCIFS_GET_MAX &&
+        io->q.start + OCIFS_GET_MAX < ((ocifs_file)io->f)->size) {
         io->q.start += OCIFS_GET_MAX;
         io->tries = 0;
         if (ocifs_req_renew(io)) {
@@ -649,9 +710,10 @@ closure_func_basic(value_handler, void, ocifs_read_vh,
             timm_dealloc(s);
         }
         s = ocifs_status(-EIO);
+    } else if (is_ok(s)) {
+        sg_zero_fill(io->sg, range_span(io->q) - len);
     }
-    async_apply_1(io->completion, s);
-    ocifs_io_free(io);
+    ocifs_read_done(io, s);
 }
 
 closure_func_basic(timer_handler, void, ocifs_read_timer,
@@ -664,8 +726,7 @@ closure_func_basic(timer_handler, void, ocifs_read_timer,
     if (!is_ok(s)) {
         msg_err("ocifs: read request error: %v", s);
         timm_dealloc(s);
-        async_apply_1(io->completion, ocifs_status(-EIO));
-        ocifs_io_free(io);
+        ocifs_read_done(io, ocifs_status(-EIO));
     }
 }
 
@@ -677,16 +738,26 @@ static void ocifs_fsf_read(fsfile f, sg_list sg, range q, status_handler complet
     }
     filesystem_lock(f->fs);
     ocifs_object obj = ((ocifs_file)f)->obj;
-    ocifs_io io = obj ? ocifs_io_new((ocifs_volume)f->fs, obj->key) : 0;
+    /* Nothing is stored on the server past the end of the object. */
+    boolean hole = obj && q.start >= ((ocifs_file)f)->size;
+    ocifs_io io = (obj && !hole) ? ocifs_io_new((ocifs_volume)f->fs, obj->key) : 0;
+    if (io)
+        fsfile_reserve(f);
     filesystem_unlock(f->fs);
     if (!obj) {
         async_apply_1(completion, ocifs_status(-ENOENT));
+        return;
+    }
+    if (hole) {
+        sg_zero_fill(sg, range_span(q));
+        async_apply_status_handler(completion, STATUS_OK);
         return;
     }
     if (!io) {
         async_apply_1(completion, ocifs_status(-ENOMEM));
         return;
     }
+    io->f = f;
     io->sg = sg;
     io->q = q;
     io->completion = completion;
@@ -702,40 +773,90 @@ static void ocifs_fsf_read(fsfile f, sg_list sg, range q, status_handler complet
     }
 }
 
-static void ocifs_write_start(ocifs_io io);
-
+/* Writes of a file are serialized, as each one replaces the whole object. */
 static void ocifs_write_done(ocifs_io io, int err)
 {
     ocifs_file fsf = (ocifs_file)io->f;
+    thunk drained = 0;
     spin_lock(&fsf->lock);
     list_delete(&io->l);
     ocifs_io next = list_empty(&fsf->writes) ? 0 :
                     struct_from_list(list_begin(&fsf->writes), ocifs_io, l);
+    if (!next) {
+        drained = fsf->drained;
+        fsf->drained = 0;
+    }
     spin_unlock(&fsf->lock);
     async_apply_1(io->completion, err < 0 ? ocifs_status(err) : STATUS_OK);
     ocifs_io_free(io);
+    /* The next write is not started from here, as it may complete at once. */
     if (next)
-        ocifs_write_start(next);
+        async_apply((thunk)&next->start);
+    if (drained)
+        apply(drained);
     fsfile_release(&fsf->f);
+}
+
+closure_function(1, 0, void, ocifs_drain_wake,
+                 context, ctx)
+{
+    context_schedule_return(bound(ctx));
+}
+
+/* Called with the filesystem locked, which prevents further writes from being queued. */
+static void ocifs_drain(ocifs_file fsf)
+{
+    context ctx = current_context();
+    spin_lock(&fsf->lock);
+    if (!list_empty(&fsf->writes)) {
+        fsf->drained = stack_closure(ocifs_drain_wake, ctx);
+        context_pre_suspend(ctx);
+        spin_unlock(&fsf->lock);
+        context_suspend();
+        return;
+    }
+    spin_unlock(&fsf->lock);
+}
+
+static void ocifs_write_put(ocifs_io io);
+
+closure_func_basic(timer_handler, void, ocifs_put_timer,
+                   u64 expiry, u64 overruns)
+{
+    if (overruns != timer_disabled)
+        ocifs_write_put(struct_from_closure(ocifs_io, retry_th));
 }
 
 closure_func_basic(value_handler, void, ocifs_write_vh,
                    value resp)
 {
     ocifs_io io = struct_from_closure(ocifs_io, vh);
-    int ret = ocifs_check(oci_http_code(resp), -EIO);
-    if (ret == 0 && io->q.end > fsfile_get_length(io->f))
-        fsfile_set_length(io->f, io->q.end);
+    int code = oci_http_code(resp);
+    if (io->data && ocifs_io_retry(io, HTTP_REQUEST_METHOD_PUT, code))
+        return;
+    int ret = ocifs_check(code, -EIO);
+    if (ret == 0) {
+        ((ocifs_file)io->f)->size = io->len;
+        if (io->q.end > fsfile_get_length(io->f))
+            fsfile_set_length(io->f, io->q.end);
+    }
     ocifs_write_done(io, ret);
 }
 
 static void ocifs_write_put(ocifs_io io)
 {
-    buffer body = io->data;
-    io->data = 0;
+    io->len = buffer_length(io->data);
+    /* Sending consumes the body, so a copy is sent for the request to be retried. */
+    buffer body = (io->tries < OCIFS_RETRY_MAX) ? clone_buffer(&ocifs.bh, io->data) :
+                                                  INVALID_ADDRESS;
+    if (body == INVALID_ADDRESS) {
+        body = io->data;
+        io->data = 0;
+    }
+    init_closure_func(&io->retry_th, timer_handler, ocifs_put_timer);
     value_handler vh = init_closure_func(&io->vh, value_handler, ocifs_write_vh);
     status s = ocifs_send(buffer_to_sstring(io->target), HTTP_REQUEST_METHOD_PUT, OCIFS_TYPE_OCTET,
-                          io->req, body, 0, vh, 0);
+                          io->req, body, 0, 0, vh, &io->local);
     if (!is_ok(s)) {
         msg_err("ocifs: write request error: %v", s);
         timm_dealloc(s);
@@ -758,6 +879,7 @@ static int ocifs_write_merge(ocifs_io io)
     io->data = b;
     deallocate_buffer(io->base);
     io->base = 0;
+    io->tries = 0;
     return 0;
 }
 
@@ -772,7 +894,7 @@ closure_func_basic(value_handler, void, ocifs_write_get_vh,
     bytes len = 0;
     int ret = 0;
     /* A range that starts at the end of the object is not satisfiable. */
-    if (code != 416) {
+    if (code != 416 || off < ((ocifs_file)io->f)->size) {
         ret = ocifs_check(code, -EIO);
         if (ret == 0) {
             buffer body = get(resp, sym(content));
@@ -781,7 +903,8 @@ closure_func_basic(value_handler, void, ocifs_write_get_vh,
             u64 clen = 0;
             /* A server that ignores the range returns the whole object. */
             if (len > OCIFS_GET_MAX || (off && code != 206) ||
-                (cl && (!ocifs_length_parse(cl, &clen) || clen != len))) {
+                (cl && (!ocifs_length_parse(cl, &clen) || clen != len)) ||
+                !ocifs_body_complete(io, off, OCIFS_GET_MAX, len)) {
                 ret = -EIO;
             } else if (len && !buffer_write(io->base, buffer_ref(body, 0), len)) {
                 msg_err("ocifs: cannot allocate %ld bytes for write", off + len);
@@ -816,7 +939,7 @@ static void ocifs_write_get(ocifs_io io)
     bytes off = buffer_length(io->base);
     bprintf(rb, "bytes=%ld-%ld", off, off + OCIFS_GET_MAX - 1);
     status s = ocifs_send(buffer_to_sstring(io->target), HTTP_REQUEST_METHOD_GET, sstring_null(),
-                          io->req, 0, rb, vh, 0);
+                          io->req, 0, sym(range), rb, vh, 0);
     if (!is_ok(s)) {
         msg_err("ocifs: write request error: %v", s);
         timm_dealloc(s);
@@ -826,9 +949,9 @@ static void ocifs_write_get(ocifs_io io)
 
 static void ocifs_write_start(ocifs_io io)
 {
-    /* The object may have been deleted while the write was queued. */
+    /* The data of a file deleted while the write was queued is discarded. */
     if (!((ocifs_file)io->f)->obj) {
-        ocifs_write_done(io, -ENOENT);
+        ocifs_write_done(io, 0);
         return;
     }
     /* A PUT replaces the whole object, so the rest of it is read first. */
@@ -847,6 +970,11 @@ static void ocifs_write_start(ocifs_io io)
     ocifs_write_get(io);
 }
 
+closure_func_basic(thunk, void, ocifs_write_next)
+{
+    ocifs_write_start(struct_from_closure(ocifs_io, start));
+}
+
 static void ocifs_fsf_write(fsfile f, sg_list sg, range q, status_handler completion)
 {
     if (!sg) {
@@ -857,42 +985,43 @@ static void ocifs_fsf_write(fsfile f, sg_list sg, range q, status_handler comple
         async_apply_1(completion, ocifs_status(-EFBIG));
         return;
     }
+    bytes len = range_span(q);
     filesystem_lock(f->fs);
     ocifs_object obj = ((ocifs_file)f)->obj;
     ocifs_io io = obj ? ocifs_io_new((ocifs_volume)f->fs, obj->key) : 0;
-    if (io)
-        fsfile_reserve(f);
-    filesystem_unlock(f->fs);
-    if (!obj) {
-        async_apply_1(completion, ocifs_status(-ENOENT));
-        return;
+    if (io) {
+        io->data = allocate_buffer(&ocifs.bh, MAX(len, 1));
+        if (io->data == INVALID_ADDRESS) {
+            io->data = 0;
+            ocifs_io_free(io);
+            io = 0;
+        }
     }
     if (!io) {
-        msg_err("ocifs: cannot allocate write request");
-        async_apply_1(completion, ocifs_status(-ENOMEM));
+        filesystem_unlock(f->fs);
+        /* A deleted file has no object to write to. */
+        if (obj)
+            msg_err("ocifs: cannot allocate %ld bytes for write", len);
+        async_apply_1(completion, obj ? ocifs_status(-ENOMEM) : STATUS_OK);
         return;
     }
-    bytes len = range_span(q);
-    io->data = allocate_buffer(&ocifs.bh, MAX(len, 1));
-    if (io->data == INVALID_ADDRESS) {
-        msg_err("ocifs: cannot allocate %ld bytes for write", len);
-        io->data = 0;
-        ocifs_io_free(io);
-        fsfile_release(f);
-        async_apply_1(completion, ocifs_status(-ENOMEM));
-        return;
-    }
+    fsfile_reserve(f);
     sg_copy_to_buf(buffer_ref(io->data, 0), sg, len);
     buffer_produce(io->data, len);
     io->f = f;
     io->q = q;
     io->completion = completion;
-    /* Writes of a file are serialized, as each one replaces the whole object. */
+    io->tries = 0;
+    init_timer(&io->retry);
+    init_closure_func(&io->start, thunk, ocifs_write_next);
+    /* The write is queued with the filesystem locked, so that it cannot be overtaken by a
+     * change of the name of the object. */
     ocifs_file fsf = (ocifs_file)f;
     spin_lock(&fsf->lock);
     boolean idle = list_empty(&fsf->writes);
     list_push_back(&fsf->writes, &io->l);
     spin_unlock(&fsf->lock);
+    filesystem_unlock(f->fs);
     if (idle)
         ocifs_write_start(io);
 }
@@ -903,7 +1032,7 @@ static int ocifs_head(ocifs_volume vol, sstring key, u64 *len, timestamp *mtime)
     if (!ocifs_object_target(target, vol, key))
         return -EIO;
     struct ocifs_resp r = { 0 };
-    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_HEAD, sstring_null(), 0, &r);
+    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_HEAD, sstring_null(), 0, false, &r);
     int ret = ocifs_check(r.code, -ENOENT);
     if (ret == 0) {
         if (r.has_len) {
@@ -923,14 +1052,14 @@ static int ocifs_delete_key(ocifs_volume vol, sstring key)
     if (!ocifs_object_target(target, vol, key))
         return -EIO;
     struct ocifs_resp r = { 0 };
-    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_DELETE, sstring_null(), 0, &r);
+    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_DELETE, sstring_null(), 0, false, &r);
     /* A retried DELETE may find the object already deleted by the first attempt. */
     int ret = ocifs_check(r.code, r.retried ? 0 : -ENOENT);
     ocifs_resp_free(&r);
     return ret;
 }
 
-static int ocifs_put_empty(ocifs_volume vol, sstring key)
+static int ocifs_put_empty(ocifs_volume vol, sstring key, boolean exclusive)
 {
     buffer body = allocate_buffer(ocifs.h, 1);
     if (body == INVALID_ADDRESS)
@@ -941,8 +1070,14 @@ static int ocifs_put_empty(ocifs_volume vol, sstring key)
         return -EIO;
     }
     struct ocifs_resp r = { 0 };
-    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_PUT, OCIFS_TYPE_OCTET, body, &r);
-    int ret = ocifs_check(r.code, -EIO);
+    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_PUT, OCIFS_TYPE_OCTET, body,
+               exclusive, &r);
+    int ret;
+    /* A retried PUT may find the object already created by the first attempt. */
+    if (exclusive && r.code == 412)
+        ret = r.retried ? 0 : -EEXIST;
+    else
+        ret = ocifs_check(r.code, -EIO);
     ocifs_resp_free(&r);
     return ret;
 }
@@ -959,7 +1094,7 @@ static int ocifs_rename_key(ocifs_volume vol, sstring src, sstring dst)
         return -EIO;
     }
     struct ocifs_resp r = { 0 };
-    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_POST, OCIFS_TYPE_JSON, body, &r);
+    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_POST, OCIFS_TYPE_JSON, body, false, &r);
     int ret = ocifs_check(r.code, -EIO);
     ocifs_resp_free(&r);
     return ret;
@@ -1032,8 +1167,14 @@ static boolean ocifs_readdir_entry(ocifs_volume vol, ocifs_object dir, string na
     tuple md = get(c, base_s);
     ocifs_object obj = md ? ocifs_obj_get(vol, md) : 0;
     if (obj) {
-        obj->stale = false;
-        return true;
+        /* An object hides a prefix of the same name, as they cannot both be in the directory. */
+        if (is_dir(md) == dir_entry || !obj->stale) {
+            obj->stale = false;
+            return true;
+        }
+        ocifs_obj_drop(vol, obj);
+        if (get(c, base_s))
+            return true;
     }
     obj = ocifs_obj_new(vol, 1 + name_len, dir->md, dir_entry);
     if (!obj) {
@@ -1096,7 +1237,7 @@ static int ocifs_list_page(ocifs_volume vol, ocifs_object dir, buffer start, buf
         !ocifs_list_query(target, prefix, token))
         return -EIO;
     struct ocifs_resp r = { 0 };
-    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_GET, sstring_null(), 0, &r);
+    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_GET, sstring_null(), 0, false, &r);
     int ret = ocifs_check(r.code, -EIO);
     if (ret == 0)
         ret = ocifs_list_store(vol, dir, r.body, next);
@@ -1108,6 +1249,7 @@ static int ocifs_readdir(ocifs_volume vol, ocifs_object dir)
 {
     tuple c = children(dir->md);
     iterate(c, stack_closure(ocifs_dir_set_stale, vol));
+    dir->partial = false;
     dir->pins++;
     buffer start = 0;
     int ret;
@@ -1119,8 +1261,10 @@ static int ocifs_readdir(ocifs_volume vol, ocifs_object dir)
         start = next;
     } while (ret == 0 && start);
     dir->pins--;
-    if (ret < 0)
+    if (ret < 0) {
+        dir->partial = true;
         return ret;
+    }
     iterate(c, stack_closure(ocifs_dir_del_stale, vol));
     dir->listed = true;
     dir->listed_at = kern_now(CLOCK_ID_MONOTONIC);
@@ -1130,6 +1274,66 @@ static int ocifs_readdir(ocifs_volume vol, ocifs_object dir)
 static boolean ocifs_dir_expired(ocifs_object dir)
 {
     return !dir->listed || kern_now(CLOCK_ID_MONOTONIC) - dir->listed_at >= OCIFS_DIR_TTL;
+}
+
+/* Returns 1 if there are objects with the given prefix, 0 if there are none. */
+static int ocifs_prefix_probe(ocifs_volume vol, sstring prefix)
+{
+    buffer target = little_stack_buffer(ocifs_target_size(vol, prefix.len));
+    if (!ocifs_target_begin(target, vol) || !ocifs_append(target, ss("/o")) ||
+        !ocifs_list_query(target, prefix, sstring_null()))
+        return -EIO;
+    struct ocifs_resp r = { 0 };
+    ocifs_call(buffer_to_sstring(target), HTTP_REQUEST_METHOD_GET, sstring_null(), 0, false, &r);
+    int ret = ocifs_check(r.code, -EIO);
+    if (ret == 0) {
+        tuple list = r.body ? ocifs_list_parse(ocifs.h, r.body) : 0;
+        if (list) {
+            vector objects = get(list, sym(objects));
+            vector prefixes = get(list, sym(prefixes));
+            ret = (objects && is_vector(objects) && vector_length(objects)) ||
+                  (prefixes && is_vector(prefixes) && vector_length(prefixes));
+            destruct_value(list, true);
+        } else {
+            ret = -EIO;
+        }
+    }
+    ocifs_resp_free(&r);
+    return ret;
+}
+
+/* Looks up on the server an entry that may be missing from the cache of the directory. */
+static tuple ocifs_fetch(ocifs_volume vol, ocifs_object dir, string name)
+{
+    heap h = vol->fs.h;
+    bytes name_len = buffer_length(name);
+    bytes key_len = dir->key.len + name_len + 1;
+    sstring key;
+    if (!sstring_allocate(h, key_len, &key))
+        return 0;
+    runtime_memcpy(key.ptr, dir->key.ptr, dir->key.len);
+    runtime_memcpy(key.ptr + dir->key.len, buffer_ref(name, 0), name_len);
+    key.ptr[key_len - 1] = '/';
+    tuple md = 0;
+    dir->pins++;
+    u64 len;
+    timestamp mtime;
+    int ret = ocifs_head(vol, isstring(key.ptr, key_len - 1), &len, &mtime);
+    boolean directory = false;
+    if (ret == -ENOENT)
+        directory = ocifs_prefix_probe(vol, ocifs_name_of(key)) == 1;
+    if (ret == 0 || directory) {
+        bytes obj_len = key_len - (directory ? 0 : 1);
+        ocifs_object obj = ocifs_obj_new(vol, obj_len, dir->md, directory);
+        if (obj) {
+            runtime_memcpy(obj->key.ptr, key.ptr, obj_len);
+            md = obj->md;
+            set(children(dir->md), intern(name), md);
+        }
+    }
+    dir->pins--;
+    sstring_deallocate(h, key);
+    return md;
 }
 
 static tuple ocifs_lookup(filesystem fs, tuple parent, string name)
@@ -1143,9 +1347,15 @@ static tuple ocifs_lookup(filesystem fs, tuple parent, string name)
     else
         md = get(children(parent), intern(name));
     ocifs_object obj;
-    if (!md || !(obj = ocifs_obj_get(vol, md)))
+    if (!md) {
+        obj = ocifs_obj_get(vol, parent);
+        if (!obj || !obj->partial || !(md = ocifs_fetch(vol, obj, name)))
+            return 0;
+    }
+    if (!(obj = ocifs_obj_get(vol, md)))
         return 0;
-    if (is_dir(md) && ocifs_dir_expired(obj) && ocifs_readdir(vol, obj) < 0)
+    /* A directory whose listing cannot be refreshed is used as it was last seen. */
+    if (is_dir(md) && ocifs_dir_expired(obj) && ocifs_readdir(vol, obj) < 0 && !obj->listed)
         return 0;
     return md;
 }
@@ -1180,6 +1390,7 @@ static int ocifs_get_fsfile(filesystem fs, tuple md, fsfile *f)
             ocifs_file fsf = ocifs_file_new(vol, obj);
             if (!fsf)
                 return -ENOMEM;
+            fsf->size = len;
             fsfile_set_length(&fsf->f, len);
             ocifs_set_mtime(md, mtime);
         }
@@ -1216,16 +1427,25 @@ static int ocifs_create(filesystem fs, tuple parent, string name, tuple md, fsfi
         return -ENOENT;
     boolean dir = is_dir(md);
     bytes key_len = parent_obj->key.len + buffer_length(name) + (dir ? 1 : 0);
+    parent_obj->pins++;
     ocifs_object obj = ocifs_obj_new_from_md(vol, key_len, md);
-    if (!obj)
+    if (!obj) {
+        parent_obj->pins--;
         return -ENOMEM;
+    }
+    /* Needed to remove the entry from the directory when the object is evicted or dropped. */
+    set(md, sym(..), parent);
     runtime_memcpy(obj->key.ptr, parent_obj->key.ptr, parent_obj->key.len);
     runtime_memcpy(obj->key.ptr + parent_obj->key.len, buffer_ref(name, 0), buffer_length(name));
     if (dir)
         obj->key.ptr[key_len - 1] = '/';
     obj->pins++;
-    int ret = ocifs_put_empty(vol, obj->key);
+    int ret = ocifs_put_empty(vol, obj->key, true);
     obj->pins--;
+    parent_obj->pins--;
+    /* The directory is out of date if the object exists on the server. */
+    if (ret == -EEXIST)
+        parent_obj->listed = false;
     if (ret == 0 && !dir) {
         ocifs_file fsf = ocifs_file_new(vol, obj);
         if (!fsf)
@@ -1236,6 +1456,7 @@ static int ocifs_create(filesystem fs, tuple parent, string name, tuple md, fsfi
         }
     }
     if (ret < 0) {
+        set(md, sym(..), 0);
         obj->md = 0;
         ocifs_obj_delete(vol, obj);
     }
@@ -1249,6 +1470,8 @@ static int ocifs_unlink(filesystem fs, tuple parent, string name, tuple md, bool
     if (!obj)
         return -ENOENT;
     obj->pins++;
+    if (obj->f)
+        ocifs_drain(obj->f);
     int ret = ocifs_delete_key(vol, obj->key);
     obj->pins--;
     if (ret < 0)
@@ -1286,6 +1509,11 @@ static int ocifs_rename(filesystem fs, tuple old_parent, string old_name, tuple 
     old_obj->pins++;
     if (new_obj)
         new_obj->pins++;
+    /* A write in progress would recreate the object under its previous name. */
+    if (old_obj->f)
+        ocifs_drain(old_obj->f);
+    if (new_obj && new_obj->f)
+        ocifs_drain(new_obj->f);
     int ret = ocifs_rename_key(vol, ocifs_name_of(old_obj->key), ocifs_name_of(new_key));
     old_obj->pins--;
     if (new_obj)
@@ -1300,6 +1528,7 @@ static int ocifs_rename(filesystem fs, tuple old_parent, string old_name, tuple 
         new_obj->md = 0;
         ocifs_obj_delete(vol, new_obj);
     }
+    set(old_md, sym(..), new_parent);
     if (new_md && destruct_md)
         *destruct_md = true;
     return 0;
@@ -1327,9 +1556,12 @@ static int ocifs_truncate(filesystem fs, fsfile f, u64 len)
     ocifs_file fsf = (ocifs_file)f;
     if (!fsf->obj)
         return -ENOENT;
-    int ret = ocifs_put_empty(vol, fsf->obj->key);
-    if (ret == 0)
+    ocifs_drain(fsf);
+    int ret = ocifs_put_empty(vol, fsf->obj->key, false);
+    if (ret == 0) {
+        fsf->size = 0;
         fsfile_set_length(f, 0);
+    }
     return ret;
 }
 
@@ -1512,7 +1744,7 @@ static void ocifs_ns_get(void)
         return;
     }
     value_handler vh = init_closure_func(&ocifs.ns_vh, value_handler, ocifs_ns_vh);
-    status s = ocifs_send(ss("/n"), HTTP_REQUEST_METHOD_GET, sstring_null(), ocifs.ns_req, 0, 0,
+    status s = ocifs_send(ss("/n"), HTTP_REQUEST_METHOD_GET, sstring_null(), ocifs.ns_req, 0, 0, 0,
                           vh, 0);
     if (!is_ok(s)) {
         msg_err("ocifs: namespace request error: %v", s);

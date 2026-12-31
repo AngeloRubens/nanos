@@ -90,6 +90,13 @@ static boolean oci_md_long_field_test(heap h)
 
     oci_md_build_region_json(json, sizeof(json), OCI_FIELD_MAX + 1);
     md_test_assert(!oci_md_parse_buf(h, json, strlen(json), &md));
+
+    /* The region is also rejected for its characters, so another field is checked. */
+    char name[OCI_FIELD_MAX + 2];
+    memset(name, 'a', OCI_FIELD_MAX + 1);
+    name[OCI_FIELD_MAX + 1] = 0;
+    snprintf(json, sizeof(json), "{\"id\": \"i\", \"hostname\": \"%s\"}", name);
+    md_test_assert(!oci_md_parse_buf(h, json, strlen(json), &md));
     return true;
 }
 

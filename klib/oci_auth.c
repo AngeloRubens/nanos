@@ -725,7 +725,7 @@ status oci_auth_sign(tuple req, sstring method, sstring host, sstring path, buff
         if (!digest || !clen || !ctype || !oci_sign_digest(digest, body))
             goto error;
         buffer_write(ctype, content_type.ptr, content_type.len);
-        bprintf(clen, "%d", (int)buffer_length(body));
+        bprintf(clen, "%ld", buffer_length(body));
         sr.digest = oci_auth_str(digest);
         sr.content_length = oci_auth_str(clen);
     }

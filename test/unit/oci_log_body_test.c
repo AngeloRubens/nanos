@@ -142,6 +142,14 @@ static boolean oci_log_invalid_utf8_test(heap h)
     log_test_assert(oci_log_test_eq(out, len, want));
     memset(oci_log_test_big, 0x80, sizeof(oci_log_test_big));
     log_test_assert(oci_log_truncate(isstring(oci_log_test_big, 10001)) == 10000);
+
+    /* A sequence cut at the end of a message must not be completed with the bytes after it. */
+    e.data = isstring("\xe2\x82\xac", 2);
+    n = oci_log_body_build(out, sizeof(out), &t, &e, 1, &len);
+    log_test_assert(n == 1);
+    log_test_assert(oci_log_test_eq(out, len, ss(OCI_LOG_TEST_HEAD "{\"data\":\""
+        "\xef\xbf\xbd\xef\xbf\xbd\",\"id\":\"" OCI_LOG_TEST_ID1 "\",\"time\":\""
+        OCI_LOG_TEST_TIME1 "\"}" OCI_LOG_TEST_TAIL)));
     return true;
 }
 
