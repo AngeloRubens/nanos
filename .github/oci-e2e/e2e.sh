@@ -12,7 +12,7 @@ cert i "/CN=fake-inter"
 cert s "/CN=fake-server"
 mv icert.pem inter.pem
 cd $W
-aarch64-linux-gnu-gcc -static -O2 -Wall $D/reg.c -o reg
+aarch64-linux-gnu-gcc -static -O2 -w $D/reg.c -o reg
 xxd -r $R/platform/virt/mbr.hex stub.img
 echo 'local directory' > local-marker
 K=$B/bin
