@@ -150,7 +150,8 @@ static boolean gve_tx_irq_arm_dqo(gve_tx_dqo_queue tx)
         __atomic_store_n(&tx->irq_armed, true, __ATOMIC_RELAXED);
         write_barrier();
         pci_bar_write_4(&tx->adapter->db_bar, db,
-                        GVE_DQO_ITR_ENABLE | GVE_DQO_ITR_NO_UPDATE);
+                        GVE_DQO_ITR_ENABLE |
+                        ((GVE_DQO_TX_IRQ_THROTTLE_US / 2) << GVE_DQO_ITR_INTERVAL_SHIFT));
     }
     memory_barrier();
     u16 itg = tx->compl[tx->compl_head & tx->mask].id_type_gen;
