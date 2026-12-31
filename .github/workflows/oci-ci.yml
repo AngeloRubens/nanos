@@ -55,6 +55,7 @@ jobs:
           output/e2e/console.log
           output/e2e/server.log
           output/e2e/regs.txt
+          output/e2e/tap.pcap
           output/e2e/reg
           output/platform/virt/bin/kernel.elf
           output/platform/virt/bin/kernel.img
