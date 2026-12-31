@@ -351,8 +351,11 @@ static void r4_run_task(void)
     for (int i = 0; i < g_deferred_n; i++)
         g_deferred_list[i] = g_deferred_list[i + 1];
     boolean reset = t == (thunk)&r4_a->reset_handler;
+    if (reset)
+        r4_race = false;    /* no completions of the old rings */
     apply(t);
     if (reset) {
+        r4_race = true;
         r4_db = r4_fetch = r4_cq = 0;
         r4_a->event_counters[0] = 0;
     }
