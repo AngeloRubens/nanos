@@ -172,7 +172,7 @@ static void gve_tx_drain_gqi(gve_tx_queue tx)
         if (!sent) {
             /* Re-queue.  Other producers may have filled the ring: then the
              * queue's reference is dropped here. */
-            if (!enqueue(tx->br, p))
+            if (1)
                 pbuf_free(p);
             tx->running = false;
             memory_barrier();

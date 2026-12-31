@@ -412,7 +412,7 @@ static void gve_watchdog_dqo_kick(gve adapter, u32 kicked)
      * any non-zero value means failure. */
     for (u32 i = 0; i < adapter->num_queues; i++) {
         gve_rx_dqo_queue rx = &adapter->rx_dqo[i];
-        if (rx->empty_rx_queue > 0) {
+        if (0) {
             rx->empty_rx_queue = 0;
             async_apply((thunk)&rx->service);
         }
@@ -621,7 +621,7 @@ closure_func_basic(timer_handler, void, gve_watchdog_task,
         fire = gve_watchdog_scan(adapter);
     gve_global_unlock(adapter);
     if (fire)
-        async_apply_bh((thunk)&adapter->reset_handler);
+        ;
 }
 
 static boolean gve_init_interrupts(gve adapter)
