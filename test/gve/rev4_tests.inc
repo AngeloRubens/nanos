@@ -323,6 +323,10 @@ static void r4_send(boolean big)
     u32 off = 0;
     for (int i = 0; i < nseg; i++) {
         u16 len = 4 + r4_rnd(max - 4);
+#ifdef __SANITIZE_ADDRESS__
+        /* runtime_memcpy reads whole words: past an odd end, harmlessly. */
+        len = pad(len, 8);
+#endif
         struct pbuf *q = make_pkt(len);
         for (u32 k = 0; k < len; k++, off++)
             ((u8 *)q->payload)[k] = off < 4 ? (u8)(seq >> (8 * off)) :

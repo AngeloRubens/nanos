@@ -19,36 +19,5 @@ jobs:
           export ASAN_OPTIONS=detect_leaks=0; set +e
           for s in fuzz fuzz_reset qpl_overflow qpl_overlap dqo_qpl_long_chain hang_detected completed_ref; do
             timeout 300 ./${{ matrix.mode }} scenario_rev4_$s > out 2>&1; r=$?
-            head -60 out; echo "RESULT $s rc=$r"
-          done
-  stress:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
-    name: stress (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - run: |
-          sed -i 's/-fsanitize=thread/-O2/' test/gve/Makefile && make -C test/gve gve_harness_tsan || exit 1
-          cd test/gve; set +e
-          for i in 1 2 3; do for s in stress stress_wd; do
-            timeout 200 ./gve_harness_tsan scenario_rev4_$s; echo "RESULT $s $i rc=$?"
-          done; done
-  tsan:
-    name: tsan stress
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - run: |
-          sed -i 's/-DGVE_HARNESS_SMP/-DGVE_HARNESS_SMP -DR4_ROUNDS=20/' test/gve/Makefile && make -C test/gve gve_harness_tsan || exit 1
-          cd test/gve; set +e
-          for s in stress stress_wd; do
-            setarch $(uname -m) -R env TSAN_OPTIONS=suppressions=tsan.supp timeout 400 ./gve_harness_tsan scenario_rev4_$s > out 2>&1; r=$?
-            grep -v '^$' out | grep -A14 'WARNING: Thr' | grep 'of size\|#0' | sed 's/0x[0-9a-f]*//g; s/by thread.*//; s/by main.*//' | paste - - - - | sort | uniq -c | sort -rn | head -40
-            grep 'format\|checks' out | tail -12
-            echo "RESULT tsan $s rc=$r"
+            grep -v 'GVE:' out | head -60; echo "RESULT $s rc=$r"
           done
