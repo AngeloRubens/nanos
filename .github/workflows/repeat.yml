@@ -1,0 +1,50 @@
+name: Repeat a failing test
+on:
+  push:
+    branches:
+      - full-suite-ci-repeat
+jobs:
+  riscv-time:
+    name: riscv time x40 (${{ matrix.ref }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [full-suite-ci, full-suite-ci-base]
+    container:
+      image: cimg/go:1.20.0
+      options: --user root
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y gcc-riscv64-linux-gnu qemu-system-riscv64 ent xxd
+          git config --global --add safe.directory '*'
+          mkdir qemu target-root
+          wget -q https://storage.googleapis.com/testmisc/qemu-riscv64-6.2.tar.gz
+          tar -xzf qemu-riscv64-6.2.tar.gz -C qemu
+          wget -q https://storage.googleapis.com/testmisc/riscv64-target-root.tar.gz
+          tar --exclude='dev/*' -xzf riscv64-target-root.tar.gz -C target-root
+          echo "NANOS_TARGET_ROOT=$GITHUB_WORKSPACE/target-root" >> $GITHUB_ENV
+          echo "QEMU_PATH=$GITHUB_WORKSPACE/qemu/" >> $GITHUB_ENV
+      - name: Repeat
+        run: |
+          make PLATFORM=riscv-virt TARGET=time image
+          fails=0
+          for i in $(seq 40); do
+              rc=0
+              timeout 600 make PLATFORM=riscv-virt TARGET=time VCPUS=2 run-noaccel < /dev/null > run.log 2>&1 || rc=$?
+              echo "ITERATION $i exit=$rc"
+              if [ $rc -ne 0 ]; then
+                  fails=$((fails + 1))
+                  grep -a -A12 -E 'frame trace|Error at|assertion' run.log | head -40
+              fi
+          done
+          echo "TOTAL failures: $fails/40"
