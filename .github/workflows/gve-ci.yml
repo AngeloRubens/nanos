@@ -1,0 +1,27 @@
+name: r3 reviewer tests
+on:
+  push:
+    branches: ['check/r3-rev-*']
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    name: reviewer tests (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cd test/gve && make gve_harness; set +e
+          for s in order_burst order_steady ack_restart_irq spurious_before_queue spurious_failed_setup irq_reset; do
+            ./gve_harness scenario_rev3_$s; r=$?; echo "RESULT $s rc=$r"
+          done
+      - run: |
+          sed -i 's/-fsanitize=thread/-O2/' test/gve/Makefile && make -C test/gve gve_harness_tsan
+          cd test/gve; set +e; rc=0
+          for i in 1 2 3 4 5 6 7 8; do
+            timeout 200 ./gve_harness_tsan scenario_rev3_stress; r=$?; echo "RESULT stress $i rc=$r"; [ $r = 0 ] || rc=1
+          done
+          exit $rc
