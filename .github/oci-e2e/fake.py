@@ -3,6 +3,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 P = sys.argv[1] + '/pki'
 PUB = '10.99.0.1'
 store = {}
+SC = sys.argv[2]
+auths = 0
+if SC == 'evict': store.update({'many/f%03d' % i: b'x' * 100 for i in range(40)})
+if SC == 'short': store['short'] = b'S' * 65536
+if SC in ('stall', 'lower'): store.update({'fine': b'fine', 'blackhole': b'b'})
 T0 = time.time()
 def log(*a): print('%8.3f' % (time.time() - T0), *a, flush=True)
 
@@ -42,7 +47,7 @@ class H(BaseHTTPRequestHandler):
     def reply(self, code, body=b'', hdrs=(), head=False, clen=None):
         self.send_response(code)
         for k, v in hdrs: self.send_header(k, v)
-        self.send_header('Content-Length', str(len(body) if clen is None else clen))
+        self.send_header('content-length' if SC == 'lower' and self.server.server_port == 443 else 'Content-Length', str(len(body) if clen is None else clen))
         self.send_header('Connection', 'close')
         self.end_headers()
         if not head: self.wfile.write(body)
@@ -67,8 +72,12 @@ class H(BaseHTTPRequestHandler):
             f = {'cert.pem': 'cert.pem', 'key.pem': 'key.pem', 'intermediate.pem': 'inter.pem'}[path.rsplit('/', 1)[1]]
             return self.reply(200, open(P + '/' + f, 'rb').read())
         if path == '/v1/x509':
+            global auths
+            auths += 1
+            if SC == 'authstall' and auths > 2:
+                log('x509 request', auths, 'never answered'); time.sleep(100000)
             b = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b'=').decode()
-            tok = b({'alg': 'RS256'}) + '.' + b({'exp': int(time.time()) + 3600}) + '.c2ln'
+            tok = b({'alg': 'RS256'}) + '.' + b({'exp': int(time.time()) + (70 if SC == 'authstall' else 3600)}) + '.c2ln'
             return self.reply(200, json.dumps({'token': tok}).encode())
         if path == '/n' or path == '/n/': return self.reply(200, b'"fakens"')
         if 'metrics' in path:
@@ -91,7 +100,10 @@ class H(BaseHTTPRequestHandler):
             # As OCI, which sends only Content-Length and Content-Type capitalized.
             lm = [('last-modified', self.date_time_string()), ('etag', 'fake')]
             if m == 'PUT' and len(body) > 2097152 and os.path.exists(sys.argv[1] + '/reject'): return self.reply(403, b'{}')
-            if m == 'PUT': store[key] = body; return self.reply(200)
+            if key == 'blackhole' and m == 'HEAD': time.sleep(100000)
+            if m == 'PUT' and body and ((key == 'old' and SC in ('rename', 'unlink', 'trunc')) or (key == 'sparse' and SC == 'stack')):
+                time.sleep(12)
+            if m == 'PUT': store[key] = body; log('STORED', key, len(body)); return self.reply(200)
             if key not in store: return self.reply(404, b'{"code":"ObjectNotFound"}', head=m == 'HEAD')
             v = store[key]
             if m == 'HEAD': return self.reply(200, hdrs=lm, head=True, clen=len(v))
@@ -100,6 +112,7 @@ class H(BaseHTTPRequestHandler):
             if r:
                 a, z = r[6:].split('-')
                 if int(a) >= len(v): return self.reply(416, b'{"code":"InvalidRange"}')
+                if key == 'short': return self.reply(206, v[:100], lm)
                 return self.reply(206, v[int(a):int(z)+1], lm)
             return self.reply(200, v, lm)
         if path.endswith('/actions/renameObject'):

@@ -1,0 +1,36 @@
+name: review scenarios
+on:
+  push:
+    branches: ['review-ocifs-scen*']
+jobs:
+  scen:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        s: [evict, rename, unlink, trunc, short, oom, oom-notlsfix, stack, lower, stall, authstall]
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-system-arm qemu-efi-aarch64 xxd
+    - name: Revert the tls copy
+      if: endsWith(matrix.s, 'notlsfix')
+      run: |
+        git config user.name ci; git config user.email ci@localhost
+        git revert --no-edit "$(git log --no-merges --format=%H --grep='tls: copy the outgoing data' -1)"
+    - name: Build
+      run: |
+        sed -i 's#/lib/aarch64-linux-gnu/#/usr/aarch64-linux-gnu/lib/#g; s#/lib/ld-linux-aarch64.so.1#/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1#g' platform/virt/test-libs
+        make -j`nproc` image PLATFORM=virt TARGET=webg ENABLE_UEFI=1
+    - name: Run
+      run: s=${{ matrix.s }}; .github/oci-e2e/e2e.sh ${s%-notlsfix}
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: scen-${{ matrix.s }}
+        path: |
+          output/e2e/console.log
+          output/e2e/server.log
+          output/platform/virt/bin/kernel.elf

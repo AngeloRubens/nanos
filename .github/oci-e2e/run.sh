@@ -7,12 +7,12 @@ ip addr add 10.99.0.1/32 dev lo
 ip tuntap add dev tap0 mode tap vnet_hdr
 ip addr add 169.254.169.254/16 dev tap0
 ip link set tap0 up
-python3 -I $D/fake.py $W > $W/server.log 2>&1 &
+python3 -I $D/fake.py $W $3 > $W/server.log 2>&1 &
 S=$!
 sleep 1
 cp /usr/share/AAVMF/AAVMF_VARS.fd $W/vars.fd
 : > $W/console.log
-timeout 600 qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 1 -m 2G -display none \
+timeout 600 qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 1 -m $([ $3 = oom ] && echo 512M || echo 2G) -display none \
   -serial file:$W/console.log -monitor none \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
   -drive if=pflash,format=raw,file=$W/vars.fd \
@@ -20,6 +20,6 @@ timeout 600 qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 1 -m 2G -display no
   -netdev tap,id=n0,ifname=tap0,script=no,downscript=no \
   -device virtio-net-pci,netdev=n0 -no-reboot &
 Q=$!
-while kill -0 $Q 2>/dev/null && ! grep -aq 'REG_DONE' $W/console.log; do sleep 5; done
+while kill -0 $Q 2>/dev/null && ! grep -aq 'SCEN DONE\|frame trace' $W/console.log; do sleep 5; done
 kill $Q $S 2>/dev/null
 exit 0
