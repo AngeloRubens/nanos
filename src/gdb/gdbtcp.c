@@ -22,9 +22,11 @@ err_t gdb_input(void *z, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
     g->p = pcb;
     // i guess this is a close?
     if (p) {
-        apply(g->input, alloca_wrap_buffer(p->payload, p->len));
+        for (struct pbuf *q = p; q; q = q->next)
+            apply(g->input, alloca_wrap_buffer(q->payload, q->len));
         // not necessarily
-        tcp_recved(pcb, p->len);
+        tcp_recved(pcb, p->tot_len);
+        pbuf_free(p);
     }
     return ERR_OK;
 }
