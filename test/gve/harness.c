@@ -2119,7 +2119,7 @@ static void scenario_dqo_tx_backpressure(void)
     rprintf("scenario_dqo_tx_backpressure\n");
     gve adapter = make_adapter();
     gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
-    make_tx_dqo(adapter, tx, 16);            /* small ring */
+    make_tx_dqo(adapter, tx, 32);            /* small ring */
     int live_before = pbufs_live;
 
     /* send (without completing) until the queue stops accepting */
@@ -2132,6 +2132,8 @@ static void scenario_dqo_tx_backpressure(void)
         gve_linkoutput_dqo(&adapter->ndev.n, p);
     }
     CHECK(!tx->running, "queue stopped under backpressure");
+    kept[sent] = make_pkt(64);
+    gve_linkoutput_dqo(&adapter->ndev.n, kept[sent++]);
     CHECK(tx->head == 2 * (u32)(sent - 1),
           "the held packet wrote no descriptor (head %d, %d sent)",
           (int)tx->head, sent);
@@ -2404,6 +2406,8 @@ static void scenario_gqi_tx_backpressure(void)
         adapter->ndev.n.linkoutput(&adapter->ndev.n, p);
     }
     CHECK(!tx->running, "GQI queue stopped under backpressure");
+    kept[n] = make_pkt(64);
+    adapter->ndev.n.linkoutput(&adapter->ndev.n, kept[n++]);
     CHECK(tx->head == (u32)(n - 1),
           "the held packet wrote no descriptor (head %d, %d sent)",
           (int)tx->head, n);
@@ -5195,20 +5199,20 @@ static void scenario_dqo_pending_cap(void)
     rprintf("scenario_dqo_pending_cap\n");
     gve adapter = make_adapter();
     gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
-    make_tx_dqo(adapter, tx, 256);
+    make_tx_dqo(adapter, tx, 1024);
     int live_before = pbufs_live;
 
-    struct pbuf *kept[300];
+    struct pbuf *kept[600];
     int sent = 0;
-    while (tx->running && sent < 300) {
-        /* Two descriptors each: only the in-flight cap can stop below 124. */
+    while (tx->running && sent < 600) {
+        /* Two descriptors each: only the in-flight cap can stop below 505. */
         struct pbuf *p = make_pkt(64);
         kept[sent++] = p;
         gve_linkoutput_dqo(&adapter->ndev.n, p);
     }
     CHECK(!tx->running, "queue stopped under backpressure (sent %d)", sent);
     CHECK((tx->mask + 1) - (tx->head - tx->desc_tail) >=
-              2 + GVE_TX_DQO_MIN_DESC_GAP,
+              1 + GVE_TX_MAX_DATA_DESCS + GVE_TX_DQO_MIN_DESC_GAP,
           "the queue stopped for the in-flight cap, not for descriptor "
           "space (%d descriptors free)",
           (int)((tx->mask + 1) - (tx->head - tx->desc_tail)));
@@ -5378,10 +5382,10 @@ static void scenario_watchdog_stopped_dqo(void)
         a->ndev.n.linkoutput(&a->ndev.n, p);
     }
     CHECK(!tx->running, "DQO queue stopped under backpressure (%d packets)", sent);
+    kept[sent] = make_chain(2, 64);
+    a->ndev.n.linkoutput(&a->ndev.n, kept[sent++]);
     CHECK(!queue_empty(tx->br), "stopped DQO queue retains software work");
-    CHECK((tx->mask + 1) - (tx->head - tx->desc_tail) <
-              GVE_TX_RESUME_THRESH,
-          "stopped queue is below the resume threshold");
+    CHECK(!gve_tx_room_dqo(tx), "stopped queue has no room for a packet");
 
     /* The device completes all posted packets while the queue is stopped. */
     the_dev.tx_compl = tx->compl;
@@ -5530,73 +5534,7 @@ static void scenario_watchdog_gqi_trigger_then_wakeup(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 81: a re-queue that finds the software ring full must drop its
- * reference (g_dequeue_hook refills the ring). */
 void (*g_dequeue_hook)(queue q);
-static struct pbuf *g_g1_filler;
-static void g1_fill_hook(queue q)
-{
-    g_dequeue_hook = NULL;                 /* one shot */
-    for (;;) {                             /* other CPUs fill the ring */
-        pbuf_ref(g_g1_filler);
-        if (!enqueue(q, g_g1_filler)) {
-            pbuf_free(g_g1_filler);
-            break;
-        }
-    }
-}
-
-static void g1_variant(u16 opt, boolean dqo, sstring what)
-{
-    int saved_tp = total_processors;
-    /* Count before bring_up: the RX ring holds one pbuf per slot. */
-    int live_before = pbufs_live;
-    gve a = bring_up(opt, 1);
-    g_g1_filler = make_pkt(8);
-    struct pbuf *p = make_pkt(64);
-
-    u32 saved;
-    if (dqo) {
-        gve_tx_dqo_queue tx = &a->tx_dqo[0];
-        saved = tx->tags_ntu;
-        tx->tags_ntu = tx->tags_ntc;       /* no free completion tag */
-        g_dequeue_hook = g1_fill_hook;
-        a->ndev.n.linkoutput(&a->ndev.n, p);
-        g_dequeue_hook = NULL;
-        CHECK(!tx->running && tx->head == 0,
-              "%s: the write failed and the queue stopped", what);
-        CHECK(p->ref == 1, "%s: the ring could not take the packet back and "
-              "the queue kept its reference (%d)", what, p->ref);
-        tx->tags_ntu = saved;
-    } else {
-        gve_tx_queue tx = &a->tx[0];
-        saved = tx->head;
-        tx->head = tx->tail + a->tx_desc_cnt;   /* hardware ring full */
-        g_dequeue_hook = g1_fill_hook;
-        a->ndev.n.linkoutput(&a->ndev.n, p);
-        g_dequeue_hook = NULL;
-        CHECK(!tx->running && tx->head == a->tx_desc_cnt,
-              "%s: the write failed and the queue stopped", what);
-        CHECK(p->ref == 1, "%s: the ring could not take the packet back and "
-              "the queue kept its reference (%d)", what, p->ref);
-        tx->head = saved;
-    }
-
-    gve_teardown_queues(a);                /* frees the refilled ring */
-    pbuf_free(p);                          /* the stack's own reference */
-    pbuf_free(g_g1_filler);
-    CHECK(pbufs_live == live_before,
-          "%s: pbuf leaked when the re-queue after a failed write found the "
-          "ring full (%d live, expected %d)", what, pbufs_live, live_before);
-    total_processors = saved_tp;
-}
-
-static void scenario_tx_requeue_full(void)
-{
-    rprintf("scenario_tx_requeue_full\n");
-    g1_variant(GVE_DEV_OPT_ID_DQO_RDA, true, ss("DQO-RDA"));
-    g1_variant(0, false, ss("GQI-QPL"));
-}
 
 /* One watchdog tick with everything it schedules deferred, so the scenario
  * sees the state the tick leaves behind before any cleanup or reset runs. */
@@ -8787,6 +8725,8 @@ static gve h_tx_bring_up(u16 opt)
 {
     gve a = bring_up(opt, 1);
     g_dev_fetch[0] = g_dev_cq[0] = 0;
+    if (a->dqo)
+        h_tx_irq(a);    /* armed by the turnup */
     g_irq_writes[0] = 0;
     return a;
 }
@@ -9056,6 +8996,442 @@ static void scenario_setup_failed_reset(void)
     total_processors = saved_tp;
 }
 
+/* The formats of this tree. */
+static const u16 o_fmts[] = { 0,
+#ifdef GVE_DEV_OPT_ID_GQI_RDA
+    GVE_DEV_OPT_ID_GQI_RDA,
+#endif
+#ifdef GVE_DEV_OPT_ID_DQO_RDA
+    GVE_DEV_OPT_ID_DQO_RDA,
+#endif
+#ifdef GVE_DEV_OPT_ID_DQO_QPL
+    GVE_DEV_OPT_ID_DQO_QPL,
+#endif
+};
+#define O_NFMT ((int)(sizeof(o_fmts) / sizeof(o_fmts[0])))
+
+/* A device that sends one packet at a time.  Each packet carries its sequence
+ * number; o_late counts those that leave behind a later one. */
+static u32 o_fetch, o_cq, o_next, o_top;
+static int o_sent, o_late;
+
+static void o_wire(u32 seq)
+{
+    if (seq < o_top)
+        o_late++;
+    else
+        o_top = seq + 1;
+    o_sent++;
+}
+
+static void o_step(gve a)
+{
+#ifdef GVE_DEV_OPT_ID_DQO_RDA
+    if (a->dqo) {
+        gve_tx_dqo_queue tx = &a->tx_dqo[0];
+        u32 size = tx->mask + 1;
+        while (o_fetch != tx->head) {
+            struct gve_tx_pkt_desc_dqo *d = &tx->desc[o_fetch++ & tx->mask];
+            if ((d->dtype_flags & 0x1f) != GVE_DQO_TX_DTYPE_PKT)
+                continue;
+            o_wire(*(u32 *)pointer_from_u64(d->buf_addr));
+            while (!(d->dtype_flags & GVE_DQO_TX_EOP))
+                d = &tx->desc[o_fetch++ & tx->mask];
+            u32 n = o_cq++;
+            struct gve_tx_compl_desc_dqo *c = &tx->compl[n & tx->mask];
+            c->completion_tag = d->compl_tag;
+            c->id_type_gen =
+                (GVE_DQO_COMPL_TYPE_PKT << GVE_DQO_COMPL_TYPE_SHIFT) |
+                (((n / size) & 1) ? 0 : GVE_DQO_COMPL_GEN_BIT);
+            return;
+        }
+        return;
+    }
+#endif
+    gve_tx_queue tx = &a->tx[0];
+    if (o_fetch == tx->head)
+        return;
+    struct gve_tx_pkt_desc *d = &tx->desc[o_fetch & tx->mask].pkt;
+    o_fetch += d->desc_cnt;
+    u8 *data = (u8 *)tx->qpl_base + be64toh(d->seg_addr);
+#ifdef GVE_DEV_OPT_ID_GQI_RDA
+    if (a->raw_addressing)
+        data = pointer_from_u64(be64toh(d->seg_addr));
+#endif
+    o_wire(*(u32 *)data);
+    a->event_counters[tx->event_counter_idx] = htobe32(o_fetch);
+}
+
+static void o_send(gve a)
+{
+    struct pbuf *p = make_pkt(64);
+    *(u32 *)p->payload = o_next++;
+    a->ndev.n.linkoutput(&a->ndev.n, p);
+    pbuf_free(p);
+}
+
+/* One flow on one queue with a full ring, as a burst and then with one send per
+ * completion: the device gets the packets in the order they were sent. */
+static void scenario_tx_order(void)
+{
+    rprintf("scenario_tx_order\n");
+    int saved_tp = total_processors;
+    for (int f = 0; f < O_NFMT; f++) {
+        for (int steady = 0; steady < 2; steady++) {
+            gve a = h_tx_bring_up(o_fmts[f]);
+            o_fetch = o_cq = o_next = o_top = 0;
+            o_sent = o_late = 0;
+            for (int i = 0; i < 1000; i++)
+                o_send(a);
+            CHECK(!queue_empty(h_br(a)), "format %d: the ring overflowed", f);
+            for (int i = 0; i < 6000 && o_sent < (int)o_next; i++) {
+                o_step(a);
+                h_tx_irq(a);
+                if (steady && i < 4000)
+                    o_send(a);
+            }
+            CHECK(o_sent == (int)o_next, "format %d: %d of %d sent", f, o_sent,
+                  (int)o_next);
+            CHECK(o_late == 0, "format %d: %d packets left behind a later one",
+                  f, o_late);
+        }
+    }
+    total_processors = saved_tp;
+}
+
+/* A packet of nseg segments of len bytes each, carrying a sequence number. */
+static struct pbuf *o_pkt(int nseg, u16 len)
+{
+    struct pbuf *p = make_pkt(len);
+    *(u32 *)p->payload = o_next++;
+    for (int i = 1; i < nseg; i++)
+        pbuf_cat(p, make_pkt(len));
+    return p;
+}
+
+/* The descriptor ring, the page list and the bounce slots are never
+ * overcommitted. */
+static boolean o_within(gve a)
+{
+#ifdef GVE_DEV_OPT_ID_DQO_RDA
+    if (a->dqo) {
+        gve_tx_dqo_queue tx = &a->tx_dqo[0];
+#ifdef GVE_DEV_OPT_ID_DQO_QPL
+        if (tx->qpl_num_slots && tx->qpl_free_slots > tx->qpl_num_slots)
+            return false;
+#endif
+        return tx->head - tx->desc_tail + GVE_TX_DQO_MIN_DESC_GAP <=
+                   (u32)tx->mask + 1;
+    }
+#endif
+    gve_tx_queue tx = &a->tx[0];
+    return tx->head - tx->tail <= a->tx_desc_cnt &&
+           (!tx->qpl_size || tx->qpl_used <= tx->qpl_size);
+}
+static u32 o_head(gve a)
+{
+#ifdef GVE_DEV_OPT_ID_DQO_RDA
+    if (a->dqo)
+        return a->tx_dqo[0].head;
+#endif
+    return a->tx[0].head;
+}
+static boolean o_running(gve a)
+{
+#ifdef GVE_DEV_OPT_ID_DQO_RDA
+    if (a->dqo)
+        return a->tx_dqo[0].running;
+#endif
+    return a->tx[0].running;
+}
+static boolean o_gqi_qpl(gve a)
+{
+#ifdef GVE_DEV_OPT_ID_DQO_RDA
+    if (a->dqo)
+        return false;
+#endif
+#ifdef GVE_DEV_OPT_ID_GQI_RDA
+    if (a->raw_addressing)
+        return false;
+#endif
+    return true;
+}
+
+/* A burst of the largest packets.  With small ones the descriptors run out
+ * first, with long ones (and a small page list or few slots) the copy space. */
+static void scenario_tx_worst_case(void)
+{
+    rprintf("scenario_tx_worst_case\n");
+    int saved_tp = total_processors;
+    for (int f = 0; f < O_NFMT; f++) {
+        for (int big = 0; big < 3; big++) {
+            if (big == 2 && f)
+                continue;   /* only GQI-QPL registers so little */
+            gve a = h_tx_bring_up(o_fmts[f]);
+            o_fetch = o_cq = o_next = o_top = 0;
+            o_sent = o_late = 0;
+            if (big == 2)          /* shorter than the worst case */
+                a->tx[0].qpl_size = 16 * 1024;
+            if (big == 1 && o_gqi_qpl(a))
+                a->tx[0].qpl_size = 64 * 1024;
+#ifdef GVE_DEV_OPT_ID_DQO_QPL
+            if (big == 1 && a->dqo && a->dqo_qpl)
+                a->tx_dqo[0].qpl_num_slots = a->tx_dqo[0].qpl_free_slots = 25;
+#endif
+            boolean within = true;
+            for (int i = 0; i < 300 && within; i++) {
+                struct pbuf *p = o_pkt(10, big == 1 ? 921 : 64);
+                a->ndev.n.linkoutput(&a->ndev.n, p);
+                pbuf_free(p);
+                within = o_within(a);
+            }
+            for (int i = 0; i < 2000 && o_sent < 300 && within; i++) {
+                o_step(a);
+                h_tx_irq(a);
+                within = o_within(a);
+            }
+            CHECK(within, "format %d big %d: a ring is overcommitted", f, big);
+            CHECK(o_sent == 300 && !o_late, "format %d big %d: %d of 300 sent,"
+                  " %d out of order", f, big, o_sent, o_late);
+        }
+    }
+    total_processors = saved_tp;
+}
+
+/* Packets larger than the worst case are dropped; the queue goes on. */
+static void scenario_tx_too_large(void)
+{
+    rprintf("scenario_tx_too_large\n");
+    int saved_tp = total_processors;
+    for (int f = 0; f < O_NFMT; f++) {
+        gve a = h_tx_bring_up(o_fmts[f]);
+        for (int kind = 0; kind < 2; kind++) {
+            if (kind && !o_gqi_qpl(a))
+                continue;   /* only the page list bounds the length */
+            struct pbuf *p = kind ? o_pkt(2, 10000) : o_pkt(11, 64);
+            u32 head = o_head(a);
+            a->ndev.n.linkoutput(&a->ndev.n, p);
+            CHECK(o_head(a) == head && queue_empty(h_br(a)) && p->ref == 1,
+                  "format %d kind %d: not dropped (ref %d)", f, kind, p->ref);
+            pbuf_free(p);
+        }
+        u32 head = o_head(a);
+        o_send(a);
+        CHECK(o_head(a) != head, "format %d: the next packet is sent", f);
+    }
+    total_processors = saved_tp;
+}
+
+/* The queue stops after the write that leaves no room for a worst-case packet,
+ * and the next packet stays in the software ring until there is. */
+static int o_dequeues;
+static void o_count_dequeue(queue q)
+{
+    o_dequeues++;
+}
+static void scenario_tx_stop_after_write(void)
+{
+    rprintf("scenario_tx_stop_after_write\n");
+    int saved_tp = total_processors;
+    for (int f = 0; f < O_NFMT; f++) {
+        gve a = h_tx_bring_up(o_fmts[f]);
+        for (int i = 0; i < 2000 && o_running(a); i++)
+            o_send(a);
+        CHECK(!o_running(a) && queue_empty(h_br(a)), "format %d: stopped with "
+              "%d waiting", f, (int)queue_length(h_br(a)));
+        CHECK(g_irq_writes[0] == 0, "format %d: armed with nothing waiting", f);
+        struct pbuf *p = make_pkt(64);
+        u32 head = o_head(a);
+        o_dequeues = 0;
+        g_dequeue_hook = o_count_dequeue;
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        apply(h_enqueue_task(a));
+        g_dequeue_hook = NULL;
+        CHECK(!o_dequeues && o_head(a) == head && p->ref == 2 &&
+              (int)queue_length(h_br(a)) == 1,
+              "format %d: taken %d times with no room", f, o_dequeues);
+        gve_teardown_queues(a);
+        CHECK(p->ref == 1, "format %d: freed by the teardown", f);
+        pbuf_free(p);
+    }
+    total_processors = saved_tp;
+}
+
+/* Sends to a stopped queue do not arm an armed interrupt again. */
+static void scenario_tx_irq_once(void)
+{
+    rprintf("scenario_tx_irq_once\n");
+    int saved_tp = total_processors;
+    for (int f = 0; f < O_NFMT; f++) {
+        gve a = h_tx_bring_up(o_fmts[f]);
+        h_send(a);
+        CHECK(!queue_empty(h_br(a)) && g_irq_armed[0], "format %d: stopped and armed", f);
+        CHECK(g_irq_writes[0] == 1, "format %d: %d interrupt doorbell writes "
+              "for one arming", f, (int)g_irq_writes[0]);
+        h_irq_loop(a, f);
+        CHECK(queue_empty(h_br(a)), "format %d: %d packets wait", f,
+              (int)queue_length(h_br(a)));
+        h_tx_finish(a);
+    }
+    total_processors = saved_tp;
+}
+
+/* After a lost TX interrupt the watchdog tick lets the queue arm again. */
+static void scenario_tx_irq_lost(void)
+{
+    rprintf("scenario_tx_irq_lost\n");
+    int saved_tp = total_processors;
+    for (int f = 0; f < O_NFMT; f++) {
+        gve a = h_tx_bring_up(o_fmts[f]);
+        h_send(a);
+        CHECK(g_irq_armed[0], "format %d: armed", f);
+        g_irq_armed[0] = false;         /* the device loses it */
+        h_complete(a, 0);
+        apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+        CHECK(!queue_empty(h_br(a)) && g_irq_armed[0], "format %d: not armed again", f);
+        h_irq_loop(a, f);
+        CHECK(queue_empty(h_br(a)), "format %d: %d packets wait", f,
+              (int)queue_length(h_br(a)));
+        h_tx_finish(a);
+    }
+    total_processors = saved_tp;
+}
+
+/* A completion that came before the arming: the interrupt is masked again. */
+static void scenario_tx_irq_recheck_masks(void)
+{
+    rprintf("scenario_tx_irq_recheck_masks\n");
+    int saved_tp = total_processors;
+    for (int f = 0; f < O_NFMT; f++) {
+        gve a = h_tx_bring_up(o_fmts[f]);
+        o_next = 0;
+        g_race_a = a;
+        g_irq_arm_hook = h_race_hook;
+        g_defer_bh = g_defer_async = 1;
+        sched_reset();
+        for (int i = 0; i < 1000 && !g_irq_writes[0]; i++)
+            o_send(a);
+        g_irq_arm_hook = 0;
+        CHECK(g_irq_writes[0] == 2 && !g_irq_armed[0], "format %d: %d writes, "
+              "armed %d", f, (int)g_irq_writes[0], g_irq_armed[0]);
+        drain_deferred();
+        g_defer_bh = g_defer_async = 0;
+        for (int i = 0; i < 20; i++) {
+            h_complete(a, 0);
+            apply(h_enqueue_task(a));
+        }
+    }
+    total_processors = saved_tp;
+}
+
+/* TX interrupts that nobody armed: before the queues exist, during a setup
+ * that fails, and on a dead adapter. */
+static gve u_a;
+static int u_phase, u_fault;
+static void u_apply(void *t) { apply((thunk)t); }
+static void u_raise(int slot)         /* 0: TX, 1: RX */
+{
+    g_defer_bh = 1;
+    sched_reset();
+    u_fault |= trap_call(u_apply, g_msix_handlers[slot]);
+    g_defer_bh = 0;
+}
+static boolean u_tx_exists(gve a)
+{
+#ifdef GVE_DEV_OPT_ID_DQO_RDA
+    if (a->dqo)
+        return a->tx_dqo[0].adapter != NULL;
+#endif
+    return a->tx[0].adapter != NULL;
+}
+static u64 u_alloc(struct heap *h, bytes b)
+{
+    if (g_msix_handlers[0] &&
+        (u_phase == 1 || (u_phase == 3 && u_tx_exists(u_a)))) {
+        u_phase++;
+        for (int slot = 0; slot < 2; slot++) {
+            u_raise(slot);
+            CHECK(g_deferred_n == 0, "phase %d slot %d: %d tasks queued by an "
+                  "unasked interrupt", u_phase, slot, g_deferred_n);
+        }
+        sched_reset();
+    }
+    return gh->alloc(gh, b);
+}
+static void u_dealloc(struct heap *h, u64 a, bytes b)
+{
+    gh->dealloc(gh, a, b);
+}
+static struct heap u_heap;
+static void scenario_tx_irq_unasked(void)
+{
+    rprintf("scenario_tx_irq_unasked\n");
+    int saved_tp = total_processors;
+    for (int f = 0; f < O_NFMT; f++) {
+        /* before the queues (1), then with TX queue 0 only (3) */
+        for (int phase = 1; phase <= 3; phase += 2) {
+            gve a = u_a = bring_up_probe_only(o_fmts[f], 1);
+            u_heap.alloc = u_alloc;
+            u_heap.dealloc = u_dealloc;
+            u_heap.pagesize = gh->pagesize;
+            a->contiguous = &u_heap;
+            g_msix_handlers[0] = g_msix_handlers[1] = 0;
+            u_phase = phase;
+            u_fault = 0;
+            g_adminq_fail_op = GVE_ADMINQ_CREATE_RX_QUEUE;
+            boolean ok = apply((netif_dev_setup)&a->ndev.setup, (tuple)0);
+            g_adminq_fail_op = 0;
+            CHECK(!ok && u_phase == phase + 1, "format %d: setup %d, phase %d",
+                  f, ok, u_phase);
+            CHECK(!u_fault, "format %d: an interrupt in phase %d crashes", f,
+                  u_phase);
+            u_phase = 0;
+        }
+        gve a = h_tx_bring_up(o_fmts[f]);
+        g_adminq_fail_op = GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES;
+        gve_trigger_reset(a);
+        g_adminq_fail_op = 0;
+        u_fault = 0;
+        u_raise(0);
+        CHECK(!gve_running(a) && !u_fault && g_deferred_n == 0,
+              "format %d: dead adapter: fault %d, %d tasks queued", f, u_fault,
+              g_deferred_n);
+        sched_reset();
+        reset_knobs_clear();
+    }
+    total_processors = saved_tp;
+}
+
+#ifdef GVE_DEV_OPT_ID_DQO_RDA
+/* DQO TX: the turnup sets the interval, later armings keep it. */
+static u32 itr_val;
+static void itr_hook(u64 offset, u32 val)
+{
+    if (offset == H_IRQ_DB * sizeof(u32))
+        itr_val = val;
+}
+static void scenario_tx_itr_dqo(void)
+{
+    rprintf("scenario_tx_itr_dqo\n");
+    int saved_tp = total_processors;
+    gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    itr_val = 0;
+    g_db_hook = itr_hook;
+    CHECK(apply((netif_dev_setup)&a->ndev.setup, (tuple)0), "setup");
+    CHECK(itr_val == (1 | (25 << 5)), "turnup wrote 0x%x", itr_val);
+    g_dev_fetch[0] = g_dev_cq[0] = 0;
+    CHECK(h_tx_irq(a), "armed by the turnup");
+    h_send(a);
+    CHECK(itr_val == (1 | (3 << 3)), "arming wrote 0x%x", itr_val);
+    g_db_hook = 0;
+    h_irq_loop(a, 0);
+    CHECK(queue_empty(h_br(a)), "%d packets wait",
+          (int)queue_length(h_br(a)));
+    h_tx_finish(a);
+    total_processors = saved_tp;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     /* All scenarios; "gve_harness <name>" runs one (used by mutate-check.sh). */
@@ -9131,6 +9507,15 @@ int main(int argc, char **argv)
         S(scenario_tx_irq_drains),
         S(scenario_tx_irq_race),
         S(scenario_tx_irq_turnup_mask),
+        S(scenario_tx_order),
+        S(scenario_tx_worst_case),
+        S(scenario_tx_too_large),
+        S(scenario_tx_stop_after_write),
+        S(scenario_tx_irq_once),
+        S(scenario_tx_irq_lost),
+        S(scenario_tx_irq_recheck_masks),
+        S(scenario_tx_irq_unasked),
+        S(scenario_tx_itr_dqo),
         S(scenario_rx_late_release),
         S(scenario_rx_stale_flags),
         S(scenario_setup_failed_reset),
@@ -9141,7 +9526,6 @@ int main(int argc, char **argv)
         S(scenario_tx_idle_no_false_reset_gqi),
         S(scenario_tx_idle_miss_reinject_dqo),
         S(scenario_watchdog_gqi_trigger_then_wakeup),
-        S(scenario_tx_requeue_full),
         S(scenario_dqo_miss_under_traffic),
         S(scenario_dqo_lost_completion_under_traffic),
         S(scenario_dqo_wd_wrap_tx),
