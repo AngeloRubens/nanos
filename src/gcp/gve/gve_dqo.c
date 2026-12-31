@@ -64,7 +64,7 @@ static boolean gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
         if (!(next_head & tx->mask))
             tx->expected_gen ^= 1;
     }
-    return budget == 0;
+    return false;
 }
 
 /*
