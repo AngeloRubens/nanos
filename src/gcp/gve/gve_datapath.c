@@ -18,7 +18,7 @@ static boolean gve_tx_cleanup_qpl(gve_tx_queue tx)
         tx->tx_timestamps[slot] = 0;
         tx->qpl_used -= tx->qpl_allocated[slot];
     }
-    return tx->tail != tail;
+    return false;
 }
 
 /* *allocated: QPL bytes consumed, padding and wasted ring end included. */
