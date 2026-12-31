@@ -237,7 +237,8 @@ static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
                         tx->head & tx->mask);
     }
     /* Packets wait for completions. */
-    if (!tx->running && !more && !queue_empty(tx->br))
+    if (!more && ((!tx->running && !queue_empty(tx->br)) ||
+                  (!adapter->dqo_qpl && tx->head != tx->desc_tail)))
         more = gve_tx_irq_arm_dqo(tx);
     return more;
 }
