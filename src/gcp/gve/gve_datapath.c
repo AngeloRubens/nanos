@@ -83,7 +83,7 @@ static boolean gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
         gve_tx_qpl_cpy(tx, q, &seg_off, &tx->qpl_allocated[seg_slot]);
         tx->qpl_used += tx->qpl_allocated[seg_slot];
         struct gve_tx_seg_desc *seg = &tx->desc[seg_slot].seg;
-        seg->type_flags = GVE_TXD_SEG;
+        seg->type_flags = GVE_TXD_STD;
         seg->seg_len    = htobe16(q->len);
         seg->seg_addr   = htobe64(seg_off);
         tx->head++;
