@@ -104,6 +104,13 @@ int main(void)
     check(ok && time(NULL) - st.st_mtime < 600 && st.st_mtime - time(NULL) < 600, "ro_mtime");
     check(!stat(RW "/small", &st) && st.st_mtime > 0, "rw_mtime");
 
+    check(write_at(RW "/speed", O_TRUNC, data, 3 * MB, 0), "speed_write");
+    time_t t0 = time(NULL);
+    ok = same(RO "/speed", data, 3 * MB);
+    long secs = time(NULL) - t0;
+    printf("REG_INFO read_seconds=%ld\n", secs);
+    check(ok && secs < 60, "read_speed");
+
     round_trip("big", 3 * MB + 123, 0, 0);
     round_trip("patched", 3 * MB + 123, 2 * MB + 500, 1000);
     round_trip("chunks", MB, 100, 10);

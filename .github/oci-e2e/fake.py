@@ -7,7 +7,7 @@ T0 = time.time()
 def log(*a): print('%8.3f' % (time.time() - T0), *a, flush=True)
 
 def dns():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('127.0.0.1', 53))
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('169.254.169.254', 53))
     while True:
         d, a = s.recvfrom(512)
         i = 12
@@ -15,6 +15,26 @@ def dns():
         q = d[12:i+5]; qtype = int.from_bytes(d[i+1:i+3], 'big')
         ans = b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04' + socket.inet_aton(PUB) if qtype == 1 else b''
         s.sendto(d[:2] + b'\x81\x80\x00\x01' + (b'\x00\x01' if ans else b'\x00\x00') + b'\x00\x00\x00\x00' + q + ans, a)
+
+def dhcp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.setsockopt(socket.SOL_SOCKET, 25, b'tap0')   # SO_BINDTODEVICE
+    s.bind(('0.0.0.0', 67))
+    me = socket.inet_aton('169.254.169.254')
+    while True:
+        d = s.recv(1500)
+        t = d[d.index(b'\x63\x82\x53\x63') + 4:]
+        kind = 0
+        while t and t[0] != 255:
+            if t[0] == 53: kind = t[2]
+            t = t[2 + t[1]:] if t[0] else t[1:]
+        r = (b'\x02' + d[1:12] + bytes(4) + socket.inet_aton('169.254.100.15') + me + bytes(4) +
+             d[28:44] + bytes(192) + b'\x63\x82\x53\x63' + bytes([53, 1, 2 if kind == 1 else 5]))
+        for o, v in ((54, me), (51, (3600).to_bytes(4, 'big')),
+                     (1, socket.inet_aton('255.255.0.0')), (3, me), (6, me)):
+            r += bytes([o, len(v)]) + v
+        s.sendto(r + b'\xff', ('255.255.255.255', 68))
 
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -68,7 +88,8 @@ class H(BaseHTTPRequestHandler):
                     else: objs.append({'name': k, 'size': len(v), 'timeModified': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})
                 return self.reply(200, json.dumps({'objects': objs, 'prefixes': sorted(pres)}, ensure_ascii=False).encode())
             key = urllib.parse.unquote(parts[6])
-            lm = [('Last-Modified', self.date_time_string())]
+            # As OCI, which sends only Content-Length and Content-Type capitalized.
+            lm = [('last-modified', self.date_time_string()), ('etag', 'fake')]
             if m == 'PUT' and len(body) > 2097152 and os.path.exists(sys.argv[1] + '/reject'): return self.reply(403, b'{}')
             if m == 'PUT': store[key] = body; return self.reply(200)
             if key not in store: return self.reply(404, b'{"code":"ObjectNotFound"}', head=m == 'HEAD')
@@ -86,7 +107,8 @@ class H(BaseHTTPRequestHandler):
         return self.reply(404, b'{}')
 
 threading.Thread(target=dns, daemon=True).start()
-a = ThreadingHTTPServer(('127.0.0.1', 80), H)
+threading.Thread(target=dhcp, daemon=True).start()
+a = ThreadingHTTPServer(('169.254.169.254', 80), H)
 threading.Thread(target=a.serve_forever, daemon=True).start()
 b = ThreadingHTTPServer((PUB, 443), H)
 c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(P + '/scert.pem', P + '/skey.pem')

@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [fixed, revert-mtime, revert-label, revert-large, revert-tls, reject, reject-revert-pages]
+        variant: [fixed, revert-header, revert-window, revert-mtime, revert-label, revert-large, revert-tls, reject, reject-revert-pages]
     steps:
     - uses: actions/checkout@v4
       with:
@@ -44,6 +44,8 @@ jobs:
       if: contains(matrix.variant, 'revert')
       run: |
         case ${{ matrix.variant }} in
+        revert-header) msg='match response header names case-insensitively' ;;
+        revert-window) msg='length of the whole pbuf chain' ;;
         revert-mtime) msg='set the modification time of files also in read-only' ;;
         revert-label) msg='distinct volume label' ;;
         revert-large) msg='larger than the maximum contiguous' ;;
