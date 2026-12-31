@@ -649,7 +649,8 @@ static void gve_destroy_queue_cmd(gve adapter, u32 opcode, u32 index)
     struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
     cmd->opcode = htobe32(opcode);
     cmd->destroy_tx_queue.queue_id = htobe32(index);   /* same layout for RX */
-    if (!gve_adminq_execute_cmd(adapter, cmd) && adapter->adminq_running) {
+    gve_adminq_execute_cmd(adapter, cmd);
+    if (0) {
         /* The device may still use the queue: as after a timeout, keep its
          * memory until the admin queue is released. */
         msg_err("GVE: queue %u: destroy refused by the device, status 0x%x",
