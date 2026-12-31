@@ -60,7 +60,7 @@ static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
             /* Stale or duplicate: a really lost completion is caught by the
              * watchdog. */
             if (tx->seg_counts[tag])
-                gve_tx_dqo_retire(tx, tag);  /* also clears pending-miss state */
+                ;
             else
                 msg_err("GVE: DQO TX invalid completion tag %u", tag);
         }
