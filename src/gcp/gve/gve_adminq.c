@@ -148,6 +148,8 @@ static u32 gve_gqi_min_pair_pages(gve adapter)
  * max_registered_pages fits (0 = no limit). */
 static boolean gve_fit_page_budget(gve adapter)
 {
+    if (adapter->dqo)
+        return true;
     if (!adapter->max_registered_pages)
         return true;
     u64 budget = adapter->max_registered_pages / adapter->num_queues;
@@ -196,6 +198,8 @@ boolean gve_describe_device(gve adapter)
         adapter->tx_pages_per_qpl_dev = adapter->tx_pages_per_qpl;
         adapter->rx_data_slot_cnt_dev = adapter->rx_data_slot_cnt;
 
+        /* Format priority: DQO-RDA > GQI-QPL. */
+        boolean opt_dqo_rda = false;
         u16 num_opts   = be16toh(desc->num_device_options);
         /* Never walk past the descriptor page. */
         u16 total_len  = MIN(be16toh(desc->total_length), (u16)PAGESIZE);
@@ -213,23 +217,29 @@ boolean gve_describe_device(gve adapter)
              * layout, is not used, as in Linux.  Unlike Linux, one that runs
              * past the descriptor only ends the walk. */
             boolean usable = !opt->required_features_mask;
-            if (id == GVE_DEV_OPT_ID_RSS_CONFIG)
+            if (id == GVE_DEV_OPT_ID_DQO_RDA)
+                opt_dqo_rda |= usable && (len >= GVE_DEV_OPT_LEN_DQO_RDA);
+            else if (id == GVE_DEV_OPT_ID_RSS_CONFIG)
                 adapter->rss_supported |=
                     usable && (len >= GVE_DEV_OPT_LEN_RSS_CONFIG);
             opt = (struct gve_device_option *)((u8 *)(opt + 1) + len);
         }
-        /* Descriptor and data ring share one mask, so the ring cannot
+        adapter->dqo = opt_dqo_rda;     /* else GQI-QPL */
+
+        /* GQI: descriptor and data ring share one mask, so the ring cannot
          * exceed the number of data slots. */
-        if (adapter->rx_data_slot_cnt &&
+        if (!adapter->dqo && adapter->rx_data_slot_cnt &&
             adapter->rx_desc_cnt > adapter->rx_data_slot_cnt) {
             adapter->rx_desc_cnt     = adapter->rx_data_slot_cnt;
             adapter->rx_desc_cnt_dev = adapter->rx_desc_cnt;
         }
 
+        sstring fmt =
+            adapter->dqo ? ss("DQO-RDA") : ss("GQI-QPL");
         rprintf("GVE: MAC %02x:%02x:%02x:%02x:%02x:%02x MTU %d "
-                "TX-desc %d RX-desc %d format GQI-QPL\n",
+                "TX-desc %d RX-desc %d format %s\n",
                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-                adapter->mtu, adapter->tx_desc_cnt, adapter->rx_desc_cnt);
+                adapter->mtu, adapter->tx_desc_cnt, adapter->rx_desc_cnt, fmt);
     }
     gve_dma_free(adapter, desc, PAGESIZE);
     return success;
@@ -268,7 +278,7 @@ boolean gve_cfg_device_resources(gve adapter)
         htobe32(sizeof(*adapter->irq_db_indices));
     cmd->cfg_dev_resources.ntfy_blk_msix_base_idx = htobe32(0);
     cmd->cfg_dev_resources.queue_format =
-        GVE_GQI_QPL_FORMAT;
+        adapter->dqo ? GVE_DQO_RDA_FORMAT : GVE_GQI_QPL_FORMAT;
 
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
     if (success)
@@ -365,6 +375,23 @@ void gve_free_device_resources(gve adapter)
     gve_dma_free(adapter, adapter->event_counters,
                MAX(adapter->num_event_counters * sizeof(u32), PAGESIZE));
     adapter->event_counters = NULL;
+}
+
+/* The device requires GET_PTYPE_MAP before DQO queues are created; the map is
+ * not used. */
+boolean gve_get_ptype_map_dqo(gve adapter)
+{
+    void *ptype_map = allocate(adapter->contiguous, PAGESIZE);
+    if (ptype_map == INVALID_ADDRESS)
+        return false;
+    struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
+    cmd->opcode = htobe32(GVE_ADMINQ_GET_PTYPE_MAP);
+    cmd->get_ptype_map.ptype_map_len  = htobe64(GVE_PTYPE_MAP_SIZE);
+    cmd->get_ptype_map.ptype_map_addr =
+        htobe64(physical_from_virtual(ptype_map));
+    boolean success = gve_adminq_execute_cmd(adapter, cmd);
+    gve_dma_free(adapter, ptype_map, PAGESIZE);
+    return success;
 }
 
 /* Random Toeplitz key (against hash flooding) and a round-robin indirection
@@ -880,6 +907,197 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
     spin_unlock(&rx->service_lock);
 }
 
+static void gve_release_tx_queue_dqo(gve adapter, gve_tx_dqo_queue tx)
+{
+    u32 desc_cnt = adapter->tx_desc_cnt;
+    gve_dma_free(adapter, tx->q_res, sizeof(*tx->q_res));
+    tx->q_res = NULL;
+    gve_free(adapter, tx->tx_timestamps,
+             desc_cnt * sizeof(*tx->tx_timestamps));
+    tx->tx_timestamps = NULL;
+    gve_free(adapter, tx->miss_times, desc_cnt * sizeof(*tx->miss_times));
+    tx->miss_times = NULL;
+    gve_free(adapter, tx->seg_counts, desc_cnt * sizeof(*tx->seg_counts));
+    tx->seg_counts = NULL;
+    gve_free(adapter, tx->pending, desc_cnt * sizeof(*tx->pending));
+    tx->pending = NULL;
+    gve_dma_free(adapter, tx->compl, desc_cnt * sizeof(*tx->compl));
+    tx->compl = NULL;
+    gve_dma_free(adapter, tx->desc, desc_cnt * sizeof(*tx->desc));
+    tx->desc = NULL;
+    gve_free(adapter, tx->free_tags, desc_cnt * sizeof(*tx->free_tags));
+    tx->free_tags = NULL;
+}
+
+static boolean gve_create_tx_queue_dqo(gve adapter,
+                                        gve_tx_dqo_queue tx, u32 index)
+{
+    u16 desc_cnt  = adapter->tx_desc_cnt;
+
+    tx->desc = gve_alloc(adapter->contiguous, desc_cnt * sizeof(*tx->desc));
+    tx->compl = gve_alloc(adapter->contiguous, desc_cnt * sizeof(*tx->compl));
+    tx->pending = gve_alloc(adapter->general,
+                            desc_cnt * sizeof(*tx->pending));
+    tx->seg_counts = gve_alloc(adapter->general,
+                               desc_cnt * sizeof(*tx->seg_counts));
+    tx->miss_times = gve_alloc(adapter->general,
+                               desc_cnt * sizeof(*tx->miss_times));
+    tx->q_res = gve_alloc(adapter->contiguous, sizeof(*tx->q_res));
+    tx->tx_timestamps = gve_alloc(adapter->general,
+                                  desc_cnt * sizeof(*tx->tx_timestamps));
+    tx->free_tags = gve_alloc(adapter->general,
+                              desc_cnt * sizeof(*tx->free_tags));
+    if (!tx->desc || !tx->compl || !tx->pending || !tx->seg_counts ||
+        !tx->miss_times || !tx->q_res || !tx->tx_timestamps ||
+        !tx->free_tags || !gve_alloc_br(adapter, &tx->br))
+        goto fail;
+
+    struct gve_adminq_command *cmd = gve_create_tx_cmd(adapter, index,
+        tx->q_res, tx->desc, GVE_RAW_ADDRESSING_QPL_ID);
+    cmd->create_tx_queue.tx_comp_ring_addr    =
+        htobe64(physical_from_virtual(tx->compl));
+    cmd->create_tx_queue.tx_comp_ring_size    = htobe16(desc_cnt);
+
+    if (!gve_setup_cmd(adapter, cmd))
+        goto fail;
+
+    tx->mask             = desc_cnt - 1;
+    tx->head             = 0;
+    tx->desc_tail        = 0;
+    tx->compl_head       = 0;
+    tx->expected_gen     = 1;  /* device writes gen=1 on first pass */
+    tx->adapter          = adapter;
+    tx->stuck            = false;
+    tx->running          = true;
+    tx->irq_armed         = false;
+    tx->last_re_idx      = 0;
+    tx->db_idx           = be32toh(tx->q_res->db_index);
+    tx->irq_db_idx       = be32toh(adapter->irq_db_indices[
+        GVE_IRQ_DB_TX(adapter->num_queues, index)].index);
+    for (u16 i = 0; i < desc_cnt; i++)
+        tx->free_tags[i] = i;
+    tx->tags_ntu = 0;
+    tx->tags_ntc = desc_cnt;   /* tag pool starts full */
+    gve_tx_init_dqo(tx);
+    return true;
+
+  fail:
+    gve_release_tx_queue_dqo(adapter, tx);
+    return false;
+}
+
+static void gve_destroy_tx_queue_dqo(gve adapter,
+                                      gve_tx_dqo_queue tx, u32 index)
+{
+    gve_destroy_queue_cmd(adapter, GVE_ADMINQ_DESTROY_TX_QUEUE, index);
+
+    /* Exclude a drain running on another CPU. */
+    spin_lock(&tx->ring_mtx);
+    gve_drop_br(tx->br);
+    /* In-flight pbufs. */
+    gve_free_pbufs(adapter, tx->pending, tx->mask + 1);
+    gve_release_tx_queue_dqo(adapter, tx);
+    spin_unlock(&tx->ring_mtx);
+}
+
+static void gve_release_rx_queue_dqo(gve adapter, gve_rx_dqo_queue rx)
+{
+    u32 num_bufs = rx->num_bufs;
+    gve_dma_free(adapter, rx->q_res, sizeof(*rx->q_res));
+    rx->q_res = NULL;
+    gve_dma_free(adapter, rx->compl_ring,
+                 num_bufs * sizeof(*rx->compl_ring));
+    rx->compl_ring = NULL;
+    gve_dma_free(adapter, rx->buf_ring, num_bufs * sizeof(*rx->buf_ring));
+    rx->buf_ring = NULL;
+    gve_free(adapter, rx->free_ids, num_bufs * sizeof(*rx->free_ids));
+    rx->free_ids = NULL;
+    gve_free(adapter, rx->pbufs, num_bufs * sizeof(*rx->pbufs));
+    rx->pbufs = NULL;
+}
+
+static boolean gve_create_rx_queue_dqo(gve adapter,
+                                        gve_rx_dqo_queue rx, u32 index)
+{
+    /* Both rings are sized by rx_desc_cnt: rx_pages_per_qpl may be 0 on DQO
+     * devices. */
+    u32 num_bufs  = adapter->rx_desc_cnt;
+    u32 nq        = adapter->num_queues;
+
+    rx->num_bufs = num_bufs;
+    rx->pbufs = gve_alloc(adapter->general, num_bufs * sizeof(*rx->pbufs));
+    rx->free_ids = gve_alloc(adapter->general,
+                             num_bufs * sizeof(*rx->free_ids));
+    rx->buf_ring = gve_alloc(adapter->contiguous,
+                             num_bufs * sizeof(*rx->buf_ring));
+    rx->compl_ring = gve_alloc(adapter->contiguous,
+                               num_bufs * sizeof(*rx->compl_ring));
+    rx->q_res = gve_alloc(adapter->contiguous, sizeof(*rx->q_res));
+    if (!rx->pbufs || !rx->free_ids || !rx->buf_ring || !rx->compl_ring ||
+        !rx->q_res)
+        goto fail;
+    for (u32 i = 0; i < num_bufs; i++)
+        rx->free_ids[i] = (u16)i;
+
+    /* The descriptor ring is the completion ring, the data ring the buffer
+     * ring. */
+    struct gve_adminq_command *cmd = gve_create_rx_cmd(adapter, index,
+        rx->q_res, rx->compl_ring, rx->buf_ring,
+        GVE_RAW_ADDRESSING_QPL_ID,
+        GVE_DQO_BUF_SIZE);
+    cmd->create_rx_queue.rx_buff_ring_size   = htobe16(num_bufs);
+
+    if (!gve_setup_cmd(adapter, cmd))
+        goto fail;
+
+    rx->mask          = num_bufs - 1;
+    rx->buf_head      = 0;
+    rx->compl_head    = 0;
+    rx->expected_gen  = 1;
+    rx->next_to_use   = 0;
+    rx->next_to_clean = num_bufs;  /* free list starts full: all IDs available */
+    rx->adapter       = adapter;
+    rx->irq_db_index  =
+        &adapter->irq_db_indices[GVE_IRQ_DB_RX(nq, index)].index;
+    rx->db_idx        = be32toh(rx->q_res->db_index);
+
+    gve_rx_dqo_init(rx);
+    rx->first_interrupt        = false;
+    rx->no_interrupt_event_cnt = 0;
+    rx->empty_rx_queue         = 0;
+    rx->idx                    = index;
+    rx->ctx_head               = NULL;
+    rx->drop_pkt               = false;
+    rx->db_head                = 0;
+    gve_rx_dqo_fill(rx);
+    /* The RX interrupt is armed at turnup (gve_turnup_irqs), not here. */
+    return true;
+
+  fail:
+    gve_release_rx_queue_dqo(adapter, rx);
+    return false;
+}
+
+static void gve_destroy_rx_queue_dqo(gve adapter,
+                                      gve_rx_dqo_queue rx, u32 index)
+{
+    gve_destroy_queue_cmd(adapter, GVE_ADMINQ_DESTROY_RX_QUEUE, index);
+
+    /* No admin command runs under service_lock: the page list is only recorded
+     * here (gve_qpl_unregister_all). */
+    spin_lock(&rx->service_lock);
+
+    if (rx->ctx_head) {
+        pbuf_free(rx->ctx_head);
+        rx->ctx_head = NULL;
+    }
+
+    /* Posted RX buffers. */
+    gve_free_pbufs(adapter, rx->pbufs, rx->num_bufs);
+    gve_release_rx_queue_dqo(adapter, rx);
+    spin_unlock(&rx->service_lock);
+}
+
 /* The device, MSI-X, registered-page, CPU and io-queues limits. */
 u32 gve_calc_num_queues(gve adapter, tuple config)
 {
@@ -897,7 +1115,7 @@ u32 gve_calc_num_queues(gve adapter, tuple config)
     if (msix_avail > 1)
         nq = MIN(nq, (u32)((msix_avail - 1) / 2));
 
-    if (adapter->max_registered_pages) {
+    if (!adapter->dqo && adapter->max_registered_pages) {
         u32 min_pair = MAX(gve_gqi_min_pair_pages(adapter), 1);
         u64 fits = MAX(adapter->max_registered_pages / min_pair, 1);
         nq = (u32)MIN((u64)nq, fits);
@@ -919,10 +1137,18 @@ u32 gve_calc_num_queues(gve adapter, tuple config)
 /* Destroy the first ntx TX and nrx RX queues, then their page lists. */
 static void gve_destroy_queues(gve adapter, u32 ntx, u32 nrx)
 {
-    for (u32 i = 0; i < nrx; i++)
-        gve_destroy_rx_queue(adapter, &adapter->rx[i], i);
-    for (u32 i = 0; i < ntx; i++)
-        gve_destroy_tx_queue(adapter, &adapter->tx[i], i);
+    for (u32 i = 0; i < nrx; i++) {
+        if (adapter->dqo)
+            gve_destroy_rx_queue_dqo(adapter, &adapter->rx_dqo[i], i);
+        else
+            gve_destroy_rx_queue(adapter, &adapter->rx[i], i);
+    }
+    for (u32 i = 0; i < ntx; i++) {
+        if (adapter->dqo)
+            gve_destroy_tx_queue_dqo(adapter, &adapter->tx_dqo[i], i);
+        else
+            gve_destroy_tx_queue(adapter, &adapter->tx[i], i);
+    }
     gve_qpl_unregister_all(adapter);
 }
 
@@ -933,11 +1159,15 @@ static boolean gve_try_setup_queues(gve adapter)
 
     adapter->setup_dev_err = false;
     for (ntx = 0; ntx < nq; ntx++) {
-        if (!gve_create_tx_queue(adapter, &adapter->tx[ntx], ntx))
+        if (!(adapter->dqo ?
+              gve_create_tx_queue_dqo(adapter, &adapter->tx_dqo[ntx], ntx) :
+              gve_create_tx_queue(adapter, &adapter->tx[ntx], ntx)))
             goto err;
     }
     for (; nrx < nq; nrx++) {
-        if (!gve_create_rx_queue(adapter, &adapter->rx[nrx], nrx))
+        if (!(adapter->dqo ?
+              gve_create_rx_queue_dqo(adapter, &adapter->rx_dqo[nrx], nrx) :
+              gve_create_rx_queue(adapter, &adapter->rx[nrx], nrx)))
             goto err;
     }
     return true;
@@ -998,7 +1228,7 @@ boolean gve_setup_queues(gve adapter)
 void gve_free_tx_rings(gve adapter)
 {
     for (u32 i = 0; i < adapter->num_queues; i++) {
-        queue *brp = &adapter->tx[i].br;
+        queue *brp = adapter->dqo ? &adapter->tx_dqo[i].br : &adapter->tx[i].br;
         if (!*brp)
             continue;
         gve_drop_br(*brp);

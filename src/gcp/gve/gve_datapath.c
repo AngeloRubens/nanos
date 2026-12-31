@@ -197,7 +197,10 @@ static err_t gve_linkoutput_gqi(struct netif *netif, struct pbuf *p)
 
 void gve_setup_linkoutput(gve adapter, struct netif *netif)
 {
-    netif->linkoutput = gve_linkoutput_gqi;
+    if (adapter->dqo)
+        netif->linkoutput = gve_linkoutput_dqo;
+    else
+        netif->linkoutput = gve_linkoutput_gqi;
 }
 
 void gve_rx_fill(gve_rx_queue rx)
