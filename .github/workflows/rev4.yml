@@ -1,23 +1,18 @@
-name: r4 review tests
-on:
-  push:
-    branches: ['check/rev-r4-*']
+name: rev4
+on: push
 jobs:
-  tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
-        mode: [gve_harness, gve_harness_san]
-    name: tests ${{ matrix.mode }} (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+  whole-suite:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
       - run: |
-          cd test/gve && make ${{ matrix.mode }} || exit 1
-          export ASAN_OPTIONS=detect_leaks=0; set +e
-          for s in fuzz fuzz_reset qpl_overflow qpl_overlap dqo_qpl_long_chain hang_detected completed_ref; do
-            timeout 300 ./${{ matrix.mode }} scenario_rev4_$s > out 2>&1; r=$?
-            grep -v 'GVE:' out | head -60; echo "RESULT $s rc=$r"
-          done
+          cd test/gve; set +e
+          sed -i '/S(scenario_rev4_/d' harness.c; git config user.name x; git config user.email x@x; git commit -qam x
+          one() { echo "== $1"; git diff --stat | tail -1; if make gve_harness > b 2>&1; then timeout 600 ./gve_harness > out 2>&1; echo "RESULT rc=$?"; grep 'FAIL\|checks' out | head -30; else echo "RESULT BUILD FAILS"; grep error b | head -5; fi; git checkout -q HEAD -- ../../src; rm -f gve_harness; }
+          D=../../src/gcp/gve
+          one unchanged
+          sed -i 's/(2 \* (GVE_TX_MAX_PKT_LEN/(1 * (GVE_TX_MAX_PKT_LEN/' $D/gve_priv.h; one "G2 reserve x1"
+          sed -i 's/return;     \/\* drop.*$/{ tx->running = false; return; }/' $D/gve_datapath.c; one "G5 drop stops the queue"
+          [ -f $D/gve_dqo.c ] && sed -i '/Too long for a bounce slot/,/return;/s/pbuf_free(p);/(void)0;/' $D/gve_dqo.c && one "Q1 oversize leak"
+          git checkout -q origin/gve-slim-r2c -- ../../src/gcp/gve; git reset -q; one "r2c driver, r3b tests"
