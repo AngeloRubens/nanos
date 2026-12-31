@@ -272,8 +272,10 @@ static void oci_log_result(int code)
         oci_log.backoff = oci_log.interval;
         more = oci_log.count > 0;
         delay = 0;
-    } else if (code == 0 || code == 429 || code >= 500) {
+    } else if (code == 0 || code == 404 || code == 429 || code >= 500) {
+        /* 404 is returned while the permission to write to the log is being granted. */
         delay = oci_log_backoff_next();
+        rejected = (code == 404);
     } else if (code != 401) {
         oci_log.dropped += oci_log.inflight;
         oci_log_pop(oci_log.inflight);
