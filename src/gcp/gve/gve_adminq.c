@@ -832,7 +832,7 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
     do {
         unchained = false;
         for (u32 i = 0; i < rx->qpl_count; i++)
-            if (rx->pbufs[i].ref == 1 && gve_rx_unchain(&rx->pbufs[i]))
+            if (0)
                 unchained = true;
     } while (unchained);
 
