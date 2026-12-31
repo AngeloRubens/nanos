@@ -56,11 +56,13 @@
 #define GVE_RAW_ADDRESSING_QPL_ID   0xFFFFFFFFu
 
 #define GVE_DEV_OPT_ID_DQO_RDA             0x4
+#define GVE_DEV_OPT_ID_DQO_QPL             0x7
 #define GVE_DEV_OPT_ID_RSS_CONFIG          0xe
 
 /* Data bytes of the options used; a newer device may send more. */
 #define GVE_DEV_OPT_LEN_RSS_CONFIG   8
 #define GVE_DEV_OPT_LEN_DQO_RDA      8
+#define GVE_DEV_OPT_LEN_DQO_QPL      8
 
 /* Admin queue polling uses exponential backoff. */
 #define GVE_ADMINQ_MIN_POLL_US  100
@@ -88,9 +90,10 @@ enum gve_adminq_opcode {
 
 /* Only the queue formats implemented, so the device offers no other. */
 #define GVE_CAP1_GQI_QPL    (1ull << 0)
+#define GVE_CAP1_DQO_QPL    (1ull << 2)
 #define GVE_CAP1_DQO_RDA    (1ull << 3)
 #define GVE_DRIVER_CAPABILITY_FLAGS1 \
-    (GVE_CAP1_GQI_QPL | GVE_CAP1_DQO_RDA)
+    (GVE_CAP1_GQI_QPL | GVE_CAP1_DQO_QPL | GVE_CAP1_DQO_RDA)
 
 #define GVE_VERSION_STR_LEN 128
 
@@ -397,7 +400,8 @@ struct gve_rx_compl_desc_dqo {
 #define GVE_DQO_RX_ERR          0x04u    /* rx_error bit in err_flags */
 #define GVE_DQO_RX_EOP          0x02u    /* end_of_packet bit in status0 */
 
-/* RX buffer size.  Larger frames span several RX buffers. */
+/* RX buffer and QPL TX slot size: two per page, so that no buffer crosses a
+ * registered page.  Larger frames span several RX buffers. */
 #define GVE_DQO_BUF_SIZE    (PAGESIZE / 2)
 
 struct gve_tx_pkt_desc {
@@ -558,12 +562,24 @@ typedef struct gve_tx_dqo_queue {
     u32  tags_ntc;            /* return cursor (next_to_clean) */
 
     /* Indexed by completion tag. */
-    struct pbuf **pending;     /* in-flight pbuf */
+    struct pbuf **pending;     /* in-flight pbuf (RDA); NULL in QPL */
     u16         *seg_counts;   /* total descs (ctx+pkt); 0 = tag not in flight */
     timestamp   *miss_times;   /* set on MISS, cleared on retire */
     timestamp   *tx_timestamps; /* per-packet submit time (watchdog) */
     struct gve_queue_resources  *q_res;
     boolean    stuck;
+
+    /* DQO-QPL: free list of bounce slots, so that the slots of a missed packet
+     * are not reused while it is outstanding. */
+    void *qpl_base;
+    u64   qpl_base_phys;
+    u16  *qpl_slot_list;      /* circular list of free bounce-slot indices */
+    u32   qpl_slot_head;      /* take cursor */
+    u32   qpl_slot_tail;      /* return cursor */
+    u32   qpl_free_slots;     /* count of free slots */
+    u32   qpl_num_slots;
+    u16 (*tag_qpl_slots)[GVE_TX_MAX_DATA_DESCS];  /* slots taken, per tag */
+    u8   *tag_qpl_n;          /* number of slots taken, per tag */
 
     u32              last_re_idx;  /* desc idx of last report_event (DESC compl spacing) */
 
@@ -608,6 +624,10 @@ typedef struct gve_rx_dqo_queue {
     boolean drop_pkt;             /* discard buffers until end of packet */
     /* Serializes service runs (IRQ handler, watchdog and turnup kicks). */
     struct spinlock service_lock;
+
+    /* DQO-QPL: buf_id i is at qpl_base + i * GVE_DQO_BUF_SIZE. */
+    void *qpl_base;
+    u64   qpl_base_phys;
 } *gve_rx_dqo_queue;
 
 typedef struct gve {
@@ -638,6 +658,7 @@ typedef struct gve {
     struct gve_irq_db *irq_db_indices;
     u32    num_queues;
     boolean dqo;             /* DQO format (Andromeda 2.x) overrides GQI */
+    boolean dqo_qpl;         /* DQO-QPL (bounce pages) when true; DQO-RDA when false */
     boolean rss_supported;   /* device offered the RSS_CONFIG option */
     boolean rss_fallback_logged; /* the key-only RSS fallback was reported */
 
