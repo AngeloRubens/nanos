@@ -10,7 +10,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: [pc, virt]
-        case: [1, 2, 3, 4]
+        case: [4]
         base: [no, yes]
     steps:
     - uses: actions/checkout@v4

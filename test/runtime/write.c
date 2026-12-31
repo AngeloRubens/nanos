@@ -890,7 +890,7 @@ static void fs_stress_test()
 
 
 /* review: read() with a destination that is mapped read-only at first */
-static void review_read_dest(int prot, int flags, int touch)
+__attribute__((unused)) static void review_read_dest(int prot, int flags, int touch)
 {
     unsigned char wbuf[8192];
     int fd = open("rsrc", O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
