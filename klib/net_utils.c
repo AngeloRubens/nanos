@@ -4,6 +4,10 @@
 
 #include "net_utils.h"
 
+/* A request fails if nothing is received for this long, plus the time to send its body. */
+#define NET_HTTP_TIMEOUT        seconds(60)
+#define NET_HTTP_MIN_RATE       (64 * KB)
+
 typedef struct net_http_req_data {
     heap h;
     struct net_http_req_params params;
@@ -12,18 +16,75 @@ typedef struct net_http_req_data {
     closure_struct(input_buffer_handler, ibh);
     buffer_handler parser;
     closure_struct(value_handler, vh);
+    struct timer timer;
+    closure_struct(timer_handler, th);
+    timestamp timeout, active;
+    u64 refs;
+    boolean closing;
+    struct spinlock lock;
 } *net_http_req_data;
+
+static void net_http_release(net_http_req_data data)
+{
+    if (fetch_and_add(&data->refs, -1) == 1)
+        deallocate(data->h, data, sizeof(*data));
+}
+
+/* The response handler is invoked only by whoever takes it. */
+static value_handler net_http_take_handler(net_http_req_data data)
+{
+    spin_lock(&data->lock);
+    value_handler resp_handler = data->params.resp_handler;
+    data->params.resp_handler = 0;
+    spin_unlock(&data->lock);
+    return resp_handler;
+}
+
+/* Returns true for the only caller that may close the connection. */
+static boolean net_http_closing(net_http_req_data data)
+{
+    spin_lock(&data->lock);
+    boolean first = !data->closing;
+    data->closing = true;
+    spin_unlock(&data->lock);
+    return first;
+}
 
 static void net_http_dealloc(net_http_req_data data)
 {
+    net_http_closing(data);
+    remove_timer(kernel_timers, &data->timer, 0);
     apply(data->parser, 0);
     buffer req_body = data->params.body;
     if (req_body)
         deallocate_buffer(req_body);
-    value_handler resp_handler = data->params.resp_handler;
+    value_handler resp_handler = net_http_take_handler(data);
     if (resp_handler)
         apply(resp_handler, 0);
-    deallocate(data->h, data, sizeof(*data));
+    net_http_release(data);
+}
+
+closure_func_basic(timer_handler, void, net_http_timeout,
+                   u64 expiry, u64 overruns)
+{
+    net_http_req_data data = struct_from_closure(net_http_req_data, th);
+    if (overruns != timer_disabled) {
+        timestamp idle = kern_now(CLOCK_ID_MONOTONIC) - data->active;
+        if (idle < data->timeout) {
+            register_timer(kernel_timers, &data->timer, CLOCK_ID_MONOTONIC, data->timeout - idle,
+                           false, 0, (timer_handler)&data->th);
+            return;
+        }
+        value_handler resp_handler = net_http_take_handler(data);
+        if (resp_handler) {
+            msg_warn("HTTP request timed out");
+            apply(resp_handler, 0);
+            /* A connection that is not established yet is dropped when its callback is invoked. */
+            if (data->out && net_http_closing(data))
+                apply(data->out, 0);
+        }
+    }
+    net_http_release(data);
 }
 
 static status net_http_req_internal(const ip_addr_t *addr, net_http_req_data data)
@@ -47,7 +108,8 @@ static void net_http_dns_cb(sstring hostname, const ip_addr_t *addr, void *callb
 {
     net_http_req_data req_data = callback_arg;
     boolean success;
-    if (addr) {
+    /* A request that timed out must not access the memory of its caller. */
+    if (addr && req_data->params.resp_handler) {
         status s = net_http_req_internal(addr, req_data);
         success = is_ok(s);
         if (!success)
@@ -64,7 +126,7 @@ closure_func_basic(connection_handler, input_buffer_handler, net_http_ch,
 {
     net_http_req_data req_data = struct_from_closure(net_http_req_data, ch);
     input_buffer_handler in = INVALID_ADDRESS;
-    if (out) {    /* connection succeeded */
+    if (out && req_data->params.resp_handler) {    /* connection succeeded */
         req_data->out = out;
         net_http_req_params params = &req_data->params;
         tuple req = params->req;
@@ -93,11 +155,13 @@ closure_func_basic(input_buffer_handler, boolean, net_http_ibh,
 {
     net_http_req_data req_data = struct_from_closure(net_http_req_data, ibh);
     if (data) {
+        req_data->active = kern_now(CLOCK_ID_MONOTONIC);
         status s = apply(req_data->parser, data);
         boolean close_conn = !is_ok(s) || !req_data->params.resp_handler;
         timm_dealloc(s);
         if (close_conn) {
-            apply(req_data->out, 0);
+            if (net_http_closing(req_data))
+                apply(req_data->out, 0);
             return true;
         }
     } else {
@@ -110,14 +174,11 @@ closure_func_basic(value_handler, void, net_http_vh,
                    value resp)
 {
     net_http_req_data req_data = struct_from_closure(net_http_req_data, vh);
-    value_handler resp_handler = req_data->params.resp_handler;
-    if (resp_handler) {
+    /* Taking the handler also signals to the input buffer handler that the connection can be
+     * closed. */
+    value_handler resp_handler = net_http_take_handler(req_data);
+    if (resp_handler)
         apply(resp_handler, resp);
-
-        /* Signal to the input buffer handler that the response handler has been invoked and the
-         * connection can be closed. */
-        req_data->params.resp_handler = 0;
-    }
 }
 
 void net_resolve(sstring host, void (*cb)(sstring host, const ip_addr_t *addr, void *cb_arg),
@@ -209,6 +270,17 @@ status net_http_req(net_http_req_params params)
     runtime_memcpy(&req_data->params, params, sizeof(*params));
     init_closure_func(&req_data->ch, connection_handler, net_http_ch);
     init_closure_func(&req_data->ibh, input_buffer_handler, net_http_ibh);
+    req_data->out = 0;
+    req_data->closing = false;
+    spin_lock_init(&req_data->lock);
+    req_data->refs = 2;     /* one for the connection, one for the timer */
+    req_data->timeout = NET_HTTP_TIMEOUT;
+    if (params->body)
+        req_data->timeout += seconds(buffer_length(params->body) / NET_HTTP_MIN_RATE);
+    req_data->active = kern_now(CLOCK_ID_MONOTONIC);
+    init_timer(&req_data->timer);
+    register_timer(kernel_timers, &req_data->timer, CLOCK_ID_MONOTONIC, req_data->timeout, false,
+                   0, init_closure_func(&req_data->th, timer_handler, net_http_timeout));
     ip_addr_t addr;
     sstring host = params->host;
     err_t err = dns_gethostbyname(host, &addr, net_http_dns_cb, req_data);
