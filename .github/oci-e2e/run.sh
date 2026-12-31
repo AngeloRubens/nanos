@@ -12,14 +12,21 @@ S=$!
 sleep 1
 cp /usr/share/AAVMF/AAVMF_VARS.fd $W/vars.fd
 : > $W/console.log
-timeout 600 qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 1 -m 2G -display none \
-  -serial file:$W/console.log -monitor none \
+timeout 280 qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 1 -m 2G -display none \
+  -serial file:$W/console.log -monitor unix:$W/mon.sock,server,nowait \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
   -drive if=pflash,format=raw,file=$W/vars.fd \
   -drive if=none,id=d0,format=raw,file=$W/test.img -device virtio-blk-pci,drive=d0 \
   -netdev tap,id=n0,ifname=tap0,script=no,downscript=no \
   -device virtio-net-pci,netdev=n0 -no-reboot &
 Q=$!
-while kill -0 $Q 2>/dev/null && ! grep -aq 'REG_DONE' $W/console.log; do sleep 5; done
+n=0
+while kill -0 $Q 2>/dev/null && ! grep -aq 'REG_DONE' $W/console.log; do
+  sleep 5
+  n=$((n + 1))
+  if [ $n = 40 ]; then
+    python3 -I $D/regs.py $W/mon.sock > $W/regs.txt 2>&1
+  fi
+done
 kill $Q $S 2>/dev/null
 exit 0

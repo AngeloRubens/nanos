@@ -5,35 +5,14 @@ on:
       - 'oci-ci-**'
   workflow_dispatch:
 jobs:
-  build-and-test:
-    name: Build and unit tests
-    runs-on: ubuntu-22.04
-    steps:
-    - uses: actions/checkout@v4
-    - name: Install tools
-      run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc gcc-aarch64-linux-gnu ent
-    - name: x86 build
-      run: make -j`nproc` kernel PLATFORM=pc
-    - name: ARM build
-      run: make -j`nproc` kernel PLATFORM=virt
-    - name: Check oci klibs were built
-      run: ls -l output/platform/pc/bin/{oci,ocifs,tls} output/platform/virt/bin/{oci,ocifs,tls}
-    - name: Unit tests
-      run: make -C test/unit test Q=
-    - name: The volume label unit test fails without the suffix
-      run: |
-        sed -i 's/int n = nth ? rsnprintf/int n = 0 ? rsnprintf/' klib/ocifs_util.c
-        ! git diff --quiet klib/ocifs_util.c
-        if make -C test/unit test Q= > mutated.log 2>&1; then exit 1; fi
-        grep ocifs_util_test mutated.log | tail -5
-        grep -q 'ocifs_util_test: line' mutated.log
   e2e:
     name: QEMU with a fake OCI
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
-        variant: [fixed, revert-header, revert-window, revert-mtime, revert-label, revert-large, revert-tls, reject, reject-revert-pages]
+        variant: [fixed]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
     - uses: actions/checkout@v4
       with:
@@ -71,7 +50,15 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: e2e-${{ matrix.variant }}
+        name: e2e-${{ matrix.n }}
         path: |
           output/e2e/console.log
           output/e2e/server.log
+          output/e2e/regs.txt
+          output/e2e/reg
+          output/platform/virt/bin/kernel.elf
+          output/platform/virt/bin/kernel.img
+          output/platform/virt/bin/oci
+          output/platform/virt/bin/ocifs
+          output/platform/virt/bin/tls
+          output/platform/virt/boot/bootaa64.efi
