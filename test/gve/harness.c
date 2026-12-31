@@ -518,6 +518,23 @@ u8 pbuf_free(struct pbuf *p)
     return freed;
 }
 
+u16 pbuf_clen(const struct pbuf *p)
+{
+    u16 n = 0;
+    for (; p; p = p->next)
+        n++;
+    return n;
+}
+
+struct pbuf *pbuf_clone(int layer, int type, struct pbuf *p)
+{
+    struct pbuf *q = pbuf_alloc(layer, p->tot_len, type);
+    if (q)
+        for (u32 off = 0; p; off += p->len, p = p->next)
+            runtime_memcpy((u8 *)q->payload + off, p->payload, p->len);
+    return q;
+}
+
 void pbuf_cat(struct pbuf *head, struct pbuf *tail)
 {
     struct pbuf *p = head;
@@ -1592,14 +1609,15 @@ static void scenario_tx_drop_oversize(void)
     struct pbuf *p = make_chain(GVE_TX_MAX_DATA_DESCS + 1, 64);
     err_t e = gve_linkoutput_dqo(&adapter->ndev.n, p);
 
-    CHECK(e == ERR_OK, "linkoutput accepts then drops, returns OK");
-    CHECK(tx->head == 0, "no descriptors written for the dropped packet");
-    CHECK((int)(tx->tags_ntc - tx->tags_ntu) == free0, "no tag consumed");
+    CHECK(e == ERR_OK, "linkoutput accepts a long chain");
+    CHECK(tx->head == 2, "written as one segment");
+    CHECK((int)(tx->tags_ntc - tx->tags_ntu) == free0 - 1, "one tag");
     CHECK(tx->running == true, "queue not wedged");
-    CHECK(p->ref == 1, "driver released its ref on the dropped packet");
+    CHECK(p->ref == 1, "the driver holds no ref on the chain");
 
     pbuf_free(p);
-    CHECK(pbufs_live == live_before, "dropped packet fully freed");
+    drain_tx_dqo_all(tx);
+    CHECK(pbufs_live == live_before, "chain and copy freed");
 }
 
 /* Scenario 8: RX fill tolerates a pbuf allocation failure (partial fill,
@@ -9198,24 +9216,60 @@ static void scenario_tx_worst_case(void)
     total_processors = saved_tp;
 }
 
-/* Packets larger than the worst case are dropped; the queue goes on. */
+/* A chain with too many segments is copied; a packet that is too long is
+ * dropped, and the queue goes on. */
+static boolean o_dqo(gve a)
+{
+#ifdef GVE_DEV_OPT_ID_DQO_RDA
+    return a->dqo;
+#else
+    return false;
+#endif
+}
+
 static void scenario_tx_too_large(void)
 {
     rprintf("scenario_tx_too_large\n");
     int saved_tp = total_processors;
+    struct pbuf *p = o_pkt(GVE_TX_MAX_DATA_DESCS + 1, 64);
+    int off = 0;
+    for (struct pbuf *q = p; q; off += q->len, q = q->next)
+        runtime_memset(q->payload, 1 + off / 64, q->len);
+    struct pbuf *c = gve_tx_hold(p);
+    CHECK(c != p && !c->next && c->len == p->tot_len && p->ref == 1,
+          "a long chain is copied into one pbuf");
+    off = 0;
+    for (struct pbuf *q = p; q && c != p; off += q->len, q = q->next)
+        CHECK(!runtime_memcmp((u8 *)c->payload + off, q->payload, q->len),
+              "bytes at %d", off);
+    pbuf_free(c);
+    pbuf_free(p);
     for (int f = 0; f < O_NFMT; f++) {
         gve a = h_tx_bring_up(o_fmts[f]);
-        for (int kind = 0; kind < 2; kind++) {
-            if (kind && !o_gqi_qpl(a))
-                continue;   /* only the page list bounds the length */
-            struct pbuf *p = kind ? o_pkt(2, 10000) : o_pkt(11, 64);
-            u32 head = o_head(a);
+        u32 one = o_dqo(a) ? 2 : 1;   /* DQO adds a context descriptor */
+        int live = pbufs_live;
+        p = o_pkt(GVE_TX_MAX_DATA_DESCS + 1, 64);
+        u32 head = o_head(a);
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        CHECK(o_head(a) - head == one && p->ref == 1, "format %d: a long chain "
+              "used %d descriptors (ref %d)", f, o_head(a) - head, p->ref);
+        pbuf_alloc_fail_after = 0;
+        head = o_head(a);
+        err_t e = a->ndev.n.linkoutput(&a->ndev.n, p);
+        pbuf_alloc_fail_after = -1;
+        CHECK(e == ERR_MEM && o_head(a) == head && queue_empty(h_br(a)) &&
+              p->ref == 1, "format %d: no memory for the copy (%d)", f, e);
+        pbuf_free(p);
+        CHECK(o_dqo(a) || pbufs_live == live, "format %d: the copy is freed", f);
+        if (o_gqi_qpl(a)) {
+            p = o_pkt(2, 10000);
+            head = o_head(a);
             a->ndev.n.linkoutput(&a->ndev.n, p);
             CHECK(o_head(a) == head && queue_empty(h_br(a)) && p->ref == 1,
-                  "format %d kind %d: not dropped (ref %d)", f, kind, p->ref);
+                  "format %d: too long, not dropped (ref %d)", f, p->ref);
             pbuf_free(p);
         }
-        u32 head = o_head(a);
+        head = o_head(a);
         o_send(a);
         CHECK(o_head(a) != head, "format %d: the next packet is sent", f);
     }

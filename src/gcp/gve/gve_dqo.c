@@ -77,12 +77,6 @@ static void gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
     for (struct pbuf *q = p; q != NULL; q = q->next)
         seg_count++;
 
-    /* Too many descriptors: no room is reserved for it, drop. */
-    if (seg_count > GVE_TX_MAX_DATA_DESCS) {
-        pbuf_free(p);
-        return;
-    }
-
     u32 total_descs = 1 + seg_count;    /* a context descriptor first */
 
     u16_t tag = tx->free_tags[tx->tags_ntu & tx->mask];
@@ -232,9 +226,11 @@ err_t gve_linkoutput_dqo(struct netif *netif, struct pbuf *p)
     boolean is_empty = queue_empty(tx->br);
     /* Take the reference before publishing p: a drain on another CPU may free
      * it right after the dequeue (QPL copy). */
-    pbuf_ref(p);
+    p = gve_tx_hold(p);
+    if (!p)
+        return ERR_MEM;
     if (!enqueue(tx->br, p)) {
-        pbuf_free(p);   /* drop our ref; lwIP still owns p */
+        pbuf_free(p);   /* drop ours; lwIP still owns its own */
         return ERR_MEM;
     }
     if (is_empty && spin_try(&tx->ring_mtx)) {
