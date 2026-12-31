@@ -7,6 +7,10 @@
 
 #include <harness_runtime.h>
 
+/* review round 2: run a hook at every read_barrier() */
+extern void (*g_rb_hook)(void);
+#define read_barrier() do { (read_barrier)(); if (g_rb_hook) g_rb_hook(); } while (0)
+
 /* heaps */
 typedef struct kernel_heaps *kernel_heaps;
 heap heap_locked(kernel_heaps kh);

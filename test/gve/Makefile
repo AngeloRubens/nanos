@@ -36,7 +36,7 @@ SRCS := harness.c trap.c $(ROOT)/src/gcp/gve/gve_datapath.c \
 DEPS := $(wildcard shim/*.h) $(wildcard $(ROOT)/src/gcp/gve/*.h)
 
 gve_harness: closure_templates.h $(SRCS) $(DEPS)
-	gcc $(CFLAGS) $(SRCS) -lpthread -o $@
+	gcc $(CFLAGS) $(SRCS) -Wl,--wrap=register_timer -lpthread -o $@
 
 # Sanitizer build: AddressSanitizer + UBSan, an independent check of the
 # memory/UB behaviour the functional assertions do not cover (use-after-free,
@@ -48,7 +48,7 @@ gve_harness: closure_templates.h $(SRCS) $(DEPS)
 # aligned, so UBSan's alignment check is a harness artifact, not a driver bug.
 gve_harness_san: closure_templates.h $(SRCS) $(DEPS)
 	gcc -O1 -g -std=gnu11 -fsanitize=address,undefined -fno-sanitize=alignment \
-		-fno-omit-frame-pointer $(INC) $(SRCS) -lpthread -o $@
+		-fno-omit-frame-pointer $(INC) $(SRCS) -Wl,--wrap=register_timer -lpthread -o $@
 
 # Concurrency build: real atomic spinlocks (shim/lock.h under GVE_HARNESS_SMP)
 # + ThreadSanitizer, driving the driver's locked state from multiple threads.
@@ -56,10 +56,15 @@ gve_harness_san: closure_templates.h $(SRCS) $(DEPS)
 # runtime queue's internals are suppressed (see tsan.supp).
 gve_harness_tsan: closure_templates.h $(SRCS) $(DEPS)
 	gcc -O1 -g -std=gnu11 -DGVE_HARNESS_SMP -fsanitize=thread \
-		-fno-omit-frame-pointer $(INC) $(SRCS) -lpthread -o $@
+		-fno-omit-frame-pointer $(INC) $(SRCS) -Wl,--wrap=register_timer -lpthread -o $@
 
 closure_templates.h: $(CONTGEN)
 	$(CONTGEN) 10 10 > $@
+
+lwip_chain: lwip_chain.c
+	sed -n '/^static inline boolean gve_rx_unchain/,/^}/p' $(ROOT)/src/gcp/gve/gve_priv.h > unchain.inc
+	test -s unchain.inc
+	gcc -g -O1 -fsanitize=address -ffunction-sections -fdata-sections -w -Ishim -I. -I$(LWIP)/src/include -I$(ROOT)/src/net -I$(ROOT)/src/$(ARCH) -I$(ROOT)/src -I$(ROOT)/src/runtime -I$(ROOT)/src/unix_process -Dg_rb_hook=rb_none lwip_chain.c $(LWIP)/src/core/pbuf.c -Wl,--gc-sections -o $@
 
 $(CONTGEN):
 	$(MAKE) -C $(ROOT)/tools contgen
