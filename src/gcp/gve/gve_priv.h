@@ -508,8 +508,6 @@ static inline boolean gve_running(gve adapter)
  * segments for one packet is copied into one pbuf, as Linux linearizes. */
 static inline struct pbuf *gve_tx_hold(struct pbuf *p)
 {
-    if (pbuf_clen(p) > GVE_TX_MAX_DATA_DESCS)
-        return pbuf_clone(PBUF_RAW, PBUF_RAM, p);
     pbuf_ref(p);
     return p;
 }
