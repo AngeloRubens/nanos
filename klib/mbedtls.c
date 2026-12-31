@@ -6,6 +6,9 @@
 #include <mbedtls/entropy.h>
 #include <mbedtls/ssl.h>
 
+/* Ciphertext that may be queued on a connection before further data is held back as plaintext. */
+#define TLS_QUEUED_MAX  (512 * KB)
+
 typedef struct tls_conn {
     mbedtls_ssl_context ssl;
     char hostname[MBEDTLS_SSL_MAX_HOST_NAME_LEN];
@@ -16,6 +19,12 @@ typedef struct tls_conn {
     input_buffer_handler app_in;
     closure_struct(buffer_handler, app_out);
     buffer incoming, outgoing;
+    struct heap out_heap;   /* accounts for the ciphertext queued on the underlying connection */
+    u64 queued;
+    u32 blocked, resume_scheduled;
+    boolean failed, close_pending;
+    struct spinlock lock;   /* protects ssl and outgoing */
+    closure_struct(thunk, resume);
     enum {
         tls_handshake,
         tls_open,
@@ -32,6 +41,35 @@ static struct {
     mbedtls_x509_crt cacert;
     heap h;
 } tls;
+
+static void tls_resume_schedule(tls_conn conn)
+{
+    if (compare_and_swap_32(&conn->resume_scheduled, 0, 1)) {
+        refcount_reserve(&conn->refcount);
+        async_apply((thunk)&conn->resume);
+    }
+}
+
+/* Each allocation holds a reference, as the connection may free it after being closed. */
+static u64 tls_out_alloc(heap h, bytes len)
+{
+    tls_conn conn = struct_from_field(h, tls_conn, out_heap);
+    u64 a = allocate_u64(tls.h, len);
+    if (a != INVALID_PHYSICAL) {
+        fetch_and_add(&conn->queued, len);
+        refcount_reserve(&conn->refcount);
+    }
+    return a;
+}
+
+static void tls_out_dealloc(heap h, u64 a, bytes len)
+{
+    tls_conn conn = struct_from_field(h, tls_conn, out_heap);
+    deallocate_u64(tls.h, a, len);
+    if ((fetch_and_add(&conn->queued, -len) - len <= TLS_QUEUED_MAX / 2) && conn->blocked)
+        tls_resume_schedule(conn);
+    refcount_release(&conn->refcount);
+}
 
 static void tls_close(tls_conn conn)
 {
@@ -59,7 +97,7 @@ static int tls_send(void *ctx, const unsigned char *buf, size_t len)
     if (!conn->out)
         return MBEDTLS_ERR_SSL_CONN_EOF;
     /* The data is copied, as the output handler may queue the buffer while mbedtls reuses buf. */
-    buffer b = allocate_buffer(tls.h, len);
+    buffer b = allocate_buffer(&conn->out_heap, len);
     if (b == INVALID_ADDRESS)
         return MBEDTLS_ERR_SSL_ALLOC_FAILED;
     assert(buffer_write(b, buf, len));
@@ -83,51 +121,103 @@ static int tls_recv(void *ctx, unsigned char *buf, size_t len)
     return len;
 }
 
-static int tls_out_internal(tls_conn conn, buffer b)
+/* Called with the lock held; returns true if the connection is to be closed. */
+static boolean tls_flush(tls_conn conn)
 {
-    if (!b)
-        b = conn->outgoing;
-    u64 len = buffer_length(b);
-    int ret = 0;
-    while (len > 0) {
-        ret = mbedtls_ssl_write(&conn->ssl, buffer_ref(b, 0), len);
-        if (ret <= 0) {
-            if ((ret == MBEDTLS_ERR_SSL_WANT_READ) || (ret == MBEDTLS_ERR_SSL_WANT_WRITE)) {
-                ret = 0;
-            } else if (ret < 0) {
-                tls_close(conn);
-                deallocate_buffer(b);
-                return -1;
-            }
-            break;
+    buffer b;
+    while (!conn->failed && (b = conn->outgoing)) {
+        if (conn->queued >= TLS_QUEUED_MAX) {
+            conn->blocked = 1;
+            memory_barrier();
+            /* The queue may have been drained before the flag was set. */
+            if (conn->queued > TLS_QUEUED_MAX / 2)
+                return false;
         }
-        buffer_consume(b, ret);
-        len -= ret;
-    }
-    if (len == 0) {
+        conn->blocked = 0;
+        int ret = mbedtls_ssl_write(&conn->ssl, buffer_ref(b, 0), buffer_length(b));
+        if ((ret == MBEDTLS_ERR_SSL_WANT_READ) || (ret == MBEDTLS_ERR_SSL_WANT_WRITE))
+            return false;
+        if (ret < 0) {
+            conn->failed = true;
+        } else {
+            buffer_consume(b, ret);
+            if (buffer_length(b) > 0)
+                continue;
+        }
         deallocate_buffer(b);
-        if (b == conn->outgoing)
-            conn->outgoing = 0;
-    } else {
-        conn->outgoing = b;
+        conn->outgoing = 0;
     }
-    return ret;
+    if (conn->failed)
+        return true;
+    if (conn->close_pending) {
+        int ret = mbedtls_ssl_close_notify(&conn->ssl);
+        if ((ret == MBEDTLS_ERR_SSL_WANT_READ) || (ret == MBEDTLS_ERR_SSL_WANT_WRITE))
+            conn->state = tls_closing;
+        else
+            return true;
+    }
+    return false;
+}
+
+/* Called with the lock held; consumes b. */
+static void tls_enqueue(tls_conn conn, buffer b)
+{
+    buffer o = conn->outgoing;
+    if (conn->failed) {
+        deallocate_buffer(b);
+    } else if (!o) {
+        conn->outgoing = b;
+    } else {
+        buffer n = allocate_buffer(tls.h, buffer_length(o) + buffer_length(b));
+        if (n != INVALID_ADDRESS) {
+            assert(buffer_write(n, buffer_ref(o, 0), buffer_length(o)));
+            assert(buffer_write(n, buffer_ref(b, 0), buffer_length(b)));
+            deallocate_buffer(o);
+            conn->outgoing = n;
+        } else {
+            conn->failed = true;
+        }
+        deallocate_buffer(b);
+    }
 }
 
 closure_func_basic(buffer_handler, status, tls_out_handler,
                    buffer b)
 {
     tls_conn conn = struct_from_closure(tls_conn, app_out);
+    spin_lock(&conn->lock);
     if (b) {
-        tls_out_internal(conn, b);
+        tls_enqueue(conn, b);
+        /* The application must not be notified of a failure from within this call. */
+        if (tls_flush(conn))
+            tls_resume_schedule(conn);
+        spin_unlock(&conn->lock);
     } else {    /* application requested connection shutdown */
-        int ret = mbedtls_ssl_close_notify(&conn->ssl);
-        if ((ret == MBEDTLS_ERR_SSL_WANT_READ) || (ret == MBEDTLS_ERR_SSL_WANT_WRITE))
-            conn->state = tls_closing;
-        else
+        conn->close_pending = true;
+        boolean close = tls_flush(conn);
+        spin_unlock(&conn->lock);
+        if (close)
             tls_close(conn);
     }
     return STATUS_OK;
+}
+
+closure_func_basic(thunk, void, tls_resume)
+{
+    tls_conn conn = struct_from_closure(tls_conn, resume);
+    /* The application may still be in its connection handler, on another CPU. */
+    if ((conn->state != tls_handshake) && conn->app_ch) {
+        async_apply((thunk)&conn->resume);
+        return;
+    }
+    conn->resume_scheduled = 0;
+    memory_barrier();
+    spin_lock(&conn->lock);
+    boolean close = conn->out && tls_flush(conn);
+    spin_unlock(&conn->lock);
+    if (close)
+        tls_close(conn);
+    refcount_release(&conn->refcount);
 }
 
 closure_func_basic(input_buffer_handler, boolean, tls_in_handler,
@@ -143,13 +233,19 @@ closure_func_basic(input_buffer_handler, boolean, tls_in_handler,
     int ret;
     switch (conn->state) {
     case tls_handshake:
+        spin_lock(&conn->lock);
         ret = mbedtls_ssl_handshake(&conn->ssl);
+        spin_unlock(&conn->lock);
         if (ret == 0) {
             conn->state = tls_open;
             conn->app_in = apply(conn->app_ch, init_closure_func(&conn->app_out, buffer_handler,
                                                                  tls_out_handler));
             conn->app_ch = 0;   /* so that it is not invoked when the connection is closed */
-            if (conn->app_in == INVALID_ADDRESS)    /* application-level error */
+            if (conn->app_in == INVALID_ADDRESS) {  /* application-level error */
+                conn->app_in = 0;   /* so that it is not invoked when the connection is closed */
+                goto conn_close;
+            }
+            if (conn->failed)
                 goto conn_close;
         } else if ((ret != MBEDTLS_ERR_SSL_WANT_READ) && (ret != MBEDTLS_ERR_SSL_WANT_WRITE)) {
             goto conn_close;
@@ -158,7 +254,9 @@ closure_func_basic(input_buffer_handler, boolean, tls_in_handler,
     case tls_open:
         b = little_stack_buffer(2 * KB);
         do {
+            spin_lock(&conn->lock);
             ret = mbedtls_ssl_read(&conn->ssl, buffer_ref(b, 0), b->length);
+            spin_unlock(&conn->lock);
             if (ret > 0) {
                 buffer_produce(b, ret);
                 if (conn->app_in) {
@@ -171,13 +269,17 @@ closure_func_basic(input_buffer_handler, boolean, tls_in_handler,
                     break;
                 goto conn_close;
             }
-            if (conn->outgoing && (tls_out_internal(conn, 0) < 0))
-                /* An error happened and the connection has been closed. */
-                break;
+            spin_lock(&conn->lock);
+            boolean close = tls_flush(conn);
+            spin_unlock(&conn->lock);
+            if (close)
+                goto conn_close;
         } while ((ret > 0) && conn->app_in);
         break;
     case tls_closing:
+        spin_lock(&conn->lock);
         ret = mbedtls_ssl_close_notify(&conn->ssl);
+        spin_unlock(&conn->lock);
         if ((ret != MBEDTLS_ERR_SSL_WANT_READ) && (ret != MBEDTLS_ERR_SSL_WANT_WRITE))
             goto conn_close;
         break;
@@ -215,6 +317,8 @@ closure_func_basic(thunk, void, tls_conn_free)
 {
     tls_conn conn = struct_from_field(closure_self(), tls_conn, free);
     mbedtls_ssl_free(&conn->ssl);
+    if (conn->outgoing)
+        deallocate_buffer(conn->outgoing);
     deallocate(tls.h, conn, sizeof(*conn));
 }
 
@@ -253,6 +357,14 @@ int tls_connect_sni(ip_addr_t *addr, u16 port, connection_handler ch, sstring se
     conn->app_ch = ch;
     conn->app_in = 0;
     conn->incoming = conn->outgoing = 0;
+    conn->out_heap.alloc = tls_out_alloc;
+    conn->out_heap.dealloc = tls_out_dealloc;
+    conn->out_heap.pagesize = tls.h->pagesize;
+    conn->queued = 0;
+    conn->blocked = conn->resume_scheduled = 0;
+    conn->failed = conn->close_pending = false;
+    spin_lock_init(&conn->lock);
+    init_closure_func(&conn->resume, thunk, tls_resume);
     init_refcount(&conn->refcount, 1, init_closure_func(&conn->free, thunk, tls_conn_free));
     status s = direct_connect(tls.h, addr, port,
                               init_closure_func(&conn->ch, connection_handler, tls_conn_handler));
