@@ -131,9 +131,8 @@ H2 DQO arms with nothing waiting|gve_dqo.c|s/ \&\& !queue_empty(tx->br))$/)/|sce
 H3 GQI room ignores the descriptors|gve_datapath.c|s/tx->head - tx->tail + GVE_TX_MAX_DATA_DESCS <=/tx->head - tx->tail + 1 <=/|scenario_tx_worst_case
 H4 GQI room ignores the page list|gve_datapath.c|s/tx->qpl_used + MIN(GVE_TX_MAX_QPL_BYTES, tx->qpl_size) <=/tx->qpl_used <=/|scenario_tx_worst_case
 H10 GQI queue with a short page list never has room|gve_datapath.c|s/MIN(GVE_TX_MAX_QPL_BYTES, tx->qpl_size)/GVE_TX_MAX_QPL_BYTES/|scenario_tx_worst_case
-H5 GQI packet with too many segments is posted|gve_datapath.c|/^static void gve_tx_write_qpl/,/^}/s/seg_count > GVE_TX_MAX_DATA_DESCS/seg_count > 99/|scenario_tx_too_large
+H11 long chain is not copied|gve_priv.h|s/pbuf_clen(p) > GVE_TX_MAX_DATA_DESCS/pbuf_clen(p) > 99/|scenario_tx_too_large
 H6 GQI-QPL packet that is too long is posted|gve_datapath.c|s/p->tot_len > GVE_TX_MAX_PKT_LEN/p->tot_len > 65535u/|scenario_tx_too_large
-H7 GQI-RDA packet with too many segments is posted|gve_datapath.c|/^static void gve_tx_write_rda/,/^}/s/seg_count > GVE_TX_MAX_DATA_DESCS/seg_count > 99/|scenario_tx_too_large
 H8 DQO room ignores the descriptors|gve_dqo.c|s/tx->head - tx->desc_tail + 1 + GVE_TX_MAX_DATA_DESCS +/tx->head - tx->desc_tail + 1 +/|scenario_tx_worst_case
 H9 DQO-QPL room ignores the slots|gve_dqo.c|s/tx->qpl_free_slots >= GVE_TX_MAX_DATA_DESCS;/tx->qpl_free_slots >= 0;/|scenario_tx_worst_case
 I1 GQI armed interrupt armed again|gve_datapath.c|s/if (!__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE)) {/if (1) {/|scenario_tx_irq_once
@@ -218,7 +217,7 @@ R12 GQI TX doorbell not big-endian|gve_datapath.c|s/htobe32(tx->head)/tx->head/|
 R13 GQI RX doorbell not big-endian|gve_datapath.c|s/htobe32(rx->head)/rx->head/|scenario_rx_doorbell_format
 R14 GQI checksum offset set|gve_datapath.c|s/pkt->l4_csum_offset = 0;/pkt->l4_csum_offset = 8;/|scenario_no_csum_offload
 R15 GQI TX cleanup without budget|gve_datapath.c|s/tx->tail++, budget--) {/tx->tail++) {/|scenario_tx_cleanup_continues
-R16 GQI linkoutput takes its reference after the enqueue|gve_datapath.c|/^static err_t gve_linkoutput_gqi/,/^}/s/^    pbuf_ref(p);$/    (void)0;/;;/^static err_t gve_linkoutput_gqi/,/^}/s/^    if (is_empty/    pbuf_ref(p);\\n    if (is_empty/|scenario_tx_enqueue_full
+R16 GQI linkoutput takes its reference after the enqueue|gve_datapath.c|/^static err_t gve_linkoutput_gqi/,/^}/s/^    p = gve_tx_hold(p);$/    (void)0;/;;/^static err_t gve_linkoutput_gqi/,/^}/s/^    if (is_empty/    pbuf_ref(p);\\n    if (is_empty/|scenario_tx_enqueue_full
 R17 GQI cleanup never reports completions left|gve_datapath.c|s/return tx->tail != tail;/return false;/|scenario_tx_cleanup_continues,scenario_tx_backlog_drains
 R18 GQI enqueue task does not queue itself again|gve_datapath.c|/^closure_func_basic(thunk, void, gve_tx_enqueue_gqi)/,/^}/s/if (more)$/if (0)/|scenario_tx_cleanup_continues
 R19 GQI inline drain does not queue the enqueue task|gve_datapath.c|/^static err_t gve_linkoutput_gqi/,/^}/s/if (more)$/if (0)/|scenario_tx_cleanup_continues
