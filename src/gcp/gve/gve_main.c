@@ -349,8 +349,9 @@ static boolean gve_watchdog_dqo_tx(gve adapter, gve_tx_dqo_queue tx, u32 ri,
     /* A MISS without REINJECT leaks its tag and slots: only a reset reclaims
      * them. */
     for (u32 mi = 0; mi <= mask; mi++) {
-        timestamp miss = __atomic_load_n(&tx->miss_times[mi], __ATOMIC_RELAXED);
-        if (!miss || !gve_stamp_expired(miss, now_ts, deadline))
+        if (!tx->miss_times[mi])
+            continue;
+        if (!gve_stamp_expired(tx->miss_times[mi], now_ts, deadline))
             continue;
         /* Retirement already posted. */
         if (gve_tag_seen(seen, mi))
