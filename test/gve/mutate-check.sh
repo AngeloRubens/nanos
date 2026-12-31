@@ -49,7 +49,7 @@ per-CPU TX dispatch hardcoded to queue 0|gve_dqo.c|s#current_cpu()->id % adapter
 DQO completion gen-bit check inverted|gve_dqo.c|s/if (gen != tx->expected_gen)/if (gen == tx->expected_gen)/|scenario_tx_inorder
 RSS indirection table not round-robin|gve_adminq.c|s/htobe32(i % adapter->num_queues)/htobe32(0)/|scenario_multiqueue_rss
 TX cleanup budget removed|gve_dqo.c|s/int budget = GVE_TX_CLEAN_BUDGET;/int budget = 100000;/|scenario_tx_cleanup_budget
-MSI-X error path tears down unset slots|gve_main.c|s/for (u32 j = 0; j < i; j++)/for (u32 j = 0; j < nq; j++)/|scenario_setup_failpaths
+MSI-X error path tears down unset slots|gve_main.c|s/for (u32 j = 0; j < i; j++)/for (u32 j = 0; j < 2 * nq; j++)/|scenario_setup_failpaths
 watchdog frees the pending pbuf unlocked|gve_main.c|s@/\* Do NOT release the packet or clear the tag state here:@if (tx->pending[mi]) { pbuf_free(tx->pending[mi]); tx->pending[mi] = NULL; } tx->miss_times[mi] = 0; /*@|scenario_watchdog_no_free
 RX teardown ignores buffers held by the stack|gve_adminq.c|s/held = true;/held = false;/|scenario_rx_teardown_stack_ref
 D3 RX service does not re-queue itself on an exhausted budget|gve_dqo.c|s/if (exhausted)/if (false)/|scenario_rx_budget
@@ -126,7 +126,20 @@ N73 MSI-X left enabled when too few vectors are available|gve_main.c|/need %d MS
 N74 setup carries on when the CONFIGURE_RSS command timed out|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/if (!adapter->adminq_running) {/if (0) {/|scenario_setup_timeout
 N76 a setup command that timed out is recorded as refused by the device|gve_adminq.c|/^static boolean gve_setup_cmd/,/^}/s/if (adapter->adminq_running) {/if (1) {/|scenario_setup_cmd_timeout
 N77 a refused UNREGISTER_PAGE_LIST kills the admin queue|gve_adminq.c|/^static boolean gve_unregister_qpl/,/^}/s/^    if (gve_adminq_execute_cmd(adapter, cmd) .. !adapter->adminq_running)$/    if (!gve_adminq_execute_cmd(adapter, cmd)) adapter->adminq_running = false;\\n    if (1)/|scenario_reset_refused_teardown
-N78 a refused DECONFIGURE_DEVICE_RESOURCES kills the admin queue|gve_adminq.c|/^void gve_free_device_resources/,/^}/s/^    gve_adminq_execute_cmd(adapter, cmd);$/    if (!gve_adminq_execute_cmd(adapter, cmd)) adapter->adminq_running = false;/|scenario_reset_refused_teardown
+V1 a stopped GQI queue does not arm the TX interrupt|gve_datapath.c|s/more = gve_tx_irq_arm_gqi(tx);/(void)0;/|scenario_tx_irq_drains
+V2 GQI ignores a completion that came before the arming|gve_datapath.c|/^static boolean gve_tx_irq_arm_gqi/,/^}/s/           tx->tail;$/           tx->tail \&\& 0;/|scenario_tx_irq_race
+V3 the GQI TX handler does not mask|gve_main.c|/^closure_func_basic(thunk, void, gve_tx_irq)/,/^}/s/GVE_IRQ_MASK);/GVE_IRQ_ACK | GVE_IRQ_EVENT);/|scenario_tx_irq_drains
+V4 the GQI TX handler does not run the drain|gve_main.c|/^closure_func_basic(thunk, void, gve_tx_irq)/,/^}/s/async_apply_bh(.*);/(void)0;/|scenario_tx_irq_drains
+V5 the GQI TX interrupt is armed with nothing waiting|gve_datapath.c|s/if (!tx->running \&\& !more)/if (!more)/|scenario_tx_irq_drains
+V6 the turnup does not run the TX drain after its mask|gve_main.c|/^static void gve_turnup_irqs/,/^}/s/async_apply((thunk)\&adapter->tx\[i\].enqueue_task);$/(void)0;/|scenario_tx_irq_turnup_mask
+V7 a refused DECONFIGURE leaves the admin queue in use|gve_adminq.c|/^void gve_free_device_resources/,/^}/s/adapter->adminq_running = false;/(void)0;/|scenario_reset_refused_teardown
+V8 queue destroy does not release chains after the wait|gve_adminq.c|/A head dropped during the wait/{n;s/gve_rx_unchain_pool(rx);/(void)0;/}|scenario_rx_late_release
+V9 an in-place pbuf keeps the flags of the previous packet|gve_datapath.c|s/p->flags = 0;/(void)0;/|scenario_rx_stale_flags
+V10 setup finishes on an adapter a failed reset left dead|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/if (gve_running(adapter)) {/if (1) {/|scenario_setup_failed_reset
+V11 a stopped DQO queue does not arm the TX interrupt|gve_dqo.c|s/more = gve_tx_irq_arm_dqo(tx);/(void)0;/|scenario_tx_irq_drains
+V12 DQO ignores a completion that came before the arming|gve_dqo.c|/^static boolean gve_tx_irq_arm_dqo/,/^}/s/== tx->expected_gen;/== tx->expected_gen \&\& 0;/|scenario_tx_irq_race
+V13 the DQO TX handler does not run the drain|gve_main.c|/^closure_func_basic(thunk, void, gve_tx_dqo_irq)/,/^}/s/async_apply_bh(.*);/(void)0;/|scenario_tx_irq_drains
+V14 the DQO TX interrupt is armed with nothing waiting|gve_dqo.c|s/if (!tx->running \&\& !more)/if (!more)/|scenario_tx_irq_drains
 N79 the probe fails when VERIFY_DRIVER_COMPATIBILITY is refused|gve_main.c|/^static boolean gve_init(gve adapter)/,/^}/{/driver compatibility verification not accepted/s/.*/        goto err1;/}|scenario_refused_probe_configure
 N80 a failed gve_setup does not release the admin queue|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_dma_deferred_done(adapter, gve_adminq_release(adapter));$/    (void)0;/|scenario_refused_probe_configure
 N81 a failed queue setup does not destroy the TX queues it created|gve_adminq.c|s/gve_destroy_queues(adapter, ntx, nrx);/gve_destroy_queues(adapter, ntx ? ntx - 1 : 0, nrx);/|scenario_setup_refused_after_register
@@ -212,7 +225,7 @@ S3 the unlock of global_lock does not run a link event that met the lock|gve_mai
 S4 the link task does not record an event that met the lock|gve_main.c|s/^        atomic_set_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY);$/        (void)0;/|scenario_link_flap_not_lost,scenario_link_event_in_reset_window,scenario_link_task_vs_reset
 S5 setup updates the link without global_lock|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    spin_lock(&adapter->global_lock);$/    (void)0;/;;/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_global_unlock(adapter);$/    (void)0;/|scenario_setup_link_event
 S6 NETIF_FLAG_UP is read with a plain load|gve_priv.h|s/return !!(__atomic_load_n(&n->flags, __ATOMIC_RELAXED) \& NETIF_FLAG_UP);/return !!(n->flags \& NETIF_FLAG_UP);/|scenario_conc_reset,scenario_conc_reset_rx,scenario_conc_reset_rx_gqi,scenario_conc_tx
-S7 setup arms the interrupts after releasing global_lock|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_turnup_irqs(adapter);$/    (void)0;/;;/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_global_unlock(adapter);$/    gve_global_unlock(adapter);\n    gve_turnup_irqs(adapter);/|scenario_setup_turnup_locked
+S7 setup arms the interrupts after releasing global_lock|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^        gve_turnup_irqs(adapter);$/        (void)0;/;;/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_global_unlock(adapter);$/    gve_global_unlock(adapter);\n    gve_turnup_irqs(adapter);/|scenario_setup_turnup_locked
 S8 the watchdog tick runs without global_lock|gve_main.c|/^closure_func_basic(timer_handler, void, gve_watchdog_task/,/^}/s/^    if (!spin_try(&adapter->global_lock))$/    if (0)/|scenario_watchdog_skips_when_locked
 S9 DQO queue create initialises the queue locks again|gve_dqo.c|s/^    init_closure_func(&tx->enqueue_task, thunk, gve_tx_enqueue_dqo);$/&\n    spin_lock_init(\&tx->ring_mtx);/;;s/^    init_closure_func(&rx->service, thunk, gve_rx_dqo_service);$/&\n    spin_lock_init(\&rx->service_lock);/|scenario_queue_locks_kept
 S10 GQI queue create initialises the queue locks again|gve_datapath.c|s/^    init_closure_func(&tx->enqueue_task, thunk, gve_tx_enqueue_gqi);$/&\n    spin_lock_init(\&tx->ring_mtx);/;;s/^    init_closure_func(&rx->service, thunk, gve_rx_service);$/&\n    spin_lock_init(\&rx->service_lock);/|scenario_queue_locks_kept

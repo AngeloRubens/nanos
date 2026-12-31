@@ -285,9 +285,11 @@ struct gve_adminq_command {
     };
 } __attribute__((packed));
 
-/* GQI IRQ doorbell bits.  GQI RX is acked with ACK alone. */
+/* GQI IRQ doorbell bits.  GQI RX is acked with ACK alone, TX is armed with
+ * ACK and EVENT. */
 #define GVE_IRQ_ACK     htobe32(U32_FROM_BIT(31))
 #define GVE_IRQ_MASK    htobe32(U32_FROM_BIT(30))
+#define GVE_IRQ_EVENT   htobe32(U32_FROM_BIT(29))
 
 /*
  * The DQO IRQ doorbell takes a little-endian ITR word, not the bits above:
@@ -298,6 +300,7 @@ struct gve_adminq_command {
 #define GVE_DQO_ITR_NO_UPDATE       (3u << 3)
 #define GVE_DQO_ITR_INTERVAL_SHIFT  5
 #define GVE_DQO_RX_IRQ_THROTTLE_US  20
+#define GVE_DQO_TX_IRQ_THROTTLE_US  50
 
 /* IRQ doorbells: TX queues first, then RX queues, then management (which is
  * not reported to the device). */
@@ -488,12 +491,14 @@ typedef struct gve_tx_queue {
     boolean    stuck;
     u32        event_counter_idx;  /* cached from q_res->counter_index at create */
     u32        db_idx;             /* cached from q_res->db_index at create */
+    u32        irq_db_idx;         /* notify block doorbell */
 
     /* Software TX queue. */
     queue            br;          /* software queue absorbs burst when HW ring full */
     boolean          running;     /* false = HW ring full, drain paused */
     struct spinlock  ring_mtx;
     closure_struct(thunk, enqueue_task);
+    closure_struct(thunk, irq_handler);
 } *gve_tx_queue;
 
 typedef struct gve_rx_queue {
@@ -588,8 +593,10 @@ typedef struct gve_tx_dqo_queue {
     queue            br;
     boolean          running;
     u32              db_idx;   /* cached from q_res->db_index at create */
+    u32              irq_db_idx;
     struct spinlock  ring_mtx;
     closure_struct(thunk, enqueue_task);
+    closure_struct(thunk, irq_handler);
 } *gve_tx_dqo_queue;
 
 typedef struct gve_rx_dqo_queue {
