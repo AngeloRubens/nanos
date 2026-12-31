@@ -1,0 +1,13 @@
+name: review mutations
+on:
+  push:
+    branches: ['review-unit-mut']
+jobs:
+  mut:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc ent
+    - run: make -j`nproc` kernel PLATFORM=pc > /dev/null
+    - run: .github/mut.sh
