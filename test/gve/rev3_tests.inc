@@ -313,46 +313,48 @@ static void scenario_rev3_irq_reset(void)
 }
 
 #ifdef GVE_HARNESS_SMP
-/* Lost wakeup under real concurrency: 3 senders on one queue, a device thread
- * that completes and interrupts, no watchdog.  Without ThreadSanitizer. */
+/* Lost wakeup under real concurrency: bursts larger than the ring from 3
+ * senders, a device thread that completes all it has and interrupts if armed,
+ * no watchdog.  After each burst the software ring must empty by itself.
+ * Without ThreadSanitizer. */
 #define R3_NS 3
-#define R3_PER 100000
+#define R3_PER 250
+#define R3_ROUNDS 3000
 static gve r3s_a;
 static u32 r3s_db;
 static int r3s_stop;
-static u64 r3s_busy;
 static void r3s_doorbell(u64 offset, u32 val)
 {
     if (offset == 0)
         __atomic_store_n(&r3s_db, val, __ATOMIC_RELEASE);
 }
+static int r3s_round, r3s_sent;
 static void *r3s_sender(void *arg)
 {
     set_cpu(0);
-    for (int i = 0; i < R3_PER; i++) {
-        struct pbuf *p = make_pkt(64);
-        while (r3s_a->ndev.n.linkoutput(&r3s_a->ndev.n, p) != ERR_OK)
-            __atomic_fetch_add(&r3s_busy, 1, __ATOMIC_RELAXED);
-        pbuf_free(p);
-        /* idle gaps, so that the queue stops and starts */
-        if (i % 700 == 0)
-            for (volatile int k = 0; k < 20000; k++)
-                ;
+    for (int r = 1; r <= R3_ROUNDS; r++) {
+        while (__atomic_load_n(&r3s_round, __ATOMIC_ACQUIRE) < r)
+            kern_pause();
+        for (int i = 0; i < R3_PER; i++) {
+            struct pbuf *p = make_pkt(64);
+            r3s_a->ndev.n.linkoutput(&r3s_a->ndev.n, p);
+            pbuf_free(p);
+        }
+        __atomic_fetch_add(&r3s_sent, 1, __ATOMIC_RELEASE);
     }
     return 0;
 }
-static u64 r3s_done;
 static void *r3s_device(void *arg)
 {
     set_cpu(0);
-    u32 fetch = 0, cq = 0;
+    u32 fetch = 0, cq = 0, rnd = 1;
     while (!__atomic_load_n(&r3s_stop, __ATOMIC_ACQUIRE)) {
         u32 db = __atomic_load_n(&r3s_db, __ATOMIC_ACQUIRE);
 #ifdef R3_DQO
         if (r3s_a->dqo) {
             gve_tx_dqo_queue tx = &r3s_a->tx_dqo[0];
             u32 size = tx->mask + 1;
-            for (int n = 0; n < 40 && (fetch & tx->mask) != db; fetch++) {
+            for (; (fetch & tx->mask) != db; fetch++) {
                 struct gve_tx_pkt_desc_dqo *d = &tx->desc[fetch & tx->mask];
                 if ((d->dtype_flags & 0x1f) != GVE_DQO_TX_DTYPE_PKT)
                     continue;
@@ -363,24 +365,20 @@ static void *r3s_device(void *arg)
                     (((cq / size) & 1) ? 0 : GVE_DQO_COMPL_GEN_BIT),
                     __ATOMIC_RELEASE);
                 cq++;
-                n++;
-                __atomic_fetch_add(&r3s_done, 1, __ATOMIC_RELAXED);
             }
         } else
 #endif
         {
-            u32 head = be32toh(db);
-            u32 n = head - fetch;
-            if (n > 40)
-                n = 40;
-            fetch += n;
-            __atomic_fetch_add(&r3s_done, n, __ATOMIC_RELAXED);
+            fetch = be32toh(db);
             __atomic_store_n(&r3s_a->event_counters[r3s_a->tx[0].event_counter_idx],
                              htobe32(fetch), __ATOMIC_RELEASE);
         }
         memory_barrier();
         if (__atomic_exchange_n(&g_irq_armed[0], false, __ATOMIC_SEQ_CST))
             apply(g_msix_handlers[0]);
+        rnd = rnd * 1103515245 + 12345;
+        for (volatile u32 k = 0; k < ((rnd >> 16) & 255); k++)
+            ;
     }
     return 0;
 }
@@ -391,28 +389,38 @@ static void scenario_rev3_stress(void)
     for (int f = 0; f < R3_NFMT; f++) {
         gve a = r3s_a = bring_up(r3_fmts[f], 1);
         r3s_db = 0;
-        r3s_stop = 0;
-        r3s_done = r3s_busy = 0;
+        r3s_stop = r3s_round = r3s_sent = 0;
         g_irq_writes[0] = 0;
         g_db_hook = r3s_doorbell;
         pthread_t d, s[R3_NS];
         pthread_create(&d, 0, r3s_device, 0);
         for (int i = 0; i < R3_NS; i++)
             pthread_create(&s[i], 0, r3s_sender, 0);
+        int lost = 0;
+        for (int r = 1; r <= R3_ROUNDS; r++) {
+            __atomic_store_n(&r3s_round, r, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&r3s_sent, __ATOMIC_ACQUIRE) < r * R3_NS)
+                kern_pause();
+            timestamp t0 = now(CLOCK_ID_MONOTONIC);
+            while (!queue_empty(h_br(a)) &&
+                   now(CLOCK_ID_MONOTONIC) - t0 < milliseconds(100))
+                kern_pause();
+            if (!queue_empty(h_br(a))) {
+                lost++;
+                while (!queue_empty(h_br(a)))
+                    apply(h_enqueue_task(a));
+            }
+        }
         for (int i = 0; i < R3_NS; i++)
             pthread_join(s[i], 0);
-        for (int i = 0; i < 3000 && !queue_empty(h_br(a)); i++)
-            sleep_ms(1);
-        int left = (int)queue_length(h_br(a));
-        sleep_ms(20);
         __atomic_store_n(&r3s_stop, 1, __ATOMIC_RELEASE);
         pthread_join(d, 0);
         g_db_hook = 0;
-        rprintf("  format %d: %d of %d completed, %d refused sends, %d irq "
-                "doorbell writes, %d waiting\n", f, (int)r3s_done,
-                R3_NS * R3_PER, (int)r3s_busy, g_irq_writes[0], left);
-        CHECK(left == 0, "format %d: lost wakeup, %d packets wait 3 s after the "
-              "last send", f, left);
+        rprintf("  format %d: %d bursts of %d, %d irq doorbell writes, %d "
+                "bursts stalled\n", f, R3_ROUNDS, R3_NS * R3_PER,
+                g_irq_writes[0], lost);
+        CHECK(lost == 0, "format %d: lost wakeup: %d of %d bursts waited 100 ms "
+              "until the test ran the drain", f, lost, R3_ROUNDS);
     }
     total_processors = saved_tp;
 }
