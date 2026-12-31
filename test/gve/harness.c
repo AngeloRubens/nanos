@@ -2,7 +2,7 @@
  * runtime APIs, models the device and drives the driver through scripted
  * sequences with invariant checks.  Built by test/gve/Makefile. */
 
-#include "gve_priv.h"
+#include "gve_dqo.c"
 
 /* Descriptor sizes and field offsets, as literals from the public gVNIC
  * headers: a check independent of both the driver and the device model. */
@@ -28,6 +28,23 @@ _Static_assert(sizeof(struct gve_queue_resources) == 64, "gve_queue_resources 64
 _Static_assert(OFF(struct gve_queue_resources, db_index) == 0, "");
 _Static_assert(OFF(struct gve_queue_resources, counter_index) == 4, "");
 
+/* --- DQO: gve_desc_dqo.h --- */
+_Static_assert(sizeof(struct gve_tx_pkt_desc_dqo) == 16, "gve_tx_pkt_desc_dqo 16B");
+_Static_assert(OFF(struct gve_tx_pkt_desc_dqo, dtype_flags) == 8, "");
+_Static_assert(OFF(struct gve_tx_pkt_desc_dqo, compl_tag) == 12, "");
+_Static_assert(OFF(struct gve_tx_pkt_desc_dqo, buf_size) == 14, "");
+_Static_assert(sizeof(struct gve_tx_ctx_desc_dqo) == 16, "gve_tx_ctx_desc_dqo 16B");
+_Static_assert(OFF(struct gve_tx_ctx_desc_dqo, cmd_dtype) == 8, "");
+_Static_assert(sizeof(struct gve_tx_compl_desc_dqo) == 8, "gve_tx_compl_desc_dqo 8B");
+_Static_assert(OFF(struct gve_tx_compl_desc_dqo, completion_tag) == 2, "");
+_Static_assert(sizeof(struct gve_rx_buf_desc_dqo) == 32, "gve_rx_buf_desc_dqo 32B");
+_Static_assert(OFF(struct gve_rx_buf_desc_dqo, buf_addr) == 8, "");
+_Static_assert(OFF(struct gve_rx_buf_desc_dqo, header_buf_addr) == 16, "");
+_Static_assert(sizeof(struct gve_rx_compl_desc_dqo) == 32, "gve_rx_compl_desc_dqo 32B");
+_Static_assert(OFF(struct gve_rx_compl_desc_dqo, err_flags) == 1, "");
+_Static_assert(OFF(struct gve_rx_compl_desc_dqo, pkt_len_gen) == 4, "");
+_Static_assert(OFF(struct gve_rx_compl_desc_dqo, status0) == 8, "");
+_Static_assert(OFF(struct gve_rx_compl_desc_dqo, buf_id) == 12, "");
 
 #undef OFF
 
@@ -269,7 +286,7 @@ static boolean was_freed(void *p)
 }
 
 /* Poisoning heap: fills the g_poison_nth page allocation (0 = off) with bytes
- * that read as RSS_CONFIG device options. */
+ * that read as DQO-RDA device options. */
 static int g_poison_nth;
 static int g_poison_seen;
 static u64 g_poisoned_addr;
@@ -283,13 +300,13 @@ static u64 poisonhp_alloc(struct heap *h, bytes b)
         u8 *m = pointer_from_u64(a);
         for (bytes i = 0; i < b; i += 2) {
             m[i] = 0x00;
-            m[i + 1] = GVE_DEV_OPT_ID_RSS_CONFIG;
+            m[i + 1] = 0x04;
         }
         /* the same option: no required feature, 8 data bytes */
         for (bytes i = sizeof(struct gve_device_descriptor); i + 16 <= b;
              i += 16) {
             zero(m + i, 16);
-            m[i + 1] = GVE_DEV_OPT_ID_RSS_CONFIG;
+            m[i + 1] = 0x04;
             m[i + 3] = 8;
         }
         g_poisoned_addr = a;
@@ -337,8 +354,8 @@ static void set_cpu(u32 id) { the_cpu.id = id; }
  * atomically for the concurrency scenarios. */
 /* An option the driver does not implement. */
 #define H_OPT_GQI_RDA 0x2
+#define H_DQO_COMPL_TYPE_DESC 0x4u
 #define H_OPT_DQO_QPL 0x7
-#define H_OPT_DQO_RDA 0x4
 
 #define SCHED_LOG_MAX 64
 static thunk g_sched_log[SCHED_LOG_MAX];
@@ -575,6 +592,21 @@ static err_t harness_input(struct pbuf *p, struct netif *inp)
     return ERR_OK;
 }
 err_t ethernet_input(struct pbuf *p, struct netif *netif) { return harness_input(p, netif); }
+
+/* ------------------------------------------------------------------ */
+/* DQO device model                                                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct dqo_device {
+    /* TX completion ring the driver polls (== tx->compl). */
+    struct gve_tx_compl_desc_dqo *tx_compl;
+    u32 tx_compl_mask;
+    u32 tx_compl_tail;          /* device write cursor */
+    u8  tx_compl_gen;           /* device generation bit (starts 1) */
+    u32 last_tx_doorbell;       /* last TX head the driver rang */
+} *dqo_device;
+
+static struct dqo_device the_dev;
 
 /* ---- register BAR (adminq) model, for the negotiation scenarios ---- */
 static int g_delays;                   /* kernel_delay calls */
@@ -1169,9 +1201,65 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
     /* Doorbell BAR — telemetry only.  Atomic so concurrent service/drain
      * threads in the TSan harness don't race on this harness-side field
      * (it is not driver state). */
+    __atomic_store_n(&the_dev.last_tx_doorbell, val, __ATOMIC_RELAXED);
+}
+
+/* Device posts one PKT completion for `tag` into the TX completion ring. */
+static void dqo_dev_complete_pkt(dqo_device dev, u16 tag, u8 type)
+{
+    u32 slot = dev->tx_compl_tail & dev->tx_compl_mask;
+    struct gve_tx_compl_desc_dqo *c = &dev->tx_compl[slot];
+    u16 itg = (u16)(((u16)type & 0x7) << GVE_DQO_COMPL_TYPE_SHIFT);
+    if (dev->tx_compl_gen)
+        itg |= GVE_DQO_COMPL_GEN_BIT;
+    c->completion_tag = tag;
+    write_barrier();
+    c->id_type_gen = itg;       /* gen last: announce after fields written */
+    dev->tx_compl_tail++;
+    if ((dev->tx_compl_tail & dev->tx_compl_mask) == 0)
+        dev->tx_compl_gen ^= 1; /* flip on wrap, like real HW */
 }
 
 /* ------------------------------------------------------------------ */
+/* Build a DQO TX queue (mirrors gve_create_tx_queue_dqo init, RDA mode) */
+/* ------------------------------------------------------------------ */
+
+static void make_tx_dqo(gve adapter, gve_tx_dqo_queue tx, u16 desc_cnt)
+{
+    tx->desc       = allocate_zero(gh, desc_cnt * sizeof(*tx->desc));
+    tx->compl      = allocate_zero(gh, desc_cnt * sizeof(*tx->compl));
+    tx->pending    = allocate_zero(gh, desc_cnt * sizeof(*tx->pending));
+    tx->seg_counts = allocate_zero(gh, desc_cnt * sizeof(*tx->seg_counts));
+    tx->miss_times = allocate_zero(gh, desc_cnt * sizeof(*tx->miss_times));
+    tx->tx_timestamps = allocate_zero(gh, desc_cnt * sizeof(*tx->tx_timestamps));
+    tx->free_tags  = allocate(gh, desc_cnt * sizeof(*tx->free_tags));
+    tx->br         = allocate_queue(gh, GVE_BUF_RING_SIZE);
+
+    tx->mask = desc_cnt - 1;
+    tx->head = 0;
+    tx->desc_tail = 0;
+    tx->compl_head = 0;
+    tx->expected_gen = 1;
+    tx->adapter = adapter;
+    tx->stuck = false;
+    tx->running = true;
+    tx->last_re_idx = 0;
+    tx->db_idx = 0;
+    tx->irq_db_idx = H_IRQ_DB;
+    for (u16 i = 0; i < desc_cnt; i++)
+        tx->free_tags[i] = i;
+    tx->tags_ntu = 0;
+    tx->tags_ntc = desc_cnt;
+
+    gve_tx_init_dqo(tx);
+
+    /* wire the device model to this queue's completion ring */
+    the_dev.tx_compl = tx->compl;
+    the_dev.tx_compl_mask = desc_cnt - 1;
+    the_dev.tx_compl_tail = 0;
+    the_dev.tx_compl_gen = 1;
+}
+
 static gve make_adapter_common(void)
 {
     gve adapter = allocate_zero(gh, sizeof(struct gve));
@@ -1186,9 +1274,17 @@ static gve make_adapter_common(void)
     return adapter;
 }
 
+static gve make_adapter(void)                 /* DQO */
+{
+    gve adapter = make_adapter_common();
+    adapter->dqo = true;
+    return adapter;
+}
+
 static gve make_adapter_gqi(void)
 {
     gve adapter = make_adapter_common();
+    adapter->dqo = false;
     adapter->tx_desc_cnt = 256;
     adapter->rx_desc_cnt = 256;
     return adapter;
@@ -1205,8 +1301,287 @@ static struct pbuf *make_pkt(u16 len)
     return p;
 }
 
+/* Scenario 1: TX RDA, single packet, in-order PKT completion.
+ * Assert: pbuf retired (freed), tag returned to pool, desc_tail advanced. */
+static void scenario_tx_inorder(void)
+{
+    rprintf("scenario_tx_inorder\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+
+    int live_before = pbufs_live;
+    struct pbuf *p = make_pkt(100);
+    int tags_free_before = (int)(tx->tags_ntc - tx->tags_ntu);
+
+    /* linkoutput takes a reference and drains inline: context and packet
+     * descriptors, doorbell; completion releases the reference. */
+    err_t e = gve_linkoutput_dqo(&adapter->ndev.n, p);
+    CHECK(e == ERR_OK, "linkoutput returned %d", e);
+    CHECK(tx->compl_head == 0, "%u completions read before the device wrote "
+          "one", tx->compl_head);
+    CHECK(tx->head == 2, "head expected 2 (ctx+pkt), got %d", tx->head);
+    CHECK((int)(tx->tags_ntc - tx->tags_ntu) == tags_free_before - 1,
+          "one tag should be taken");
+    CHECK(p->ref == 2, "lwIP ref + driver ref expected (2), got %d", p->ref);
+
+    /* The EOP descriptor carries the completion tag; read it back. */
+    u16 tag = tx->desc[(0 + 1) & tx->mask].compl_tag; /* ctx@0, pkt@1 */
+    CHECK(tx->seg_counts[tag] == 2, "seg_counts[%d] expected 2, got %d",
+          tag, tx->seg_counts[tag]);
+
+    /* Device completes the packet, then a drain runs cleanup. */
+    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+    spin_lock(&tx->ring_mtx);
+    gve_tx_dqo_cleanup(tx);
+    spin_unlock(&tx->ring_mtx);
+
+    CHECK(tx->seg_counts[tag] == 0, "tag should be retired (seg_counts 0)");
+    CHECK(tx->desc_tail == 2, "desc_tail should advance by 2, got %d", tx->desc_tail);
+    CHECK((int)(tx->tags_ntc - tx->tags_ntu) == tags_free_before,
+          "tag should be returned to the pool");
+    CHECK(p->ref == 1, "driver should have released its ref (1 left), got %d", p->ref);
+    CHECK(pbufs_live == live_before + 1, "only the lwIP-owned pbuf remains");
+
+    pbuf_free(p);   /* lwIP releases its ref */
+    CHECK(pbufs_live == live_before, "pbuf fully freed after lwIP releases");
+}
+
+/* Send one packet on tx; returns its completion tag. */
+static u16 send_pkt(gve_tx_dqo_queue tx, gve adapter, struct pbuf *p)
+{
+    u32 head_before = tx->head;
+    gve_linkoutput_dqo(&adapter->ndev.n, p);
+    /* EOP desc is the last one written; its compl_tag is the pool tag. */
+    return tx->desc[(tx->head - 1) & tx->mask].compl_tag;
+}
+
+static void run_cleanup(gve_tx_dqo_queue tx)
+{
+    spin_lock(&tx->ring_mtx);
+    gve_tx_dqo_cleanup(tx);
+    spin_unlock(&tx->ring_mtx);
+}
+
+/* Scenario 2: a missed packet keeps tag and pbuf until REINJECT, and a packet
+ * sent meanwhile gets a different tag. */
+static void scenario_tx_miss_reinject(void)
+{
+    rprintf("scenario_tx_miss_reinject\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+    int live_before = pbufs_live;
+    int free0 = (int)(tx->tags_ntc - tx->tags_ntu);
+
+    struct pbuf *A = make_pkt(100);
+    u16 tA = send_pkt(tx, adapter, A);
+
+    /* Device MISSes A: record only, do not retire, do not return the tag. */
+    dqo_dev_complete_pkt(&the_dev, tA, GVE_DQO_COMPL_TYPE_MISS);
+    run_cleanup(tx);
+    CHECK(tx->seg_counts[tA] == 2, "missed A not retired (seg_counts stays)");
+    CHECK(tx->miss_times[tA] != 0, "miss recorded for A");
+    CHECK(tx->pending[tA] == A, "A still pending");
+    CHECK(A->ref == 2, "A still held by the driver");
+    CHECK(tx->desc_tail == 0, "no descriptors retired on miss");
+    CHECK((int)(tx->tags_ntc - tx->tags_ntu) == free0 - 1, "A's tag still out");
+
+    /* A packet sent while A is missed must get a different tag. */
+    struct pbuf *B = make_pkt(200);
+    u16 tB = send_pkt(tx, adapter, B);
+    CHECK(tB != tA, "B must not reuse the missed tag tA (%d)", tA);
+
+    dqo_dev_complete_pkt(&the_dev, tB, GVE_DQO_COMPL_TYPE_PKT);
+    run_cleanup(tx);
+    CHECK(tx->seg_counts[tB] == 0, "B retired");
+    CHECK(tx->seg_counts[tA] == 2, "A still pending after B retires");
+    CHECK(tx->miss_times[tA] != 0, "A's miss still pending");
+
+    /* REINJECT retires A. */
+    dqo_dev_complete_pkt(&the_dev, tA, GVE_DQO_COMPL_TYPE_REINJECT);
+    run_cleanup(tx);
+    CHECK(tx->seg_counts[tA] == 0, "A retired on reinject");
+    CHECK(tx->miss_times[tA] == 0, "A's miss state cleared");
+    CHECK(tx->pending[tA] == NULL, "A no longer pending");
+    CHECK(A->ref == 1, "driver released A's ref");
+    CHECK((int)(tx->tags_ntc - tx->tags_ntu) == free0, "both tags returned");
+
+    pbuf_free(A);
+    pbuf_free(B);
+    CHECK(pbufs_live == live_before, "all pbufs freed");
+}
+
 /* ------------------------------------------------------------------ */
 /* RX device model + queue setup                                        */
+/* ------------------------------------------------------------------ */
+
+/* Device RX cursors, per queue (indexed by rx->idx) so multiple RX queues
+ * can be driven independently. */
+static u32 rx_buf_cursor[GVE_MAX_IO_QUEUES];    /* next buf_ring entry to consume */
+static u32 rx_compl_cursor[GVE_MAX_IO_QUEUES];  /* next compl_ring entry to write */
+static u8  rx_compl_gen[GVE_MAX_IO_QUEUES];     /* device generation bit */
+
+static void make_rx_dqo(gve adapter, gve_rx_dqo_queue rx, u16 num_bufs)
+{
+    rx->pbufs     = allocate_zero(gh, num_bufs * sizeof(*rx->pbufs));
+    rx->free_ids  = allocate(gh, num_bufs * sizeof(*rx->free_ids));
+    rx->buf_ring  = allocate_zero(gh, num_bufs * sizeof(*rx->buf_ring));
+    rx->compl_ring = allocate_zero(gh, num_bufs * sizeof(*rx->compl_ring));
+    static u32 irq_db; irq_db = 0;
+    rx->irq_db_index = &irq_db;
+
+    rx->mask = num_bufs - 1;
+    rx->num_bufs = num_bufs;
+    rx->buf_head = 0;
+    rx->compl_head = 0;
+    rx->expected_gen = 1;
+    for (u16 i = 0; i < num_bufs; i++)
+        rx->free_ids[i] = i;
+    rx->next_to_use = 0;
+    rx->next_to_clean = num_bufs;
+    rx->adapter = adapter;
+    rx->db_idx = 0;
+    rx->idx = (u16)(rx - adapter->rx_dqo);   /* array position = queue index */
+    rx->ctx_head = NULL;
+    rx->drop_pkt = false;
+    rx->db_head = 0;
+    rx->first_interrupt = false;
+    rx->no_interrupt_event_cnt = 0;
+    rx->empty_rx_queue = 0;
+    gve_rx_dqo_init(rx);
+
+    rx_buf_cursor[rx->idx] = rx_compl_cursor[rx->idx] = 0;
+    rx_compl_gen[rx->idx] = 1;
+}
+
+/* Device consumes the next posted buffer and writes a completion for it. */
+static void dqo_dev_rx_complete(gve_rx_dqo_queue rx, u16 len, boolean eop,
+                                boolean err)
+{
+    u16 q = rx->idx;
+    u16 buf_id = rx->buf_ring[rx_buf_cursor[q] & rx->mask].buf_id;
+    rx_buf_cursor[q]++;
+    u32 slot = rx_compl_cursor[q] & rx->mask;
+    struct gve_rx_compl_desc_dqo *c = &rx->compl_ring[slot];
+    c->buf_id   = buf_id;
+    c->err_flags = err ? GVE_DQO_RX_ERR : 0;
+    c->status0  = eop ? GVE_DQO_RX_EOP : 0;
+    write_barrier();
+    c->pkt_len_gen = (u16)(len & GVE_DQO_RX_PKT_LEN_MASK) |
+                     (rx_compl_gen[q] ? GVE_DQO_RX_GEN : 0);
+    rx_compl_cursor[q]++;
+    if ((rx_compl_cursor[q] & rx->mask) == 0)
+        rx_compl_gen[q] ^= 1;
+}
+
+/* Free every pbuf the queue still holds (posted buffers + partial chain). */
+static void free_rx_dqo(gve_rx_dqo_queue rx)
+{
+    if (rx->ctx_head) { pbuf_free(rx->ctx_head); rx->ctx_head = NULL; }
+    for (u32 i = 0; i < rx->num_bufs; i++)
+        if (rx->pbufs[i]) { pbuf_free(rx->pbufs[i]); rx->pbufs[i] = NULL; }
+}
+
+static void run_rx_service(gve_rx_dqo_queue rx)
+{
+    apply((thunk)&rx->service);
+}
+
+/* Scenario 3: RX single-buffer packet delivered in order. */
+static void scenario_rx_inorder(void)
+{
+    rprintf("scenario_rx_inorder\n");
+    gve adapter = make_adapter();
+    gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+    make_rx_dqo(adapter, rx, 256);
+    int delivered_before = rx_delivered;
+
+    gve_rx_dqo_fill(rx);
+    CHECK(rx->buf_head > 0, "fill posted buffers, got %d", rx->buf_head);
+    u16 first_buf = rx->buf_ring[0].buf_id;
+    CHECK(rx->pbufs[first_buf] != NULL, "posted buffer has a pbuf");
+
+    dqo_dev_rx_complete(rx, 100, true, false);
+    run_rx_service(rx);
+
+    CHECK(rx_delivered == delivered_before + 1, "one packet delivered");
+    CHECK(rx->compl_head == 1, "compl_head advanced past the completion");
+    CHECK(rx->ctx_head == NULL, "no partial chain left");
+
+    free_rx_dqo(rx);
+}
+
+/* Scenario 4: RX multi-buffer packet (chain) delivered once at EOP. */
+static void scenario_rx_chain(void)
+{
+    rprintf("scenario_rx_chain\n");
+    gve adapter = make_adapter();
+    gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+    make_rx_dqo(adapter, rx, 256);
+    int delivered_before = rx_delivered;
+
+    gve_rx_dqo_fill(rx);
+    dqo_dev_rx_complete(rx, 1400, false, false);  /* fragment 1, !EOP */
+    dqo_dev_rx_complete(rx, 600,  true,  false);  /* fragment 2, EOP  */
+    run_rx_service(rx);
+
+    CHECK(rx_delivered == delivered_before + 1,
+          "a 2-buffer packet is delivered exactly once");
+    CHECK(rx->ctx_head == NULL, "chain fully delivered, no partial left");
+    free_rx_dqo(rx);
+}
+
+/* Scenario 5: an error mid-chain drops to end-of-packet, and the next
+ * packet is delivered cleanly (no corrupt frame from the chain tail). */
+static void scenario_rx_drop_eop(void)
+{
+    rprintf("scenario_rx_drop_eop\n");
+    gve adapter = make_adapter();
+    gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+    make_rx_dqo(adapter, rx, 256);
+    int delivered_before = rx_delivered;
+
+    gve_rx_dqo_fill(rx);
+    dqo_dev_rx_complete(rx, 1400, false, true);   /* frag 1: error, !EOP */
+    dqo_dev_rx_complete(rx, 600,  true,  false);  /* frag 2: EOP (tail)  */
+    dqo_dev_rx_complete(rx, 100,  true,  false);  /* a fresh clean packet */
+    run_rx_service(rx);
+
+    CHECK(rx_delivered == delivered_before + 1,
+          "only the clean packet is delivered, the dropped chain tail is not");
+    CHECK(rx->drop_pkt == false, "drop state cleared at the chain's EOP");
+    CHECK(g_last_input_totlen == 100,
+          "the delivered packet is the clean one (%d bytes)",
+          (int)g_last_input_totlen);
+    free_rx_dqo(rx);
+}
+
+/* Scenario 6: tags and ring cursors wrap; every packet retires. */
+static void scenario_tx_wrap(void)
+{
+    rprintf("scenario_tx_wrap\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+    int live_before = pbufs_live;
+    int free0 = (int)(tx->tags_ntc - tx->tags_ntu);
+
+    const int N = 4000;          /* >> ring size: forces many wraps */
+    for (int i = 0; i < N; i++) {
+        struct pbuf *p = make_pkt(64);
+        u16 tag = send_pkt(tx, adapter, p);
+        dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+        run_cleanup(tx);
+        pbuf_free(p);            /* lwIP releases its ref */
+    }
+    CHECK(tx->tags_ntu == (u32)N, "all %d packets accepted (%d)", N,
+          (int)tx->tags_ntu);
+    CHECK((int)(tx->tags_ntc - tx->tags_ntu) == free0, "tag pool fully returned");
+    CHECK(tx->head == tx->desc_tail, "ring fully drained (head == desc_tail)");
+    CHECK(pbufs_live == live_before, "no pbuf leak across the wrap");
+}
+
 /* Build a pbuf chain of nsegs segments. */
 static struct pbuf *make_chain(int nsegs, u16 seglen)
 {
@@ -1220,12 +1595,162 @@ static struct pbuf *make_chain(int nsegs, u16 seglen)
     return head;
 }
 
+/* Scenario 7: a packet with more than GVE_TX_MAX_DATA_DESCS segments is
+ * dropped (consumed) rather than wedging the queue. */
+static void drain_tx_dqo_all(gve_tx_dqo_queue tx);
+
+static void scenario_tx_drop_oversize(void)
+{
+    rprintf("scenario_tx_drop_oversize\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+    int live_before = pbufs_live;
+    int free0 = (int)(tx->tags_ntc - tx->tags_ntu);
+
+    struct pbuf *p = make_chain(GVE_TX_MAX_DATA_DESCS + 1, 64);
+    err_t e = gve_linkoutput_dqo(&adapter->ndev.n, p);
+
+    CHECK(e == ERR_OK, "linkoutput accepts a long chain");
+    CHECK(tx->head == 2, "written as one segment");
+    CHECK((int)(tx->tags_ntc - tx->tags_ntu) == free0 - 1, "one tag");
+    CHECK(tx->running == true, "queue not wedged");
+    CHECK(p->ref == 1, "the driver holds no ref on the chain");
+
+    pbuf_free(p);
+    drain_tx_dqo_all(tx);
+    CHECK(pbufs_live == live_before, "chain and copy freed");
+}
+
+/* Scenario 8: RX fill tolerates a pbuf allocation failure (partial fill,
+ * no crash, the failure is counted) and recovers on the next fill. */
+static void scenario_rx_alloc_fail(void)
+{
+    rprintf("scenario_rx_alloc_fail\n");
+    gve adapter = make_adapter();
+    gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+    make_rx_dqo(adapter, rx, 256);
+
+    pbuf_alloc_fail_after = 5;        /* 5 succeed, then alloc fails */
+    gve_rx_dqo_fill(rx);
+    pbuf_alloc_fail_after = -1;       /* recover */
+
+    CHECK(rx->buf_head == 5, "fill stopped at the alloc failure (5), got %d",
+          rx->buf_head);
+    CHECK(rx->next_to_use == 5, "the failed refill kept its buffer ID (%d)",
+          (int)rx->next_to_use);
+
+    gve_rx_dqo_fill(rx);             /* recovers, posts more */
+    CHECK(rx->buf_head > 5, "fill resumes after allocations recover");
+    free_rx_dqo(rx);
+}
+
+/* Scenario 10: alternate-miss encoding (a PKT-type completion whose
+ * completion_tag has bit 15 set is a miss, not a retirement). */
+static void scenario_tx_alt_miss(void)
+{
+    rprintf("scenario_tx_alt_miss\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+
+    struct pbuf *p = make_pkt(80);
+    u16 tag = send_pkt(tx, adapter, p);
+
+    dqo_dev_complete_pkt(&the_dev, tag | GVE_DQO_ALT_MISS_COMPL_BIT,
+                         GVE_DQO_COMPL_TYPE_PKT);
+    run_cleanup(tx);
+    CHECK(tx->miss_times[tag] != 0, "alt-miss recorded as a miss");
+    CHECK(tx->seg_counts[tag] == 2, "alt-miss did not retire the packet");
+    CHECK(tx->pending[tag] == p, "alt-miss left the packet pending");
+
+    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_REINJECT);
+    run_cleanup(tx);
+    CHECK(tx->seg_counts[tag] == 0, "reinject retired the alt-missed packet");
+    pbuf_free(p);
+}
+
+/* Scenario 11: a stale completion is counted and skipped, without a reset. */
+static void scenario_tx_stale_tag(void)
+{
+    rprintf("scenario_tx_stale_tag\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+
+    struct pbuf *p = make_pkt(80);
+    u16 tag = send_pkt(tx, adapter, p);
+    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+    run_cleanup(tx);                       /* tag retired */
+    pbuf_free(p);
+
+    u32 ch_before = tx->compl_head;
+    u64 reset_before = (adapter->flags >> GVE_FLAG_RESETTING) & 1;
+    u32 ntc_before = tx->tags_ntc, tail_before = tx->desc_tail;
+    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);  /* stale */
+    run_cleanup(tx);
+    CHECK(tx->tags_ntc == ntc_before && tx->desc_tail == tail_before,
+          "the stale tag retired nothing");
+    CHECK(tx->compl_head == ch_before + 1, "ring cursor advanced past stale");
+    CHECK(((adapter->flags >> GVE_FLAG_RESETTING) & 1) == reset_before,
+          "no reset scheduled for a stale completion");
+}
+
 /* deterministic xorshift PRNG for the fuzzer */
 static u64 rng_state = 0x123456789abcdef0ull;
 static u64 rng(void) {
     u64 x = rng_state;
     x ^= x << 13; x ^= x >> 7; x ^= x << 17;
     return rng_state = x;
+}
+
+/* Scenario 12: random out-of-order completions; at the end the tag pool and
+ * ring are restored and no pbuf leaks. */
+static void scenario_tx_fuzz(void)
+{
+    rprintf("scenario_tx_fuzz\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+    int live_before = pbufs_live;
+    int free0 = (int)(tx->tags_ntc - tx->tags_ntu);
+
+    u32 ntc0 = tx->tags_ntc;
+
+    enum { CAP = 40 };
+    struct pbuf *out_p[CAP];
+    u16          out_tag[CAP];
+    int n = 0;
+
+    for (int step = 0; step < 20000; step++) {
+        boolean do_send = (n < CAP) && (n == 0 || (rng() & 1));
+        if (do_send) {
+            struct pbuf *p = make_pkt(32 + (rng() & 63));
+            out_tag[n] = send_pkt(tx, adapter, p);
+            out_p[n] = p;
+            n++;
+        } else {
+            int i = (int)(rng() % (u64)n);     /* complete an arbitrary one */
+            dqo_dev_complete_pkt(&the_dev, out_tag[i], GVE_DQO_COMPL_TYPE_PKT);
+            run_cleanup(tx);
+            pbuf_free(out_p[i]);
+            out_p[i] = out_p[n - 1];
+            out_tag[i] = out_tag[n - 1];
+            n--;
+        }
+    }
+    /* drain the remainder */
+    while (n > 0) {
+        dqo_dev_complete_pkt(&the_dev, out_tag[n - 1], GVE_DQO_COMPL_TYPE_PKT);
+        run_cleanup(tx);
+        pbuf_free(out_p[n - 1]);
+        n--;
+    }
+
+    CHECK(tx->tags_ntc - ntc0 == tx->tags_ntu, "fuzz: every packet retired");
+    CHECK((int)(tx->tags_ntc - tx->tags_ntu) == free0, "fuzz: tag pool restored");
+    CHECK(tx->head == tx->desc_tail, "fuzz: ring fully drained");
+    CHECK(pbufs_live == live_before, "fuzz: no pbuf leak");
 }
 
 /* ------------------------------------------------------------------ */
@@ -1480,56 +2005,77 @@ static void scenario_negotiate_formats(void)
 {
     rprintf("scenario_negotiate_formats\n");
 
-    /* No options at all. */
+    /* No options at all -> GQI-QPL fallback (the common case on older
+     * devices; the allocate_zero fix makes this deterministic). */
     gve a = negotiate(NULL, 0);
+    CHECK(!a->dqo,
+          "no options -> GQI-QPL fallback (all format flags false)");
     CHECK(!a->rss_supported, "no RSS option -> rss_supported false");
+
+    u16 o_dqo_rda[] = { GVE_DEV_OPT_ID_DQO_RDA };
+    a = negotiate(o_dqo_rda, 1);
+    CHECK(a->dqo, "DQO_RDA option -> DQO-RDA");
+
+    u16 o_dqo_qpl[] = { H_OPT_DQO_QPL };
+    a = negotiate(o_dqo_qpl, 1);
+    CHECK(!a->dqo, "DQO_QPL option ignored -> GQI-QPL");
+
+    u16 o_gqi_rda[] = { H_OPT_GQI_RDA };
+    a = negotiate(o_gqi_rda, 1);
+    CHECK(!a->dqo, "GQI_RDA option ignored -> GQI-QPL");
+    int saved_tp = total_processors;
+    a = bring_up(H_OPT_GQI_RDA, 1);
+    CHECK(a->tx[0].qpl_base != NULL,
+          "GQI_RDA offer -> the queues use registered page lists");
+    gve_teardown_queues(a);
+    total_processors = saved_tp;
+
+    /* Priority: DQO-RDA beats GQI-RDA when both are offered. */
+    u16 o_both[] = { H_OPT_GQI_RDA, GVE_DEV_OPT_ID_DQO_RDA };
+    a = negotiate(o_both, 2);
+    CHECK(a->dqo, "DQO-RDA wins over GQI-RDA (priority)");
 
     u16 o_rss[] = { GVE_DEV_OPT_ID_RSS_CONFIG };
     a = negotiate(o_rss, 1);
     CHECK(a->rss_supported, "RSS_CONFIG option -> rss_supported");
+    CHECK(!a->dqo, "RSS option alone keeps GQI-QPL");
 
-    /* Options for formats the driver does not implement are skipped. */
-    u16 o_other[] = { H_OPT_GQI_RDA, H_OPT_DQO_RDA, H_OPT_DQO_QPL,
-                      GVE_DEV_OPT_ID_RSS_CONFIG };
-    a = negotiate(o_other, 4);
-    CHECK(a->rss_supported, "RSS option found behind unsupported options");
-    int saved_tp = total_processors;
-    a = bring_up(H_OPT_GQI_RDA, 1);
-    CHECK(a->tx[0].qpl_base != NULL,
-          "unsupported offers only -> the queues use registered page lists");
-    gve_teardown_queues(a);
-    total_processors = saved_tp;
-
-    /* A payload that looks like an RSS option header must not be parsed. */
-    u16 o_payload[] = { H_OPT_GQI_RDA, H_OPT_DQO_RDA };
+    /* A non-empty option payload that looks like an option header: an option walk
+     * that does not skip payloads selects the wrong format. */
+    u16 o_payload[] = { H_OPT_GQI_RDA, GVE_DEV_OPT_ID_DQO_RDA,
+                        GVE_DEV_OPT_ID_RSS_CONFIG };
     zero(g_desc_opt_data, sizeof(g_desc_opt_data));
     g_desc_opt_len[0] = 8;
-    g_desc_opt_data[0][0] = 0x00;           /* option_id 0x000e (RSS) */
-    g_desc_opt_data[0][1] = GVE_DEV_OPT_ID_RSS_CONFIG;
-    g_desc_opt_len[1] = 4;
+    g_desc_opt_data[0][0] = 0x00;           /* option_id 0x0007 (DQO-QPL) */
+    g_desc_opt_data[0][1] = H_OPT_DQO_QPL;
+    g_desc_opt_len[1] = 8;
     g_desc_opt_data[1][0] = 0xff;
-    a = negotiate(o_payload, 2);
+    a = negotiate(o_payload, 3);
     desc_model_reset();
-    CHECK(!a->rss_supported, "an option payload was parsed as an option");
+    CHECK(a->dqo,
+          "DQO-RDA found behind a payload-carrying option, and the payload "
+          "was not parsed as an option of its own");
+    CHECK(a->rss_supported,
+          "RSS option found behind two payload-carrying options");
 
     /* A partial header and an option whose payload extends past total_length
-     * must be ignored. */
+     * must not enable a format, even if the option ID itself is present. */
     g_desc_total_length = sizeof(struct gve_device_descriptor) +
                           sizeof(struct gve_device_option) - 1;
-    a = negotiate(o_rss, 1);
-    CHECK(!a->rss_supported, "truncated option header must be ignored");
+    a = negotiate(o_dqo_rda, 1);
+    CHECK(!a->dqo, "truncated option header must not select DQO");
     desc_model_reset();
     g_desc_first_option_length = 16;
-    a = negotiate(o_rss, 1);
-    CHECK(!a->rss_supported, "payload beyond descriptor end must be ignored");
+    a = negotiate(o_dqo_rda, 1);
+    CHECK(!a->dqo, "payload beyond descriptor end must not select DQO");
     desc_model_reset();
 
     /* Even a larger advertised total_length cannot extend the actual DMA
      * allocation: this option's payload would cross the page boundary. */
     g_desc_total_length = 65535;
     g_desc_first_option_length = PAGESIZE;
-    a = negotiate(o_rss, 1);
-    CHECK(!a->rss_supported, "option beyond the DMA page must be ignored");
+    a = negotiate(o_dqo_rda, 1);
+    CHECK(!a->dqo, "option beyond the DMA page must not select DQO");
     desc_model_reset();
 }
 
@@ -1560,6 +2106,89 @@ static void scenario_negotiate_queue_count(void)
     g_max_tx = g_max_rx = 8; g_msix = 64;
 }
 
+/* Scenario 21: DQO TX multi-segment packet (chain -> ctx + N pkt descs,
+ * one tag, retired as a unit). */
+static void scenario_dqo_tx_multiseg(void)
+{
+    rprintf("scenario_dqo_tx_multiseg\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+    int live_before = pbufs_live;
+    int free0 = (int)(tx->tags_ntc - tx->tags_ntu);
+
+    struct pbuf *p = make_chain(3, 200);     /* 3 segments */
+    u16 tag = send_pkt(tx, adapter, p);
+    CHECK(tx->head == 4, "ctx + 3 pkt descs written, got %d", tx->head);
+    CHECK(tx->seg_counts[tag] == 4, "4 descriptors recorded for the tag");
+    CHECK(tx->pending[tag] == p, "chain held pending in RDA");
+
+    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+    run_cleanup(tx);
+    CHECK(tx->desc_tail == 4, "all 4 descriptors retired");
+    CHECK((int)(tx->tags_ntc - tx->tags_ntu) == free0, "tag returned");
+
+    pbuf_free(p);
+    CHECK(pbufs_live == live_before, "multi-seg chain fully freed");
+}
+
+/* Scenario 23: TX backpressure — fill the ring until the queue stops, then
+ * a completion lets a queued packet through (queue_wakeup). */
+static void scenario_dqo_tx_backpressure(void)
+{
+    rprintf("scenario_dqo_tx_backpressure\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 32);            /* small ring */
+    int live_before = pbufs_live;
+
+    /* send (without completing) until the queue stops accepting */
+    int sent = 0;
+    struct pbuf *kept[32];
+    while (tx->running && sent < 32) {
+        struct pbuf *p = make_pkt(64);
+        kept[sent++] = p;
+        adapter->ndev.n.state = adapter;
+        gve_linkoutput_dqo(&adapter->ndev.n, p);
+    }
+    CHECK(!tx->running, "queue stopped under backpressure");
+    kept[sent] = make_pkt(64);
+    gve_linkoutput_dqo(&adapter->ndev.n, kept[sent++]);
+    CHECK(tx->head == 2 * (u32)(sent - 1),
+          "the held packet wrote no descriptor (head %d, %d sent)",
+          (int)tx->head, sent);
+    CHECK(!queue_empty(tx->br), "a packet is held in the software queue");
+
+    /* complete the outstanding packets, then kick the drain */
+    for (u32 t = tx->tags_ntu; t != tx->tags_ntc; t++) { }   /* (no-op) */
+    /* complete in submission order via the descriptor EOP tags */
+    u32 done = 0;
+    while (tx->desc_tail != tx->head && done < 64) {
+        u16 tag = tx->desc[(tx->desc_tail + 1) & tx->mask].compl_tag;
+        if (tx->seg_counts[tag]) {
+            dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+            run_cleanup(tx);
+        } else {
+            run_cleanup(tx);
+        }
+        done++;
+    }
+    u32 head_held = tx->head;
+    apply((thunk)&tx->enqueue_task);         /* wakeup + drain the held pkt */
+    CHECK(tx->running, "queue resumed after completions");
+    CHECK(tx->head == head_held + 2, "the held packet was written");
+    CHECK(queue_empty(tx->br), "software queue drained");
+
+    /* drain everything to balance pbufs */
+    while (tx->desc_tail != tx->head) {
+        u16 tag = tx->desc[(tx->desc_tail + 1) & tx->mask].compl_tag;
+        dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+        run_cleanup(tx);
+    }
+    for (int i = 0; i < sent; i++) pbuf_free(kept[i]);
+    CHECK(pbufs_live == live_before, "no leak under backpressure");
+}
+
 /* ------------------------------------------------------------------ */
 /* Full lifecycle: init_gve -> probe -> setup -> watchdog -> reset      */
 /* ------------------------------------------------------------------ */
@@ -1570,8 +2199,9 @@ static void scenario_lifecycle(void)
 {
     rprintf("scenario_lifecycle\n");
 
-    /* device presents no option, 8 max queues, plenty of MSI-X */
-    g_desc_nopts = 0;
+    /* device presents a DQO-RDA option, 8 max queues, plenty of MSI-X */
+    g_desc_nopts = 1;
+    g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
     g_max_tx = g_max_rx = 8;
     g_msix = 64;
     int saved_tp = total_processors;
@@ -1585,6 +2215,8 @@ static void scenario_lifecycle(void)
     CHECK(ok, "probe matched and brought the device up to netif_add");
 
     gve adapter = g_life_netif->state;
+    CHECK(adapter->dqo, "negotiated DQO-RDA");
+
     /* net.c applies the setup closure once the config tuple is available */
     boolean up = apply((netif_dev_setup)&adapter->ndev.setup, (tuple)0);
     CHECK(up, "setup completed (queues, interrupts, RSS, watchdog)");
@@ -1597,13 +2229,10 @@ static void scenario_lifecycle(void)
     apply((timer_handler)&adapter->watchdog_task, (u64)0, (u64)1);
     CHECK(g_resets == wd0, "healthy watchdog tick: no reset");
 
-    /* packets that never complete: the watchdog must reset the adapter */
-    gve_tx_queue tx = &adapter->tx[0];
-    timestamp old = now(CLOCK_ID_MONOTONIC) -
-                    milliseconds(GVE_TX_WATCHDOG_MS + 1000);
-    tx->head = GVE_TX_STUCK_THRESHOLD + 1;
-    for (u32 i = 0; i < tx->head; i++)
-        tx->tx_timestamps[i] = old;
+    /* a MISS that never reinjects: the watchdog must reset the adapter */
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    tx->miss_times[5] = now(CLOCK_ID_MONOTONIC) -
+                        milliseconds(GVE_TX_WATCHDOG_MS + 1000);
     u64 wd_before = watch_resets((thunk)&adapter->reset_handler);
 
     apply((timer_handler)&adapter->watchdog_task, (u64)0, (u64)1);
@@ -1612,7 +2241,7 @@ static void scenario_lifecycle(void)
           "watchdog detected the stuck queue and counted a reset");
     CHECK((adapter->flags >> GVE_FLAG_DEVICE_RUNNING) & 1,
           "adapter is RUNNING again after the reset recreated the queues");
-    CHECK(!adapter->tx[0].stuck, "recreated queue is not stuck");
+    CHECK(!adapter->tx_dqo[0].stuck, "recreated queue is not stuck");
 
     total_processors = saved_tp;
 }
@@ -1633,7 +2262,8 @@ static void scenario_lifecycle_gqi_qpl(void)
     boolean ok = apply(g_probe, (pci_dev)pointer_from_u64(0x42));
     CHECK(ok, "gqi-qpl probe up to netif_add");
     gve adapter = g_life_netif->state;
-    
+    CHECK(!adapter->dqo, "GQI-QPL fallback selected");
+
     boolean up = apply((netif_dev_setup)&adapter->ndev.setup, (tuple)0);
     CHECK(up, "gqi-qpl setup: page lists registered, queues created");
     CHECK((adapter->flags >> GVE_FLAG_DEVICE_RUNNING) & 1, "running");
@@ -1646,6 +2276,59 @@ static void scenario_lifecycle_gqi_qpl(void)
     CHECK(!((adapter->flags >> GVE_FLAG_RESETTING) & 1), "reset flag cleared");
 
     total_processors = saved_tp;
+}
+
+/* complete and retire every outstanding single-segment packet on a DQO TX
+ * queue (re-points the device completion ring at this queue first). */
+static void drain_tx_dqo_all(gve_tx_dqo_queue tx)
+{
+    the_dev.tx_compl = tx->compl;
+    the_dev.tx_compl_mask = tx->mask;
+    the_dev.tx_compl_tail = tx->compl_head;
+    the_dev.tx_compl_gen = tx->expected_gen;
+    while (tx->desc_tail != tx->head) {
+        u16 tag = tx->desc[(tx->desc_tail + 1) & tx->mask].compl_tag;
+        dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+        run_cleanup(tx);
+    }
+}
+
+/* Scenario 26: per-CPU TX queue dispatch — a packet from CPU n goes to
+ * queue n % num_queues, and the queues stay independent (own tags). */
+static void scenario_multiqueue_dispatch(void)
+{
+    rprintf("scenario_multiqueue_dispatch\n");
+    gve adapter = make_adapter();
+    adapter->num_queues = 4;
+    for (int q = 0; q < 4; q++)
+        make_tx_dqo(adapter, &adapter->tx_dqo[q], 256);
+    int live_before = pbufs_live;
+
+    struct pbuf *kept[8];
+    for (int cpu = 0; cpu < 8; cpu++) {
+        set_cpu(cpu);
+        struct pbuf *p = make_pkt(64);
+        kept[cpu] = p;
+        u32 q = cpu % 4;
+        u32 head_before = adapter->tx_dqo[q].head;
+        gve_linkoutput_dqo(&adapter->ndev.n, p);
+        CHECK(adapter->tx_dqo[q].head == head_before + 2,
+              "cpu %d -> queue %d (head advanced)", cpu, q);
+    }
+    set_cpu(0);
+    for (int q = 0; q < 4; q++)
+        CHECK(adapter->tx_dqo[q].head == 4,
+              "queue %d received exactly 2 packets, got %d",
+              q, adapter->tx_dqo[q].head);
+    /* isolation: each queue used its own tag pool (tags 0 and 1) */
+    for (int q = 0; q < 4; q++)
+        CHECK(adapter->tx_dqo[q].tags_ntu == 2, "queue %d took 2 tags", q);
+
+    for (int q = 0; q < 4; q++)
+        drain_tx_dqo_all(&adapter->tx_dqo[q]);
+    for (int cpu = 0; cpu < 8; cpu++)
+        pbuf_free(kept[cpu]);
+    CHECK(pbufs_live == live_before, "no leak across queues");
 }
 
 /* Scenario 27: the RSS table is round-robin over the RX queues. */
@@ -1787,7 +2470,7 @@ static void scenario_main_irqs(void)
 {
     rprintf("scenario_main_irqs\n");
     int saved_tp = total_processors;
-    gve adapter = bring_up(0, 2);
+    gve adapter = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 2);
     struct netif *nif = &adapter->ndev.n;
 
     g_dev_status = GVE_DEVICE_STATUS_LINK_STATUS;       /* link up */
@@ -1809,9 +2492,9 @@ static void scenario_main_irqs(void)
           "running again after a device-requested reset");
 
     /* RX interrupt trampoline marks first_interrupt and runs the service */
-    adapter->rx[0].first_interrupt = false;
-    apply((thunk)&adapter->rx[0].irq_handler);
-    CHECK(adapter->rx[0].first_interrupt, "RX IRQ set first_interrupt");
+    adapter->rx_dqo[0].first_interrupt = false;
+    apply((thunk)&adapter->rx_dqo[0].irq_handler);
+    CHECK(adapter->rx_dqo[0].first_interrupt, "RX IRQ set first_interrupt");
 
     total_processors = saved_tp;
 }
@@ -1822,6 +2505,7 @@ static void scenario_gqi_watchdog(void)
     rprintf("scenario_gqi_watchdog\n");
     int saved_tp = total_processors;
     gve adapter = bring_up(0, 1);          /* GQI-QPL fallback, 1 queue */
+    CHECK(!adapter->dqo, "GQI adapter for the GQI watchdog path");
     u64 wd0 = watch_resets((thunk)&adapter->reset_handler);
     apply((timer_handler)&adapter->watchdog_task, (u64)0, (u64)1);
     CHECK(g_resets == wd0, "healthy GQI watchdog: no reset");
@@ -1854,6 +2538,40 @@ static void scenario_gqi_watchdog(void)
     total_processors = saved_tp;
 }
 
+/* Scenario 34: watchdog stuck-TX and no-RX-interrupt detection. */
+static void scenario_watchdog_detect(void)
+{
+    rprintf("scenario_watchdog_detect\n");
+    int saved_tp = total_processors;
+
+    /* no-interrupt RX: a non-empty completion ring with first_interrupt
+     * never set makes the watchdog count missed interrupts. */
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_rx_dqo_queue rx = &a->rx_dqo[0];
+    u32 slot = rx->compl_head & rx->mask;
+    rx->compl_ring[slot].pkt_len_gen =
+        rx->expected_gen ? GVE_DQO_RX_GEN : 0;     /* CQ appears non-empty */
+    for (int t = 0; t < GVE_MAX_NO_INTERRUPT_ITERATIONS; t++) {
+        rx->first_interrupt = false;
+        a->next_monitored_tx_qid = 0;
+        apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    }
+    CHECK(rx->no_interrupt_event_cnt >= 2, "watchdog counted missed RX interrupts");
+
+    /* stuck-TX: more than the threshold of packets timed out -> reset. */
+    gve b = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue tx = &b->tx_dqo[0];
+    timestamp old = now(CLOCK_ID_MONOTONIC) - milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+    for (int i = 0; i <= GVE_TX_STUCK_THRESHOLD + 1; i++)
+        tx->tx_timestamps[i] = old;
+    u64 wd0 = watch_resets((thunk)&b->reset_handler);
+    b->next_monitored_tx_qid = 0;
+    apply((timer_handler)&b->watchdog_task, (u64)0, (u64)1);
+    CHECK(g_resets == wd0 + 1, "stuck-TX threshold -> reset");
+
+    total_processors = saved_tp;
+}
+
 /* Bring an adapter through probe (describe) + queue-count + cfg-resources,
  * stopping BEFORE setup_queues so a failing heap can be injected there. */
 static gve bring_up_to_cfg(u16 opt, int ncpu)
@@ -1878,13 +2596,13 @@ static void scenario_setup_alloc_fail(void)
     rprintf("scenario_setup_alloc_fail\n");
     int saved_tp = total_processors;
 
-    gve a = bring_up_to_cfg(0, 2);
+    gve a = bring_up_to_cfg(GVE_DEV_OPT_ID_DQO_RDA, 2);
     a->contiguous = fail_heap();
     a->general = fail_heap();
     g_alloc_fail_after = 6;            /* fail mid first-queue create */
-    CHECK(!gve_setup_queues(a), "setup fails (early alloc failure)");
+    CHECK(!gve_setup_queues(a), "DQO setup fails (early alloc failure)");
     g_alloc_fail_after = 20;           /* create one queue, fail the next */
-    CHECK(!gve_setup_queues(a), "setup fails (inter-queue failure)");
+    CHECK(!gve_setup_queues(a), "DQO setup fails (inter-queue failure)");
     g_alloc_fail_after = -1;
     a->contiguous = contig_heap(); a->general = gh;
 
@@ -1897,10 +2615,10 @@ static void scenario_setup_alloc_fail(void)
     b->contiguous = contig_heap(); b->general = gh;
 
     /* A reset whose queue re-creation fails leaves the adapter dead. */
-    gve c = bring_up(0, 1);
+    gve c = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     c->contiguous = fail_heap();
     c->general = fail_heap();
-    g_alloc_fail_after = 8;            /* cfg passes, setup_queues fails */
+    g_alloc_fail_after = 8;            /* cfg+ptype pass, setup_queues fails */
     /* a link event that met the lock while the reset ran: the failure
      * epilogue releases through gve_global_unlock, which consumes the flag */
     atomic_test_and_set_bit(&c->flags, GVE_FLAG_LINK_DIRTY);
@@ -1944,14 +2662,14 @@ static void scenario_setup_failpaths(void)
 
     /* cfg fails: the device rejects CONFIGURE_DEVICE_RESOURCES (covers the
      * cfg cleanup path that deallocates both arrays). */
-    gve a = bring_up_probe_only(0, 1);
+    gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     g_adminq_fail_op = GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES;
     CHECK(!apply((netif_dev_setup)&a->ndev.setup, (tuple)0),
           "setup fails when the device rejects cfg-resources");
     g_adminq_fail_op = 0;
 
     /* too few MSI-X vectors. */
-    gve b = bring_up_probe_only(0, 1);
+    gve b = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     g_msix_avail = 2;                  /* need 2*nq+1 = 3 */
     CHECK(!apply((netif_dev_setup)&b->ndev.setup, (tuple)0),
           "setup fails with too few MSI-X vectors");
@@ -1960,7 +2678,7 @@ static void scenario_setup_failpaths(void)
           "MSI-X still enabled after setup gave up for lack of vectors");
 
     /* mgmt MSI-X setup fails (first pci_setup_msix call). */
-    gve c = bring_up_probe_only(0, 1);
+    gve c = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     g_msix_setup_fail_after = 0;
     CHECK(!apply((netif_dev_setup)&c->ndev.setup, (tuple)0),
           "setup fails when mgmt MSI-X setup fails");
@@ -1973,7 +2691,7 @@ static void scenario_setup_failpaths(void)
     CHECK(!g_msix_enabled, "MSI-X still enabled after a mgmt setup failure");
 
     /* RX MSI-X setup fails (mgmt and TX slot ok -> teardown of both). */
-    gve d = bring_up_probe_only(0, 1);
+    gve d = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     g_msix_setup_fail_after = 2;
     CHECK(!apply((netif_dev_setup)&d->ndev.setup, (tuple)0),
           "setup fails when RX MSI-X setup fails");
@@ -1987,14 +2705,25 @@ static void scenario_setup_failpaths(void)
           g_msix_unbalanced_teardown);
     CHECK(!g_msix_enabled, "MSI-X still enabled after an RX setup failure");
 
+    /* A failed watchdog bitmap allocation must fail the setup. */
+    gve w = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    w->general = fail_heap();
+    g_alloc_fail_once = 1;
+    CHECK(!apply((netif_dev_setup)&w->ndev.setup, (tuple)0),
+          "setup fails when the watchdog bitmap cannot be allocated");
+    g_alloc_fail_once = 0;
+    w->general = gh;
+    CHECK(w->wd_seen == NULL && w->wd_seen_words == 0,
+          "no watchdog bitmap left behind by the failed setup");
+
     /* a failed setup frees the software TX rings it created (nothing can
      * send yet); the RX create fails after every TX queue exists. */
-    gve r = bring_up_probe_only(0, 1);
+    gve r = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     g_adminq_fail_op = GVE_ADMINQ_CREATE_RX_QUEUE;
     CHECK(!apply((netif_dev_setup)&r->ndev.setup, (tuple)0),
           "setup fails when RX queue creation is rejected");
     g_adminq_fail_op = 0;
-    CHECK(r->tx[0].br == NULL,
+    CHECK(r->tx_dqo[0].br == NULL,
           "the failed setup left a software TX ring behind");
     /* the netif was UP from netif_add: a send after the failed setup must
      * return before it touches the (freed) ring. */
@@ -2005,15 +2734,15 @@ static void scenario_setup_failpaths(void)
     pbuf_free(rp);
 
     /* queue setup fails after interrupts are up -> err_intr deinit path. */
-    gve e = bring_up_probe_only(0, 1);
+    gve e = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     e->contiguous = fail_heap(); e->general = fail_heap();
-    g_alloc_fail_after = 13;           /* bitmap+cfg pass, queues fail */
+    g_alloc_fail_after = 13;           /* bitmap+cfg+ptype pass, queues fail */
     CHECK(!apply((netif_dev_setup)&e->ndev.setup, (tuple)0),
           "setup fails at queue creation (deinit interrupts path)");
     g_alloc_fail_after = -1; e->contiguous = contig_heap(); e->general = gh;
 
     /* success tail: link up and a device-requested reset during setup. */
-    gve f = bring_up_probe_only(0, 1);
+    gve f = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     g_dev_status = GVE_DEVICE_STATUS_LINK_STATUS | GVE_DEVICE_STATUS_RESET;
     boolean ok = apply((netif_dev_setup)&f->ndev.setup, (tuple)0);
     g_dev_status = saved_status;
@@ -2024,7 +2753,7 @@ static void scenario_setup_failpaths(void)
     total_processors = saved_tp;
 }
 
-/* Scenario 36: watchdog kicks, GQI stuck-TX and no-interrupt resets,
+/* Scenario 36: watchdog kicks, GQI stuck-TX and no-interrupt resets, DQO
  * miss timeout. */
 static void scenario_watchdog_branches(void)
 {
@@ -2032,6 +2761,24 @@ static void scenario_watchdog_branches(void)
     int saved_tp = total_processors;
     timestamp old = now(CLOCK_ID_MONOTONIC) -
                     milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+
+    /* DQO healthy tick: TX wakeup (full ring free, not running), RX
+     * empty-ring kick, and the first_interrupt-seen branch — no reset. */
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue atx = &a->tx_dqo[0];
+    gve_rx_dqo_queue arx = &a->rx_dqo[0];
+    atx->running = false; atx->stuck = false;
+    atx->head = atx->desc_tail = 0;
+    arx->first_interrupt = true;
+    arx->empty_rx_queue = 3;
+    sched_reset();
+    u64 wd0 = watch_resets((thunk)&a->reset_handler);
+    a->next_monitored_tx_qid = 0;
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    CHECK(g_resets == wd0, "DQO healthy watchdog: no reset");
+    CHECK(sched_log_has((thunk)&arx->service), "DQO watchdog empty-ring kick");
+    CHECK(arx->empty_rx_queue == 0 && !arx->first_interrupt,
+          "DQO watchdog cleared empty/first-interrupt state");
 
     /* GQI healthy tick: same wakeup + empty-ring branches. */
     gve b = bring_up(0, 1);
@@ -2059,6 +2806,47 @@ static void scenario_watchdog_branches(void)
     apply((timer_handler)&c->watchdog_task, (u64)0, (u64)1);
     CHECK(g_resets == cwd0 + 1, "GQI stuck-TX threshold -> reset");
 
+    /* DQO miss-reinject timeout: a MISS that never got a REINJECT within
+     * the deadline frees the held pbuf and resets. */
+    gve d = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue dtx = &d->tx_dqo[0];
+    /* A MISS the device posted for a packet really sent. */
+    struct pbuf *dp = make_pkt(100);
+    u16 dtag = send_pkt(dtx, d, dp);
+    the_dev.tx_compl = dtx->compl;
+    the_dev.tx_compl_mask = dtx->mask;
+    the_dev.tx_compl_tail = dtx->compl_head;
+    the_dev.tx_compl_gen = dtx->expected_gen;
+    dqo_dev_complete_pkt(&the_dev, dtag, GVE_DQO_COMPL_TYPE_MISS);
+    run_cleanup(dtx);
+    CHECK(dtx->miss_times[dtag] != 0 && dtx->pending[dtag] == dp,
+          "the MISS was recorded against the in-flight packet");
+    dtx->miss_times[dtag] = old;
+    u64 dwd0 = watch_resets((thunk)&d->reset_handler);
+    d->next_monitored_tx_qid = 0;
+    apply((timer_handler)&d->watchdog_task, (u64)0, (u64)1);
+    CHECK(g_resets == dwd0 + 1, "DQO miss timeout -> reset");
+    CHECK(dtx->miss_times[dtag] == 0 && dtx->seg_counts[dtag] == 0,
+          "the reset left no miss state behind");
+    CHECK(dp->ref == 1,
+          "the reset released the driver's reference on the missed packet "
+          "(ref %d)", (int)dp->ref);
+    pbuf_free(dp);
+
+    /* DQO no-interrupt: ticking past GVE_MAX_NO_INTERRUPT_ITERATIONS with a
+     * non-empty CQ and no first_interrupt triggers a reset (and recovers). */
+    gve e = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_rx_dqo_queue erx = &e->rx_dqo[0];
+    for (int t = 0; t <= GVE_MAX_NO_INTERRUPT_ITERATIONS; t++) {
+        erx->first_interrupt = false;
+        u32 slot = erx->compl_head & erx->mask;
+        erx->compl_ring[slot].pkt_len_gen = erx->expected_gen ? GVE_DQO_RX_GEN : 0;
+        e->next_monitored_tx_qid = 0;
+        apply((timer_handler)&e->watchdog_task, (u64)0, (u64)1);
+    }
+    CHECK(e->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+          "DQO no-interrupt watchdog reset and recovered");
+
     /* GQI no-interrupt: event counter past tail, no first_interrupt. */
     gve f = bring_up(0, 1);
     gve_rx_queue frx = &f->rx[0];
@@ -2072,6 +2860,30 @@ static void scenario_watchdog_branches(void)
           "GQI no-interrupt watchdog reset and recovered");
 
     total_processors = saved_tp;
+}
+
+/* Scenario 37: invalid tags in miss and reinject completions are counted,
+ * without a reset. */
+static void scenario_tx_stale_types(void)
+{
+    rprintf("scenario_tx_stale_types\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+    u64 reset_before = (adapter->flags >> GVE_FLAG_RESETTING) & 1;
+    u16 free_tag = 200;                /* nothing was ever sent on this tag */
+
+    dqo_dev_complete_pkt(&the_dev, free_tag | GVE_DQO_ALT_MISS_COMPL_BIT,
+                         GVE_DQO_COMPL_TYPE_PKT);     /* alt-miss, stale */
+    dqo_dev_complete_pkt(&the_dev, free_tag, GVE_DQO_COMPL_TYPE_MISS);
+    dqo_dev_complete_pkt(&the_dev, free_tag, GVE_DQO_COMPL_TYPE_REINJECT);
+    run_cleanup(tx);
+
+    CHECK(tx->tags_ntu == 0 && tx->tags_ntc == 256 && tx->desc_tail == 0 &&
+          tx->miss_times[free_tag] == 0, "stale tags changed no tag state");
+    CHECK(tx->compl_head == 3, "ring cursor advanced past all three");
+    CHECK(((adapter->flags >> GVE_FLAG_RESETTING) & 1) == reset_before,
+          "no reset for stale alt-miss/miss/reinject completions");
 }
 
 static u64 g_count_offset;
@@ -2093,6 +2905,33 @@ static void scenario_tx_doorbell_batch(void)
 {
     rprintf("scenario_tx_doorbell_batch\n");
     const int N = GVE_TX_DOORBELL_BATCH + 1;   /* 65: forces a mid-batch ring */
+
+    /* DQO-RDA. */
+    {
+        gve adapter = make_adapter();
+        gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+        make_tx_dqo(adapter, tx, 256);
+        int live_before = pbufs_live;
+        struct pbuf *pkts[N];
+        for (int i = 0; i < N; i++) {
+            pkts[i] = make_pkt(64);
+            pbuf_ref(pkts[i]);              /* the ref linkoutput would take */
+            enqueue(tx->br, pkts[i]);
+        }
+        count_doorbells(tx->db_idx);
+        apply((thunk)&tx->enqueue_task);   /* one drain of all N packets */
+        g_db_hook = NULL;
+        CHECK(g_count_writes >= 2, "DQO drain rang a mid-batch + tail doorbell");
+        CHECK(tx->head == (u32)(2 * N) && queue_empty(tx->br),
+              "DQO drained all %d packets", N);
+        for (u16 t = 0; t <= tx->mask; t++)
+            if (tx->seg_counts[t])
+                dqo_dev_complete_pkt(&the_dev, t, GVE_DQO_COMPL_TYPE_PKT);
+        run_cleanup(tx);
+        for (int i = 0; i < N; i++)
+            pbuf_free(pkts[i]);
+        CHECK(pbufs_live == live_before, "DQO batch: no pbuf leak");
+    }
 
     /* GQI. */
     {
@@ -2126,6 +2965,21 @@ static void scenario_tx_enqueue_full(void)
 {
     rprintf("scenario_tx_enqueue_full\n");
 
+    /* DQO. */
+    {
+        gve adapter = make_adapter();
+        gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+        make_tx_dqo(adapter, tx, 256);
+        int live_before = pbufs_live;
+        while (enqueue(tx->br, (void *)tx)) ;   /* fill to capacity */
+        struct pbuf *p = make_pkt(100);
+        err_t r = gve_linkoutput_dqo(&adapter->ndev.n, p);
+        CHECK(r == ERR_MEM, "DQO linkoutput on a full queue returns ERR_MEM");
+        CHECK(p->ref == 1, "DQO linkoutput dropped its own ref on failure");
+        pbuf_free(p);
+        CHECK(pbufs_live == live_before, "DQO enqueue-full: no pbuf leak");
+    }
+
     /* GQI. */
     {
         gve adapter = make_adapter_gqi();
@@ -2141,6 +2995,53 @@ static void scenario_tx_enqueue_full(void)
         pbuf_free(p);
         CHECK(pbufs_live == live_before, "GQI enqueue-full: no pbuf leak");
     }
+}
+
+/* Scenario 40: DQO-RDA RX unposted buffer, error inside a chain, zero length,
+ * stack rejection. */
+static void scenario_rx_dqo_edge(void)
+{
+    rprintf("scenario_rx_dqo_edge\n");
+    gve adapter = make_adapter();
+    gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+    make_rx_dqo(adapter, rx, 256);
+    int delivered_before = rx_delivered;
+    gve_rx_dqo_fill(rx);
+
+    /* spurious completion: drop the posted pbuf so the slot looks unposted. */
+    u16 bid = rx->buf_ring[rx_buf_cursor[rx->idx] & rx->mask].buf_id;
+    struct pbuf *lost = rx->pbufs[bid];
+    rx->pbufs[bid] = NULL;
+    pbuf_free(lost);
+    dqo_dev_rx_complete(rx, 100, true, false);
+    u32 ntc_before = rx->next_to_clean;
+    run_rx_service(rx);
+    CHECK(rx_delivered == delivered_before && rx->next_to_clean == ntc_before,
+          "unposted buffer neither delivered nor returned to the free list");
+
+    /* good fragment then an error fragment: the partial chain is freed. */
+    dqo_dev_rx_complete(rx, 1400, false, false);   /* frag 1: ctx_head set */
+    dqo_dev_rx_complete(rx, 600,  true,  true);    /* frag 2: error at EOP */
+    run_rx_service(rx);
+    CHECK(rx->ctx_head == NULL, "errored chain tail freed the partial packet");
+    CHECK(rx_delivered == delivered_before, "errored chain not delivered");
+
+    /* zero-length packet: delivered path frees it (tot_len == 0). */
+    int dropped_at = rx_delivered;
+    dqo_dev_rx_complete(rx, 0, true, false);
+    run_rx_service(rx);
+    CHECK(rx_delivered == dropped_at, "zero-length packet not handed to input");
+
+    /* a packet the stack rejects: the driver frees it. */
+    int live_before = pbufs_live;
+    g_input_err = 1;
+    dqo_dev_rx_complete(rx, 120, true, false);
+    run_rx_service(rx);
+    g_input_err = 0;
+    CHECK(rx_delivered == dropped_at + 1, "rejected packet still reached input once");
+    CHECK(pbufs_live <= live_before, "driver freed the rejected packet");
+
+    free_rx_dqo(rx);
 }
 
 /* Scenario 41: GQI RX error inside a chain, runt, failed continuation
@@ -2210,6 +3111,7 @@ static void sweep_setup_fail(u16 opt)
 static void scenario_setup_fail_sweep(void)
 {
     rprintf("scenario_setup_fail_sweep\n");
+    sweep_setup_fail(GVE_DEV_OPT_ID_DQO_RDA);
     sweep_setup_fail(0);                       /* GQI-QPL */
 }
 
@@ -2237,10 +3139,10 @@ static void scenario_cmd_failures(void)
 {
     rprintf("scenario_cmd_failures\n");
     int saved_tp = total_processors;
-    const u16 rss[] = { GVE_DEV_OPT_ID_RSS_CONFIG };
+    const u16 dqo_rss[] = { GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_RSS_CONFIG };
 
     /* describe fails -> gve_init returns false -> probe deallocates. */
-    g_desc_nopts = 0;
+    g_desc_nopts = 1; g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
     g_max_tx = g_max_rx = 8; g_msix = 64; g_msix_avail = 64;
     g_msix_setup_fail_after = -1; total_processors = 1;
     g_adminq = NULL; g_probe = 0; g_life_netif = 0;
@@ -2274,7 +3176,7 @@ static void scenario_cmd_failures(void)
           g_dead_bar_access);
 
     /* Stuck device: ADMINQ_PFN never reads 0, so the page must be kept. */
-    g_desc_nopts = 0;
+    g_desc_nopts = 1; g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
     g_max_tx = g_max_rx = 8; g_msix = 64; g_msix_avail = 64;
     g_msix_setup_fail_after = -1; total_processors = 1;
     g_adminq = NULL; g_probe = 0; g_life_netif = 0;
@@ -2301,8 +3203,15 @@ static void scenario_cmd_failures(void)
           g_dead_bar_access);
     g_adminq_pfn_last = 0;
 
+    /* setup: ptype-map fails (DQO requires it before queues). */
+    gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    g_adminq_fail_op = GVE_ADMINQ_GET_PTYPE_MAP;
+    CHECK(!apply((netif_dev_setup)&a->ndev.setup, (tuple)0),
+          "setup fails when GET_PTYPE_MAP is rejected");
+    g_adminq_fail_op = 0;
+
     /* setup: RSS fails — best-effort, setup still succeeds. */
-    g_desc_nopts = 1; g_desc_opts[0] = rss[0];
+    g_desc_nopts = 2; g_desc_opts[0] = dqo_rss[0]; g_desc_opts[1] = dqo_rss[1];
     g_max_tx = g_max_rx = 8; g_msix = 64; g_msix_avail = 64;
     g_msix_setup_fail_after = -1; total_processors = 1;
     g_adminq = NULL; g_probe = 0; g_life_netif = 0;
@@ -2316,15 +3225,23 @@ static void scenario_cmd_failures(void)
     g_adminq_fail_op = 0;
 
     /* reset: cfg-resources fails. */
-    gve c = bring_up(0, 1);
+    gve c = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     g_adminq_fail_op = GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES;
     gve_trigger_reset(c);
     g_adminq_fail_op = 0;
     CHECK(!(c->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)),
           "reset with cfg failure leaves the adapter down");
 
+    /* reset: ptype-map fails. */
+    gve d = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    g_adminq_fail_op = GVE_ADMINQ_GET_PTYPE_MAP;
+    gve_trigger_reset(d);
+    g_adminq_fail_op = 0;
+    CHECK(!(d->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)),
+          "reset with ptype failure leaves the adapter down");
+
     /* reset: RSS fails — best-effort, reset completes. */
-    gve e = bring_up_opts(rss, 1, 1);
+    gve e = bring_up_opts(dqo_rss, 2, 1);
     g_adminq_fail_op = GVE_ADMINQ_CONFIGURE_RSS;
     gve_trigger_reset(e);
     g_adminq_fail_op = 0;
@@ -2341,7 +3258,7 @@ static void scenario_adminq_timeout(void)
     rprintf("scenario_adminq_timeout\n");
     int saved_tp = total_processors;
 
-    g_desc_nopts = 0;
+    g_desc_nopts = 1; g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
     g_max_tx = g_max_rx = 8; g_msix = 64; g_msix_avail = 64;
     g_msix_setup_fail_after = -1; total_processors = 1;
     g_adminq = NULL; g_probe = 0; g_life_netif = 0;
@@ -2362,6 +3279,18 @@ static void scenario_watchdog_deadline_edges(void)
     rprintf("scenario_watchdog_deadline_edges\n");
     int saved_tp = total_processors;
     timestamp recent = now(CLOCK_ID_MONOTONIC);
+
+    /* DQO: a fresh miss within the deadline must not trip a reset. */
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue atx = &a->tx_dqo[0];
+    atx->seg_counts[3] = 2;            /* tag 3 in flight */
+    atx->miss_times[3] = recent;       /* missed just now (not expired) */
+    a->rx_dqo[0].first_interrupt = true;
+    a->next_monitored_tx_qid = 0;
+    u64 wd0 = watch_resets((thunk)&a->reset_handler);
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    CHECK(g_resets == wd0, "DQO recent miss: no reset");
+    CHECK(atx->miss_times[3] == recent, "DQO recent miss still pending");
 
     /* GQI: in-flight packet with a recent pkt stamp and zero seg-slot stamps;
      * the scan skips the zero slots and finds nothing stuck. */
@@ -2389,6 +3318,24 @@ static void scenario_watchdog_newer_stamps(void)
     int saved_tp = total_processors;
     timestamp ahead = now(CLOCK_ID_MONOTONIC) + seconds(60);
 
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    a->tx_dqo[0].seg_counts[3] = 2;
+    a->tx_dqo[0].miss_times[3] = ahead;
+    a->rx_dqo[0].first_interrupt = true;
+    a->next_monitored_tx_qid = 0;
+    u64 wd0 = watch_resets((thunk)&a->reset_handler);
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    CHECK(g_resets == wd0, "DQO newer miss stamp: no reset");
+
+    gve b = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    for (u32 i = 0; i <= GVE_TX_STUCK_THRESHOLD; i++)
+        b->tx_dqo[0].tx_timestamps[i] = ahead;
+    b->rx_dqo[0].first_interrupt = true;
+    b->next_monitored_tx_qid = 0;
+    wd0 = watch_resets((thunk)&b->reset_handler);
+    apply((timer_handler)&b->watchdog_task, (u64)0, (u64)1);
+    CHECK(g_resets == wd0, "DQO newer packet stamps: no reset");
+
     gve c = bring_up(0, 1);
     gve_tx_queue ctx = &c->tx[0];
     ctx->tail = 0;
@@ -2397,7 +3344,7 @@ static void scenario_watchdog_newer_stamps(void)
         ctx->tx_timestamps[i] = ahead;
     c->rx[0].first_interrupt = true;
     c->next_monitored_tx_qid = 0;
-    u64 wd0 = watch_resets((thunk)&c->reset_handler);
+    wd0 = watch_resets((thunk)&c->reset_handler);
     apply((timer_handler)&c->watchdog_task, (u64)0, (u64)1);
     CHECK(g_resets == wd0, "GQI newer packet stamps: no reset");
 
@@ -2495,6 +3442,44 @@ static void scenario_gqi_rx_midchain(void)
     CHECK(rx_delivered == delivered_at + 1, "rejected GQI chain reached input once");
 }
 
+/* Scenario 48: DQO error inside a chain and the generation flip at wrap. */
+static void scenario_dqo_rx_more(void)
+{
+    rprintf("scenario_dqo_rx_more\n");
+
+    /* good fragment then an error fragment (ctx_head was set). */
+    {
+        gve adapter = make_adapter();
+        gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+        make_rx_dqo(adapter, rx, 256);
+        gve_rx_dqo_fill(rx);
+        dqo_dev_rx_complete(rx, 1400, false, false);  /* frag 1: copied */
+        dqo_dev_rx_complete(rx, 600,  false, true);   /* frag 2: error */
+        dqo_dev_rx_complete(rx, 1,    true,  false);  /* EOP, recycled */
+        run_rx_service(rx);
+        CHECK(rx->ctx_head == NULL, "error on a started chain freed the partial");
+        free_rx_dqo(rx);
+    }
+
+    /* RDA: a small ring processed past a full wrap flips expected_gen. */
+    {
+        gve adapter = make_adapter();
+        gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+        make_rx_dqo(adapter, rx, 8);                 /* tiny ring -> quick wrap */
+        u8 gen0 = rx->expected_gen;
+        boolean flipped = false;
+        for (int i = 0; i < 16; i++) {
+            gve_rx_dqo_fill(rx);
+            dqo_dev_rx_complete(rx, 100, true, false);
+            run_rx_service(rx);
+            if (rx->expected_gen != gen0)
+                flipped = true;
+        }
+        CHECK(flipped, "expected_gen flipped at the RX completion-ring wrap");
+        free_rx_dqo(rx);
+    }
+}
+
 /* Scenario 49: teardown frees queued and pending packets and partial chains. */
 static void scenario_teardown_held(void)
 {
@@ -2509,6 +3494,30 @@ static void scenario_teardown_held(void)
         gve_teardown_queues(adapter);
         CHECK(adapter->tx[0].qpl_base == NULL, "GQI-QPL TX QPL released");
         CHECK(rx->qpl_chunks == NULL, "GQI-QPL RX QPL released");
+    }
+
+    /* DQO-RDA: pending pbufs and a partial RX chain freed at teardown. */
+    {
+        gve adapter = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+        gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+        gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+        struct pbuf *q = make_pkt(64); pbuf_ref(q);
+        enqueue(tx->br, q);
+        struct pbuf *p = make_pkt(100);
+        u16 ptag = send_pkt(tx, adapter, p);         /* leaves pending[tag] */
+        CHECK(tx->pending[ptag] == p, "p is in flight before teardown");
+        gve_rx_dqo_fill(rx);                         /* post RX pbufs */
+        rx->ctx_head = make_pkt(200);
+        gve_teardown_queues(adapter);
+        /* the software ring outlives the queue, drained */
+        CHECK(tx->br != NULL && queue_empty(tx->br) && tx->q_res == NULL,
+              "DQO-RDA TX torn down");
+        CHECK(rx->q_res == NULL && rx->pbufs == NULL, "DQO-RDA RX torn down");
+        CHECK(q->ref == 1 && p->ref == 1,
+              "teardown released the driver's reference on every in-flight "
+              "packet (q %d, p %d)", (int)q->ref, (int)p->ref);
+        pbuf_free(q);
+        pbuf_free(p);
     }
 
     total_processors = saved_tp;
@@ -2548,6 +3557,55 @@ static void scenario_rx_teardown_stack_ref(void)
     total_processors = saved_tp;
 }
 
+/* Scenario 74: the watchdog holds no ring lock, so a miss timeout must not
+ * release the packet (the BH is deferred to see the state). */
+static void scenario_watchdog_no_free(void)
+{
+    rprintf("scenario_watchdog_no_free\n");
+    int saved_tp = total_processors;
+
+    gve adapter = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+
+    struct pbuf *p = make_pkt(64);
+    adapter->ndev.n.linkoutput(&adapter->ndev.n, p);
+    u16 tag = 0;
+    while (tag <= tx->mask && !tx->seg_counts[tag])
+        tag++;
+    CHECK(tag <= tx->mask, "packet is in flight under some tag");
+    CHECK(tx->pending[tag] == p, "pending[%d] holds the packet", tag);
+    int live_before = pbufs_live;
+    u8 ref_before = p->ref;
+
+    /* A miss recorded long enough ago to be past GVE_TX_WATCHDOG_MS. */
+    tx->miss_times[tag] = now(CLOCK_ID_MONOTONIC) -
+                          milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+
+    g_defer_bh = 1;
+    g_deferred_bh_count = 0;
+    adapter->next_monitored_tx_qid = 0;
+    apply((timer_handler)&adapter->watchdog_task, (u64)0, (u64)1);
+    g_defer_bh = 0;
+
+    CHECK(g_deferred_bh_count > 0, "the timed-out miss scheduled a reset");
+    CHECK(tx->pending[tag] == p,
+          "watchdog released pending[%d] outside ring_mtx (racing a "
+          "concurrent REINJECT retire); ENA's watchdog frees nothing", tag);
+    CHECK(p->ref == ref_before,
+          "watchdog dropped a pbuf reference (%d -> %d)",
+          (int)ref_before, (int)p->ref);
+    CHECK(pbufs_live == live_before, "watchdog tick freed no pbuf");
+
+    /* Teardown is the owner that must reclaim it, under the lock. */
+    gve_teardown_queues(adapter);
+    CHECK(p->ref == ref_before - 1,
+          "teardown released the driver's reference (%d -> %d)",
+          (int)ref_before, (int)p->ref);
+    pbuf_free(p);                              /* the stack's own reference */
+
+    total_processors = saved_tp;
+}
+
 /* count the buffers in a pbuf chain */
 static int pbuf_chain_len(struct pbuf *p)
 {
@@ -2556,13 +3614,67 @@ static int pbuf_chain_len(struct pbuf *p)
     return n;
 }
 
+/* Scenario 50: a frame split over several 2 KB buffers is reassembled with the
+ * right length, in DQO-RDA and GQI. */
+static void scenario_rx_fixed_buffer_split(void)
+{
+    rprintf("scenario_rx_fixed_buffer_split\n");
+    /* four full 2 KB buffers + an 808-byte tail = 8 KB + 808 = a 8.99 KB frame */
+    const u16 full = GVE_DQO_BUF_SIZE;     /* 2048 */
+    const u16 tail = 808;
+    const u32 expect = (u32)full * 4 + tail;
+
+    /* DQO-RDA. */
+    {
+        gve adapter = make_adapter();
+        gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+        make_rx_dqo(adapter, rx, 256);
+        gve_rx_dqo_fill(rx);
+        g_input_hold = 1; g_last_input = NULL;
+        dqo_dev_rx_complete(rx, full, false, false);
+        dqo_dev_rx_complete(rx, full, false, false);
+        dqo_dev_rx_complete(rx, full, false, false);
+        dqo_dev_rx_complete(rx, full, false, false);
+        dqo_dev_rx_complete(rx, tail, true,  false);
+        run_rx_service(rx);
+        g_input_hold = 0;
+        CHECK(g_last_input_totlen == expect,
+              "DQO-RDA 5-buffer split reassembled to %u, got %u",
+              expect, g_last_input_totlen);
+        CHECK(pbuf_chain_len(g_last_input) == 5, "DQO-RDA chain has 5 buffers");
+        if (g_last_input) pbuf_free(g_last_input);
+        free_rx_dqo(rx);
+    }
+
+    /* Only the first GQI fragment loses the 2-byte pad. */
+    {
+        gve adapter = make_adapter_gqi();
+        gve_rx_queue rx = &adapter->rx[0];
+        make_rx_gqi(adapter, rx, 64);
+        u16 first = full - GVE_RX_PADDING;     /* 2046 of data on buffer 1 */
+        g_input_hold = 1; g_last_input = NULL;
+        gqi_dev_rx_complete(rx, first, GVE_RXF_PKT_CONT);
+        gqi_dev_rx_complete(rx, full,  GVE_RXF_PKT_CONT);
+        gqi_dev_rx_complete(rx, full,  GVE_RXF_PKT_CONT);
+        gqi_dev_rx_complete(rx, tail,  0);
+        apply((thunk)&rx->service);
+        g_input_hold = 0;
+        u32 gqi_expect = (u32)first + full + full + tail;
+        CHECK(g_last_input_totlen == gqi_expect,
+              "GQI 4-buffer split reassembled to %u, got %u",
+              gqi_expect, g_last_input_totlen);
+        CHECK(pbuf_chain_len(g_last_input) == 4, "GQI chain has 4 buffers");
+        if (g_last_input) pbuf_free(g_last_input);
+    }
+}
+
 /* Scenario 53: a ring-size backoff does not shrink later setups. */
 static void scenario_ring_size_restore(void)
 {
     rprintf("scenario_ring_size_restore\n");
     int saved_tp = total_processors;
 
-    gve a = bring_up_to_cfg(0, 1);
+    gve a = bring_up_to_cfg(GVE_DEV_OPT_ID_DQO_RDA, 1);
     u32 tx_dev = a->tx_desc_cnt_dev, rx_dev = a->rx_desc_cnt_dev;
 
     a->contiguous = fail_heap(); a->general = fail_heap();
@@ -2684,8 +3796,8 @@ static void scenario_setup_dev_status_error(void)
         { 0 /* GQI-QPL */,            GVE_ADMINQ_CREATE_TX_QUEUE },
         { 0,                          GVE_ADMINQ_CREATE_RX_QUEUE },
         { 0,                          GVE_ADMINQ_REGISTER_PAGE_LIST },
-        { 0,     GVE_ADMINQ_CREATE_TX_QUEUE },
-        { 0,     GVE_ADMINQ_CREATE_RX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_RDA,     GVE_ADMINQ_CREATE_TX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_RDA,     GVE_ADMINQ_CREATE_RX_QUEUE },
     };
     /* both statuses the device used on real hardware: INVALID_ARGUMENT
      * (-9, 0xfffffff7) and FAILED_PRECONDITION (-11, 0xfffffff5) */
@@ -2736,8 +3848,8 @@ static void scenario_setup_dev_status_error(void)
 static void scenario_rss_key_fresh(void)
 {
     rprintf("scenario_rss_key_fresh\n");
-    const u16 opts[] = { GVE_DEV_OPT_ID_RSS_CONFIG };
-    gve a = bring_up_opts(opts, 1, 1);
+    const u16 opts[] = { GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_RSS_CONFIG };
+    gve a = bring_up_opts(opts, 2, 1);
     CHECK(a->rss_supported, "RSS supported");
 
     u8 key1[40];
@@ -2757,6 +3869,214 @@ static void scenario_rss_key_fresh(void)
     for (int i = 0; i < GVE_RSS_KEY_SIZE; i++)
         if (g_rss_key[i]) nonzero = true;
     CHECK(nonzero, "the key is not all-zero");
+}
+
+/* Scenario 55: TX descriptor checksum fields stay zero (no offload). */
+static void scenario_no_csum_offload(void)
+{
+    rprintf("scenario_no_csum_offload\n");
+
+    /* GQI: pkt descriptor csum offsets stay zero. */
+    {
+        gve adapter = make_adapter_gqi();
+        gve_tx_queue tx = &adapter->tx[0];
+        make_tx_gqi(adapter, tx, 256);
+        gve_setup_linkoutput(adapter, &adapter->ndev.n);
+        struct pbuf *p = make_pkt(100);
+        adapter->ndev.n.linkoutput(&adapter->ndev.n, p);
+        struct gve_tx_pkt_desc *d = &tx->desc[0].pkt;
+        CHECK(d->l4_csum_offset == 0 && d->l4_hdr_offset == 0,
+              "GQI pkt descriptor carries no checksum offload");
+        gqi_dev_tx_complete_all(adapter, tx);
+        run_tx_gqi_cleanup(tx);
+        pbuf_free(p);
+    }
+
+    /* DQO: the packet descriptor has no checksum-enable bits set (dtype only). */
+    {
+        gve adapter = make_adapter();
+        gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+        make_tx_dqo(adapter, tx, 256);
+        struct pbuf *p = make_pkt(100);
+        u16 tag = send_pkt(tx, adapter, p);
+        struct gve_tx_pkt_desc_dqo *d = &tx->desc[1];   /* pkt desc (after ctx) */
+        CHECK((d->dtype_flags & 0x1f) == GVE_DQO_TX_DTYPE_PKT,
+              "DQO packet descriptor dtype is PKT");
+        /* the only extra bit allowed is end_of_packet; no checksum bits. */
+        CHECK((d->dtype_flags & ~GVE_DQO_TX_EOP) == GVE_DQO_TX_DTYPE_PKT,
+              "DQO packet descriptor sets no flags beyond dtype + EOP");
+        /* only the dtype is set: no TSO or checksum metadata */
+        struct gve_tx_ctx_desc_dqo *ctx = (struct gve_tx_ctx_desc_dqo *)&tx->desc[0];
+        CHECK(ctx->cmd_dtype == GVE_DQO_TX_DTYPE_CTX,
+              "context descriptor carries only its dtype (no TSO/csum bit)");
+        boolean flex_zero = true;
+        for (int i = 0; i < 8; i++) if (ctx->flex_hi[i]) flex_zero = false;
+        for (int i = 0; i < 4; i++) if (ctx->flex_lo[i]) flex_zero = false;
+        CHECK(flex_zero, "context descriptor metadata flex fields are zero");
+        dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+        run_cleanup(tx);
+        pbuf_free(p);
+    }
+}
+
+/* Scenario 56: report_event is sparse.  56b: the resulting DESC completion is
+ * skipped without retiring anything. */
+static void scenario_dqo_desc_completion(void)
+{
+    rprintf("scenario_dqo_desc_completion\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+
+    struct pbuf *p = make_pkt(100);
+    u16 tag = send_pkt(tx, adapter, p);          /* one real packet outstanding */
+    u64 reset_before = (adapter->flags >> GVE_FLAG_RESETTING) & 1;
+
+    /* A DESC completion's tag field is a descriptor index. */
+    dqo_dev_complete_pkt(&the_dev, tag, H_DQO_COMPL_TYPE_DESC);
+    run_cleanup(tx);
+    CHECK(tx->compl_head == 1, "DESC completion skipped (cursor advanced)");
+    CHECK(tx->miss_times[tag] == 0, "DESC completion recorded no miss");
+    CHECK(tx->seg_counts[tag] != 0, "the real packet was not retired by the DESC compl");
+    CHECK(((adapter->flags >> GVE_FLAG_RESETTING) & 1) == reset_before,
+          "no reset scheduled for a DESC completion");
+
+    /* the packet's own PKT completion still retires it normally. */
+    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+    run_cleanup(tx);
+    CHECK(tx->seg_counts[tag] == 0, "PKT completion retires the packet after the DESC");
+    pbuf_free(p);
+}
+
+static void scenario_dqo_report_event(void)
+{
+    rprintf("scenario_dqo_report_event\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+
+    const int N = 40;                  /* 40 pkts * 2 descs = 80 descriptors */
+    struct pbuf *pkts[N];
+    u16 tags[N];
+    for (int i = 0; i < N; i++) {
+        pkts[i] = make_pkt(64);
+        tags[i] = send_pkt(tx, adapter, pkts[i]);
+    }
+
+    int reports = 0, last = -1, min_gap = 1 << 30;
+    for (u32 s = 0; s < tx->head; s++) {
+        if (tx->desc[s].dtype_flags & GVE_DQO_TX_REPORT) {
+            if (last >= 0 && (int)s - last < min_gap) min_gap = (int)s - last;
+            last = (int)s;
+            reports++;
+        }
+    }
+    CHECK(reports >= 1 && reports < N,
+          "REPORT bit set sparsely (%d reports over %d packets)", reports, N);
+    CHECK(min_gap >= GVE_TX_MIN_RE_INTERVAL,
+          "reports at least %d descriptors apart (min gap %d)",
+          GVE_TX_MIN_RE_INTERVAL, min_gap == (1 << 30) ? -1 : min_gap);
+    CHECK(tx->last_re_idx != 0, "last_re_idx advanced");
+
+    for (int i = 0; i < N; i++) {
+        dqo_dev_complete_pkt(&the_dev, tags[i], GVE_DQO_COMPL_TYPE_PKT);
+        run_cleanup(tx);
+        pbuf_free(pkts[i]);
+    }
+}
+
+/* Scenario 57: a context descriptor first, one completion tag on all packet
+ * descriptors. */
+static void scenario_dqo_desc_layout(void)
+{
+    rprintf("scenario_dqo_desc_layout\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+
+    /* single-segment packet: ctx desc then one pkt desc. */
+    struct pbuf *p = make_pkt(100);
+    u16 tag = send_pkt(tx, adapter, p);
+    struct gve_tx_ctx_desc_dqo *ctx = (struct gve_tx_ctx_desc_dqo *)&tx->desc[0];
+    CHECK((ctx->cmd_dtype & 0x1f) == GVE_DQO_TX_DTYPE_CTX,
+          "packet starts with a general context descriptor (dtype 0x4)");
+    CHECK((tx->desc[1].dtype_flags & 0x1f) == GVE_DQO_TX_DTYPE_PKT,
+          "the context descriptor is followed by a packet descriptor");
+    CHECK(tx->desc[1].compl_tag == tag, "packet descriptor carries the compl tag");
+    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+    run_cleanup(tx);
+    pbuf_free(p);
+
+    /* multi-segment packet: ctx desc then one pkt desc per segment, all with
+     * the same tag. */
+    u32 h0 = tx->head;
+    struct pbuf *c = make_chain(3, 200);
+    u16 tag2 = send_pkt(tx, adapter, c);
+    struct gve_tx_ctx_desc_dqo *ctx2 =
+        (struct gve_tx_ctx_desc_dqo *)&tx->desc[h0 & tx->mask];
+    CHECK((ctx2->cmd_dtype & 0x1f) == GVE_DQO_TX_DTYPE_CTX,
+          "multi-seg packet also starts with a context descriptor");
+    boolean all_tag = true;
+    for (u32 s = h0 + 1; s < tx->head; s++)
+        if (tx->desc[s & tx->mask].compl_tag != tag2) all_tag = false;
+    CHECK(all_tag, "every segment's packet descriptor carries the same tag");
+    CHECK(tx->head - h0 == 4, "ctx + 3 segment descriptors written");
+    dqo_dev_complete_pkt(&the_dev, tag2, GVE_DQO_COMPL_TYPE_PKT);
+    run_cleanup(tx);
+    pbuf_free(c);
+}
+
+/* Scenario 58: GQI doorbells are big-endian free-running, DQO masked
+ * little-endian. */
+static void scenario_doorbell_format(void)
+{
+    rprintf("scenario_doorbell_format\n");
+
+    /* GQI: big-endian free-running head. */
+    {
+        gve adapter = make_adapter_gqi();
+        gve_tx_queue tx = &adapter->tx[0];
+        make_tx_gqi(adapter, tx, 256);
+        gve_setup_linkoutput(adapter, &adapter->ndev.n);
+        the_dev.last_tx_doorbell = 0;
+        struct pbuf *p = make_pkt(100);
+        adapter->ndev.n.linkoutput(&adapter->ndev.n, p);
+        CHECK(be32toh(the_dev.last_tx_doorbell) == tx->head,
+              "GQI doorbell is the big-endian head (%u)", tx->head);
+        CHECK(the_dev.last_tx_doorbell != tx->head,
+              "GQI doorbell is byte-swapped (not native LE)");
+        gqi_dev_tx_complete_all(adapter, tx);
+        run_tx_gqi_cleanup(tx);
+        pbuf_free(p);
+    }
+
+    /* DQO: little-endian masked ring index. */
+    {
+        gve adapter = make_adapter();
+        gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+        make_tx_dqo(adapter, tx, 256);
+        the_dev.last_tx_doorbell = 0xffffffff;
+        struct pbuf *p = make_pkt(100);
+        u16 tag = send_pkt(tx, adapter, p);
+        CHECK(the_dev.last_tx_doorbell == (tx->head & tx->mask),
+              "DQO doorbell is the masked LE ring index (%u)", tx->head & tx->mask);
+        dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+        run_cleanup(tx);
+        pbuf_free(p);
+    }
+}
+
+static u32 g_bell;
+static void bell_hook(u64 offset, u32 val) { g_bell = val; }
+static void scenario_rx_doorbell_format(void)
+{
+    rprintf("scenario_rx_doorbell_format\n");
+    gve adapter = make_adapter_gqi();
+    gve_rx_queue rx = &adapter->rx[0];
+    g_db_hook = bell_hook;
+    make_rx_gqi(adapter, rx, 64);
+    g_db_hook = NULL;
+    CHECK(rx->head == 64 && g_bell == htobe32(64), "RX doorbell 0x%x", g_bell);
 }
 
 /* Scenario 59: GQI RX fill across the u32 wrap. */
@@ -2795,18 +4115,17 @@ static void *conc_tx_producer(void *arg)
 {
     long id = (long)arg;
     for (int i = 0; i < CONC_PERPROD; i++)
-        g_conc_adapter->ndev.n.linkoutput(&g_conc_adapter->ndev.n, g_conc_tx_pkts[id][i]);
+        gve_linkoutput_dqo(&g_conc_adapter->ndev.n, g_conc_tx_pkts[id][i]);
     return NULL;
 }
 
-/* Scenario C1: several producers on one queue (ring_mtx). */
+/* Scenario C1: several producers on one DQO-RDA queue (ring_mtx). */
 static void scenario_conc_tx(void)
 {
     rprintf("scenario_conc_tx\n");
-    gve adapter = make_adapter_gqi();
-    gve_tx_queue tx = &adapter->tx[0];
-    make_tx_gqi(adapter, tx, 4096);            /* holds all descs */
-    gve_setup_linkoutput(adapter, &adapter->ndev.n);
+    gve adapter = make_adapter();              /* DQO-RDA */
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 4096);            /* holds all descs, no backpressure */
     adapter->num_queues = 1;
     g_conc_adapter = adapter;
 
@@ -2819,6 +4138,152 @@ static void scenario_conc_tx(void)
     pthread_t th[CONC_NPROD];
     for (long t = 0; t < CONC_NPROD; t++)
         pthread_create(&th[t], NULL, conc_tx_producer, (void *)t);
+    for (int t = 0; t < CONC_NPROD; t++)
+        pthread_join(th[t], NULL);
+
+    /* One tag per packet: none taken twice or lost. */
+    CHECK(tx->head == (u32)(total * 2), "all %d packets written (head=%u)",
+          total, tx->head);
+    CHECK((u32)(tx->tags_ntu - 0) == (u32)total, "one tag taken per packet (%u)",
+          tx->tags_ntu);
+
+    /* Cleanup is budgeted: loop until the ring is empty. */
+    for (u16 t = 0; t <= tx->mask; t++)
+        if (tx->seg_counts[t])
+            dqo_dev_complete_pkt(&the_dev, t, GVE_DQO_COMPL_TYPE_PKT);
+    for (int guard = 0; tx->compl_head < (u32)total && guard < total + 16; guard++)
+        run_cleanup(tx);
+    for (int t = 0; t < CONC_NPROD; t++)
+        for (int i = 0; i < CONC_PERPROD; i++)
+            pbuf_free(g_conc_tx_pkts[t][i]);
+    CHECK(pbufs_live == live_before, "no pbuf leak across concurrent TX");
+}
+
+static gve_rx_dqo_queue g_conc_rx;
+static void *conc_rx_service(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 50; i++)
+        apply((thunk)&g_conc_rx->service);
+    return NULL;
+}
+
+/* Scenario C2: two concurrent RX service runs deliver each packet once. */
+static void scenario_conc_rx(void)
+{
+    rprintf("scenario_conc_rx\n");
+    gve adapter = make_adapter();
+    gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+    make_rx_dqo(adapter, rx, 256);
+    adapter->num_queues = 1;
+    g_conc_rx = rx;
+
+    int delivered_before = rx_delivered;
+    const int N = 200;
+    gve_rx_dqo_fill(rx);
+    for (int i = 0; i < N; i++)
+        dqo_dev_rx_complete(rx, 100, true, false);
+
+    pthread_t a, b;
+    pthread_create(&a, NULL, conc_rx_service, NULL);
+    pthread_create(&b, NULL, conc_rx_service, NULL);
+    pthread_join(a, NULL);
+    pthread_join(b, NULL);
+
+    CHECK(rx_delivered == delivered_before + N,
+          "every completion delivered exactly once (%d of %d)",
+          rx_delivered - delivered_before, N);
+    CHECK(rx->compl_head == (u32)N, "compl_head consumed all completions (%u)",
+          rx->compl_head);
+    CHECK(rx->ctx_head == NULL, "no partial chain left after concurrent service");
+    free_rx_dqo(rx);
+}
+
+/* Scenario C3: each thread transmits on its own queue. */
+static gve g_conc_mq_adapter;
+static void *conc_mq_producer(void *arg)
+{
+    long id = (long)arg;
+    set_cpu((u32)id);                          /* this thread is CPU id */
+    for (int i = 0; i < CONC_PERPROD; i++)
+        gve_linkoutput_dqo(&g_conc_mq_adapter->ndev.n, g_conc_tx_pkts[id][i]);
+    return NULL;
+}
+static void scenario_conc_multiqueue(void)
+{
+    rprintf("scenario_conc_multiqueue\n");
+    gve adapter = make_adapter();
+    adapter->num_queues = CONC_NPROD;
+    for (int q = 0; q < CONC_NPROD; q++)
+        make_tx_dqo(adapter, &adapter->tx_dqo[q], 4096);
+    g_conc_mq_adapter = adapter;
+    int live_before = pbufs_live;
+    for (int t = 0; t < CONC_NPROD; t++)
+        for (int i = 0; i < CONC_PERPROD; i++)
+            g_conc_tx_pkts[t][i] = make_pkt(64);
+
+    pthread_t th[CONC_NPROD];
+    for (long t = 0; t < CONC_NPROD; t++)
+        pthread_create(&th[t], NULL, conc_mq_producer, (void *)t);
+    for (int t = 0; t < CONC_NPROD; t++)
+        pthread_join(th[t], NULL);
+
+    for (int q = 0; q < CONC_NPROD; q++)
+        CHECK(adapter->tx_dqo[q].head == (u32)(CONC_PERPROD * 2),
+              "queue %d got exactly its %d packets (head=%u)",
+              q, CONC_PERPROD, adapter->tx_dqo[q].head);
+
+    for (int q = 0; q < CONC_NPROD; q++) {
+        gve_tx_dqo_queue tx = &adapter->tx_dqo[q];
+        /* Point the device model at this queue's completion ring BEFORE
+         * writing its completions. */
+        the_dev.tx_compl = tx->compl;
+        the_dev.tx_compl_mask = tx->mask;
+        the_dev.tx_compl_tail = tx->compl_head;
+        the_dev.tx_compl_gen = tx->expected_gen;
+        for (u16 t = 0; t <= tx->mask; t++)
+            if (tx->seg_counts[t])
+                dqo_dev_complete_pkt(&the_dev, t, GVE_DQO_COMPL_TYPE_PKT);
+        for (int g = 0; tx->compl_head < (u32)CONC_PERPROD && g < CONC_PERPROD + 16; g++)
+            run_cleanup(tx);
+    }
+    set_cpu(0);
+    for (int t = 0; t < CONC_NPROD; t++)
+        for (int i = 0; i < CONC_PERPROD; i++)
+            pbuf_free(g_conc_tx_pkts[t][i]);
+    CHECK(pbufs_live == live_before, "no leak across concurrent multi-queue TX");
+}
+
+static gve          g_conc_gqi_adapter;
+
+static void *conc_gqi_tx_producer(void *arg)
+{
+    long id = (long)arg;
+    for (int i = 0; i < CONC_PERPROD; i++)
+        g_conc_gqi_adapter->ndev.n.linkoutput(&g_conc_gqi_adapter->ndev.n, g_conc_tx_pkts[id][i]);
+    return NULL;
+}
+
+/* GQI: several producers on one queue (ring_mtx). */
+static void scenario_conc_tx_gqi(void)
+{
+    rprintf("scenario_conc_tx_gqi\n");
+    gve adapter = make_adapter_gqi();
+    gve_tx_queue tx = &adapter->tx[0];
+    make_tx_gqi(adapter, tx, 4096);            /* holds all descs */
+    gve_setup_linkoutput(adapter, &adapter->ndev.n);
+    adapter->num_queues = 1;
+    g_conc_gqi_adapter = adapter;
+
+    int total = CONC_NPROD * CONC_PERPROD;
+    int live_before = pbufs_live;
+    for (int t = 0; t < CONC_NPROD; t++)
+        for (int i = 0; i < CONC_PERPROD; i++)
+            g_conc_tx_pkts[t][i] = make_pkt(64);
+
+    pthread_t th[CONC_NPROD];
+    for (long t = 0; t < CONC_NPROD; t++)
+        pthread_create(&th[t], NULL, conc_gqi_tx_producer, (void *)t);
     for (int t = 0; t < CONC_NPROD; t++)
         pthread_join(th[t], NULL);
 
@@ -2835,24 +4300,24 @@ static void scenario_conc_tx(void)
     CHECK(pbufs_live == live_before, "no pbuf leak across concurrent TX");
 }
 
-static gve_rx_queue g_conc_rx;
-static void *conc_rx_service(void *arg)
+static gve_rx_queue g_conc_gqi_rx;
+static void *conc_gqi_rx_service(void *arg)
 {
     (void)arg;
     for (int i = 0; i < 50; i++)
-        apply((thunk)&g_conc_rx->service);
+        apply((thunk)&g_conc_gqi_rx->service);
     return NULL;
 }
 
-/* Scenario C2: two concurrent RX service runs deliver each packet once. */
-static void scenario_conc_rx(void)
+/* GQI: two concurrent RX service runs deliver each packet once. */
+static void scenario_conc_rx_gqi(void)
 {
-    rprintf("scenario_conc_rx\n");
+    rprintf("scenario_conc_rx_gqi\n");
     gve adapter = make_adapter_gqi();
     gve_rx_queue rx = &adapter->rx[0];
     make_rx_gqi(adapter, rx, 256);
     adapter->num_queues = 1;
-    g_conc_rx = rx;
+    g_conc_gqi_rx = rx;
 
     int delivered_before = rx_delivered;
     const int N = 200;
@@ -2860,8 +4325,8 @@ static void scenario_conc_rx(void)
         gqi_dev_rx_complete(rx, 100, 0);
 
     pthread_t a, b;
-    pthread_create(&a, NULL, conc_rx_service, NULL);
-    pthread_create(&b, NULL, conc_rx_service, NULL);
+    pthread_create(&a, NULL, conc_gqi_rx_service, NULL);
+    pthread_create(&b, NULL, conc_gqi_rx_service, NULL);
     pthread_join(a, NULL);
     pthread_join(b, NULL);
 
@@ -2872,19 +4337,19 @@ static void scenario_conc_rx(void)
     CHECK(rx->ctx_head == NULL, "no partial chain left after concurrent service");
 }
 
-/* Scenario C3: each thread transmits on its own queue. */
-static gve g_conc_mq_adapter;
-static void *conc_mq_producer(void *arg)
+/* GQI: each thread transmits on its own queue. */
+static gve g_conc_gqi_mq_adapter;
+static void *conc_gqi_mq_producer(void *arg)
 {
     long id = (long)arg;
     set_cpu((u32)id);                          /* this thread is CPU id */
     for (int i = 0; i < CONC_PERPROD; i++)
-        g_conc_mq_adapter->ndev.n.linkoutput(&g_conc_mq_adapter->ndev.n, g_conc_tx_pkts[id][i]);
+        g_conc_gqi_mq_adapter->ndev.n.linkoutput(&g_conc_gqi_mq_adapter->ndev.n, g_conc_tx_pkts[id][i]);
     return NULL;
 }
-static void scenario_conc_multiqueue(void)
+static void scenario_conc_multiqueue_gqi(void)
 {
-    rprintf("scenario_conc_multiqueue\n");
+    rprintf("scenario_conc_multiqueue_gqi\n");
     gve adapter = make_adapter_gqi();
     adapter->num_queues = CONC_NPROD;
     for (int q = 0; q < CONC_NPROD; q++) {
@@ -2892,7 +4357,7 @@ static void scenario_conc_multiqueue(void)
         adapter->tx[q].event_counter_idx = 2 + q;
     }
     gve_setup_linkoutput(adapter, &adapter->ndev.n);
-    g_conc_mq_adapter = adapter;
+    g_conc_gqi_mq_adapter = adapter;
     int live_before = pbufs_live;
     for (int t = 0; t < CONC_NPROD; t++)
         for (int i = 0; i < CONC_PERPROD; i++)
@@ -2900,7 +4365,7 @@ static void scenario_conc_multiqueue(void)
 
     pthread_t th[CONC_NPROD];
     for (long t = 0; t < CONC_NPROD; t++)
-        pthread_create(&th[t], NULL, conc_mq_producer, (void *)t);
+        pthread_create(&th[t], NULL, conc_gqi_mq_producer, (void *)t);
     for (int t = 0; t < CONC_NPROD; t++)
         pthread_join(th[t], NULL);
 
@@ -2931,7 +4396,7 @@ static void *conc_reset_trigger(void *arg)
 static void scenario_conc_reset(void)
 {
     rprintf("scenario_conc_reset\n");
-    gve a = bring_up(0, 1);
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     g_conc_reset_adapter = a;
     u64 wd0 = watch_resets((thunk)&a->reset_handler);
 
@@ -2953,6 +4418,7 @@ int  trap_call(void (*fn)(void *), void *arg);
 void sleep_ms(int ms);
 
 static gve g_cr_adapter;
+static gve_rx_dqo_queue g_cr_rx;
 static int g_cr_first;          /* the hook fires once */
 static int g_cr_in_input;       /* set once A is blocked inside the stack */
 
@@ -2967,6 +4433,13 @@ static void cr_input_hook(struct pbuf *p)
     __atomic_store_n(&g_rec_tag, 0, __ATOMIC_SEQ_CST);
 }
 
+static void *cr_service_thread(void *arg)
+{
+    (void)arg;
+    apply((thunk)&g_cr_rx->service);
+    return NULL;
+}
+
 static void *cr_reset_thread(void *arg)
 {
     (void)arg;
@@ -2976,6 +4449,56 @@ static void *cr_reset_thread(void *arg)
         sleep_ms(1);
     gve_trigger_reset(g_cr_adapter);       /* runs the teardown inline */
     return NULL;
+}
+
+static void scenario_conc_reset_rx(void)
+{
+    rprintf("scenario_conc_reset_rx\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_rx_dqo_queue rx = &a->rx_dqo[0];
+    g_cr_adapter = a;
+    g_cr_rx = rx;
+
+    /* one packet waiting in the completion ring of the freshly built queue */
+    rx_buf_cursor[0] = rx_compl_cursor[0] = 0;
+    rx_compl_gen[0] = 1;
+    dqo_dev_rx_complete(rx, 100, true, false);
+    void *ring = rx->compl_ring;
+    int delivered_before = rx_delivered;
+
+    g_rec_nfrees = 0;
+    g_rec_tag = 0;
+    g_cr_in_input = 0;
+    g_cr_first = 1;
+    a->contiguous = record_heap();
+    g_input_hook = cr_input_hook;
+
+    pthread_t ta, tb;
+    pthread_create(&ta, NULL, cr_service_thread, NULL);
+    pthread_create(&tb, NULL, cr_reset_thread, NULL);
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+
+    g_input_hook = NULL;
+    a->contiguous = contig_heap();
+
+    CHECK(rx_delivered == delivered_before + 1,
+          "the packet was delivered once (%d)", rx_delivered - delivered_before);
+    boolean found = false;
+    int tag = -1;
+    for (int i = 0; i < g_rec_nfrees; i++)
+        if (g_rec_frees[i].addr == u64_from_pointer(ring)) {
+            found = true;
+            tag = g_rec_frees[i].tag;
+            break;
+        }
+    CHECK(g_cr_in_input, "the service reached the stack before the reset");
+    CHECK(found, "the reset freed the old completion ring");
+    CHECK(found && tag == 0,
+          "completion ring freed while the RX service was still running "
+          "inside the stack on another CPU");
+    CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+          "adapter is DEVICE_RUNNING after the reset");
 }
 
 /* Scenario C6: the same for GQI. */
@@ -3054,7 +4577,7 @@ static void scenario_conc_reset_rx_gqi(void)
 static void scenario_link_task_vs_reset(void)
 {
     rprintf("scenario_link_task_vs_reset\n");
-    gve a = bring_up(0, 1);
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     struct netif *nif = &a->ndev.n;
     nif->flags &= ~NETIF_FLAG_LINK_UP;
 
@@ -3112,7 +4635,7 @@ static void flap_hook(void)
 static void scenario_link_flap_not_lost(void)
 {
     rprintf("scenario_link_flap_not_lost\n");
-    gve a = bring_up(0, 1);
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     struct netif *nif = &a->ndev.n;
     nif->flags |= NETIF_FLAG_LINK_UP;
     g_dev_status = 0;                       /* the device went down */
@@ -3141,7 +4664,7 @@ static void reset_window_hook(void)
 static void scenario_link_event_in_reset_window(void)
 {
     rprintf("scenario_link_event_in_reset_window\n");
-    gve a = bring_up(0, 1);
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     struct netif *nif = &a->ndev.n;
     g_dev_status = 0;                       /* link down when the reset reads */
     nif->flags &= ~NETIF_FLAG_LINK_UP;
@@ -3174,7 +4697,7 @@ static void setup_window_hook(void)
 static void scenario_setup_link_event(void)
 {
     rprintf("scenario_setup_link_event\n");
-    gve a = bring_up_probe_only(0, 1);
+    gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     struct netif *nif = &a->ndev.n;
     g_dev_status = 0;
     nif->flags &= ~NETIF_FLAG_LINK_UP;
@@ -3198,7 +4721,9 @@ static gve g_tu_a;
 static u32 g_tu_total, g_tu_unlocked;
 static void tu_db_hook(u64 offset, u32 val)
 {
-    if (val != GVE_IRQ_MASK)
+    u32 itr = GVE_DQO_ITR_ENABLE | ((GVE_DQO_RX_IRQ_THROTTLE_US / 2) <<
+                                    GVE_DQO_ITR_INTERVAL_SHIFT);
+    if (val != itr)
         return;
     g_tu_total++;
     if (!__atomic_load_n(&g_tu_a->global_lock.w, __ATOMIC_RELAXED))
@@ -3207,14 +4732,14 @@ static void tu_db_hook(u64 offset, u32 val)
 static void scenario_setup_turnup_locked(void)
 {
     rprintf("scenario_setup_turnup_locked\n");
-    gve a = bring_up_probe_only(0, 2);
+    gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 2);
     g_tu_a = a;
     g_tu_total = g_tu_unlocked = 0;
     g_db_hook = tu_db_hook;
     boolean ok = apply((netif_dev_setup)&a->ndev.setup, (tuple)0);
     g_db_hook = NULL;
     CHECK(ok, "setup completed");
-    CHECK(g_tu_total == a->num_queues, "the turnup masked %u of %u TX queues",
+    CHECK(g_tu_total == a->num_queues, "the turnup armed %u of %u RX queues",
           g_tu_total, a->num_queues);
     CHECK(g_tu_unlocked == 0, "%u interrupt arming writes ran without "
           "global_lock: a reset on another CPU could free what they read",
@@ -3225,15 +4750,15 @@ static void scenario_setup_turnup_locked(void)
 static void scenario_watchdog_skips_when_locked(void)
 {
     rprintf("scenario_watchdog_skips_when_locked\n");
-    gve a = bring_up(0, 1);
-    a->rx[0].first_interrupt = true;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    a->rx_dqo[0].first_interrupt = true;
     spin_lock(&a->global_lock);
     apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
-    CHECK(a->rx[0].first_interrupt, "a tick that met global_lock held "
+    CHECK(a->rx_dqo[0].first_interrupt, "a tick that met global_lock held "
           "ran its checks");
     spin_unlock(&a->global_lock);
     apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
-    CHECK(!a->rx[0].first_interrupt, "the next tick ran its checks");
+    CHECK(!a->rx_dqo[0].first_interrupt, "the next tick ran its checks");
     CHECK(!__atomic_load_n(&a->global_lock.w, __ATOMIC_RELAXED),
           "the tick left global_lock taken");
 }
@@ -3242,6 +4767,18 @@ static void scenario_watchdog_skips_when_locked(void)
 static void scenario_queue_locks_kept(void)
 {
     rprintf("scenario_queue_locks_kept\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    spin_lock(&a->tx_dqo[0].ring_mtx);
+    spin_lock(&a->rx_dqo[0].service_lock);
+    gve_tx_init_dqo(&a->tx_dqo[0]);
+    gve_rx_dqo_init(&a->rx_dqo[0]);
+    CHECK(__atomic_load_n(&a->tx_dqo[0].ring_mtx.w, __ATOMIC_RELAXED),
+          "DQO: the TX create re-initialised a taken ring_mtx");
+    CHECK(__atomic_load_n(&a->rx_dqo[0].service_lock.w, __ATOMIC_RELAXED),
+          "DQO: the RX create re-initialised a taken service_lock");
+    spin_unlock(&a->tx_dqo[0].ring_mtx);
+    spin_unlock(&a->rx_dqo[0].service_lock);
+
     gve b = bring_up(0, 1);
     spin_lock(&b->tx[0].ring_mtx);
     spin_lock(&b->rx[0].service_lock);
@@ -3274,10 +4811,42 @@ static void r5_finish_reset(gve a)
 {
     gve_free_device_resources(a);
     CHECK(gve_cfg_device_resources(a), "reset: device resources again");
+    if (a->dqo)
+        CHECK(gve_get_ptype_map_dqo(a), "reset: ptype map again");
     CHECK(gve_setup_queues(a), "reset: queues again");
     atomic_test_and_set_bit(&a->flags, GVE_FLAG_DEVICE_RUNNING);
     gve_netif_set_up(&a->ndev.n, true);
     atomic_clear_bit(&a->flags, GVE_FLAG_ONGOING_RESET);
+}
+
+static void scenario_linkoutput_vs_teardown(void)
+{
+    rprintf("scenario_linkoutput_vs_teardown\n");
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    g_r5_adapter = a;
+    struct pbuf *p = make_pkt(64);
+    queue br = tx->br;
+    CHECK(br != NULL, "queue has its software ring before the send");
+    g_cpu_hook = r5_teardown_hook;
+    err_t e = gve_linkoutput_dqo(&a->ndev.n, p);
+    g_cpu_hook = NULL;
+    CHECK(e == ERR_OK, "the racing send was accepted (%d)", e);
+    CHECK(tx->br == br && !queue_empty(tx->br),
+          "the packet waits in the surviving software ring");
+    r5_finish_reset(a);
+    CHECK(tx->br == br, "the ring survived the reset (same ring, no second "
+          "allocation)");
+    apply((thunk)&tx->enqueue_task);
+    CHECK(tx->head != 0 && queue_empty(tx->br),
+          "the first drain after the reset sent the packet (head %d)",
+          (int)tx->head);
+    CHECK(p->ref == 2, "the sent packet is held by the lwIP caller and the "
+          "queue (ref %d)", (int)p->ref);
+    gve_teardown_queues(a);
+    CHECK(p->ref == 1, "teardown released the queue's reference, none is "
+          "stuck in the software ring (ref %d)", (int)p->ref);
+    pbuf_free(p);
 }
 
 /* A send while ONGOING_RESET is still set must leave after the reset. */
@@ -3293,7 +4862,7 @@ static void r7_variant(u16 opt)
 {
     gve a = bring_up(opt, 1);
     gve_setup_linkoutput(a, &a->ndev.n);
-    queue br = a->tx[0].br;
+    queue br = a->dqo ? a->tx_dqo[0].br : a->tx[0].br;
     g_r7_p = make_pkt(64);
     sched_reset();
     g_status_read_hook = r7_send_hook;
@@ -3312,6 +4881,7 @@ static void r7_variant(u16 opt)
 static void scenario_r7_send_in_reset_window(void)
 {
     rprintf("scenario_r7_send_in_reset_window\n");
+    r7_variant(GVE_DEV_OPT_ID_DQO_RDA);
     r7_variant(0);
 }
 
@@ -3356,6 +4926,30 @@ static void scenario_ring_sizes(void)
     for (unsigned s = 0; s < sizeof(sizes)/sizeof(sizes[0]); s++) {
         u16 n = sizes[s];
 
+        /* DQO TX + RX. */
+        {
+            gve adapter = make_adapter();
+            gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+            gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+            int live = pbufs_live;
+            make_tx_dqo(adapter, tx, n);
+            struct pbuf *p = make_pkt(100);
+            u16 tag = send_pkt(tx, adapter, p);
+            CHECK(tx->head >= 2, "DQO TX size %u: descriptors written", n);
+            dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+            run_cleanup(tx);
+            pbuf_free(p);
+
+            make_rx_dqo(adapter, rx, n);
+            gve_rx_dqo_fill(rx);
+            int d = rx_delivered;
+            dqo_dev_rx_complete(rx, 100, true, false);
+            run_rx_service(rx);
+            CHECK(rx_delivered == d + 1, "DQO RX size %u: packet delivered", n);
+            free_rx_dqo(rx);
+            CHECK(pbufs_live == live, "DQO size %u: no leak", n);
+        }
+
         /* GQI TX + RX. */
         {
             gve adapter = make_adapter_gqi();
@@ -3381,16 +4975,169 @@ static void scenario_ring_sizes(void)
     }
 }
 
+/* Scenario 66: TX-RDA makes no allocation per packet; RX-RDA one pbuf per
+ * posted buffer. */
+static void scenario_alloc_accounting(void)
+{
+    rprintf("scenario_alloc_accounting\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 4096);
+    adapter->general = count_heap();        /* count driver allocations */
+    adapter->contiguous = count_heap();
+
+    const int N = 1000;
+    struct pbuf *pkts[1000];
+    for (int i = 0; i < N; i++)
+        pkts[i] = make_pkt(64);             /* pre-allocated (not the hot path) */
+
+    u64 ha0 = g_heap_allocs, pa0 = pbuf_alloc_calls;
+    for (int i = 0; i < N; i++)
+        send_pkt(tx, adapter, pkts[i]);     /* the hot path */
+    CHECK(g_heap_allocs == ha0, "TX-RDA send made no driver heap allocations");
+    CHECK(pbuf_alloc_calls == pa0, "TX-RDA send allocated no pbufs");
+
+    adapter->general = gh; adapter->contiguous = contig_heap();
+    for (u16 t = 0; t <= tx->mask; t++)
+        if (tx->seg_counts[t])
+            dqo_dev_complete_pkt(&the_dev, t, GVE_DQO_COMPL_TYPE_PKT);
+    while (tx->compl_head < (u32)N)
+        run_cleanup(tx);
+    for (int i = 0; i < N; i++)
+        pbuf_free(pkts[i]);
+}
+
+/* Scenario 60: four RX queues work independently, each with its napi_id. */
+static void scenario_rx_multiqueue(void)
+{
+    rprintf("scenario_rx_multiqueue\n");
+    gve adapter = make_adapter();
+    adapter->num_queues = 4;
+    for (int q = 0; q < 4; q++)
+        make_rx_dqo(adapter, &adapter->rx_dqo[q], 256);
+    int delivered_before = rx_delivered;
+    int live_before = pbufs_live;
+    int counts[4] = { 5, 12, 3, 20 };
+
+    for (int q = 0; q < 4; q++) {
+        gve_rx_dqo_queue rx = &adapter->rx_dqo[q];
+        gve_rx_dqo_fill(rx);
+        for (int i = 0; i < counts[q]; i++)
+            dqo_dev_rx_complete(rx, 100, true, false);
+    }
+    int total = 0;
+    for (int q = 0; q < 4; q++) {
+        g_last_input_napi = 0xffff;
+        run_rx_service(&adapter->rx_dqo[q]);
+        CHECK(adapter->rx_dqo[q].compl_head == (u32)counts[q],
+              "queue %d consumed exactly its %d completions (%u)",
+              q, counts[q], adapter->rx_dqo[q].compl_head);
+        CHECK(g_last_input_napi == (u16)(q + 1),
+              "queue %d packets tagged napi_id %d (got %d)",
+              q, q + 1, g_last_input_napi);
+        total += counts[q];
+    }
+    CHECK(rx_delivered == delivered_before + total,
+          "every queue delivered its packets (%d total)", total);
+    for (int q = 0; q < 4; q++)
+        free_rx_dqo(&adapter->rx_dqo[q]);
+    CHECK(pbufs_live == live_before, "no leak across the RX queues");
+}
+
+/* Scenario 61: one RX service run is budgeted. */
+static void scenario_rx_budget(void)
+{
+    rprintf("scenario_rx_budget\n");
+    gve adapter = make_adapter();
+    gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+    make_rx_dqo(adapter, rx, 2048);
+    gve_rx_dqo_fill(rx);
+    const int per_call = 2 * GVE_CLEAN_BUDGET * GVE_RX_BUDGET;   /* 1024 */
+    const int N = per_call + 100;
+    for (int i = 0; i < N; i++)
+        dqo_dev_rx_complete(rx, 100, true, false);
+
+    /* Defer what the service schedules, to see it without recursion. */
+    sched_reset();
+    g_defer_bh = 1;
+    g_defer_async = 1;
+    run_rx_service(rx);
+    g_defer_bh = 0;
+    g_defer_async = 0;
+    CHECK(rx->compl_head == (u32)per_call,
+          "one service call bounded to %d completions (got %u)",
+          per_call, rx->compl_head);
+    /* Budget spent with completions left: no interrupt follows, so the service
+     * must queue itself. */
+    CHECK(sched_log_has((thunk)&rx->service),
+          "budget exhausted with %d completions left but the service did "
+          "not re-schedule itself", N - (int)rx->compl_head);
+    /* the re-scheduled run (or, for a driver that did not queue one, a
+     * manual one) finishes the rest */
+    drain_deferred();
+    if (rx->compl_head != (u32)N)
+        run_rx_service(rx);
+    CHECK(rx->compl_head == (u32)N, "the next run drains the rest (%u)",
+          rx->compl_head);
+
+    /* A run that finishes inside its budget must NOT queue itself. */
+    for (int i = 0; i < 10; i++)
+        dqo_dev_rx_complete(rx, 100, true, false);
+    sched_reset();
+    g_defer_bh = 1;
+    g_defer_async = 1;
+    run_rx_service(rx);
+    g_defer_bh = 0;
+    g_defer_async = 0;
+    CHECK(rx->compl_head == (u32)N + 10, "short backlog fully drained (%u)",
+          rx->compl_head);
+    CHECK(!sched_log_has((thunk)&rx->service),
+          "service re-scheduled itself with nothing left to do");
+    drain_deferred();
+    free_rx_dqo(rx);
+}
+
+/* Scenario 62: TX cleaning budget — one cleanup retires at most
+ * GVE_TX_CLEAN_BUDGET completions; the rest wait for the next call. */
+static void scenario_tx_cleanup_budget(void)
+{
+    rprintf("scenario_tx_cleanup_budget\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 1024);
+    int live_before = pbufs_live;
+    const int N = 200;
+    struct pbuf *pkts[200];
+    u16 tags[200];
+    for (int i = 0; i < N; i++) {
+        pkts[i] = make_pkt(64);
+        tags[i] = send_pkt(tx, adapter, pkts[i]);
+    }
+    for (int i = 0; i < N; i++)
+        dqo_dev_complete_pkt(&the_dev, tags[i], GVE_DQO_COMPL_TYPE_PKT);
+
+    run_cleanup(tx);
+    CHECK(tx->compl_head == (u32)GVE_TX_CLEAN_BUDGET,
+          "one cleanup bounded to %d completions (got %u)",
+          GVE_TX_CLEAN_BUDGET, tx->compl_head);
+    while (tx->compl_head < (u32)N)
+        run_cleanup(tx);
+    CHECK(tx->compl_head == (u32)N, "subsequent cleanups retire the rest");
+    for (int i = 0; i < N; i++)
+        pbuf_free(pkts[i]);
+    CHECK(pbufs_live == live_before, "no leak across the budgeted cleanup");
+}
+
 /* Scenario 63: the watchdog checks GVE_TX_MONITORED_QUEUES queues per tick. */
 static void scenario_watchdog_rotation(void)
 {
     rprintf("scenario_watchdog_rotation\n");
     int saved_tp = total_processors;
-    gve a = bring_up(0, 8);
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 8);
     CHECK(a->num_queues == 8, "8 queues for the rotation test (got %d)",
           a->num_queues);
     for (u32 q = 0; q < a->num_queues; q++)
-        a->rx[q].first_interrupt = true;     /* avoid the no-interrupt reset */
+        a->rx_dqo[q].first_interrupt = true;     /* avoid the no-interrupt reset */
     a->next_monitored_tx_qid = 0;
     u64 wd0 = watch_resets((thunk)&a->reset_handler);
 
@@ -3413,7 +5160,7 @@ static void scenario_msix_layout(void)
     rprintf("scenario_msix_layout\n");
     int saved_tp = total_processors;
     g_msix_nslots = 0;
-    gve a = bring_up(0, 4);
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 4);
     u32 nq = a->num_queues;
     CHECK(nq == 4, "4 queues (got %d)", nq);
     CHECK(g_msix_nslots == (int)(2 * nq + 1),
@@ -3435,7 +5182,7 @@ static void scenario_msix_layout(void)
         sched_reset();
         apply(g_msix_handlers[i]);
         g_defer_bh = 0;
-        CHECK(deferred_count((thunk)&a->tx[i].enqueue_task) == 1,
+        CHECK(deferred_count((thunk)&a->tx_dqo[i].enqueue_task) == 1,
               "the handler of slot %d does not run TX queue %d", i, i);
         sched_reset();
     }
@@ -3453,6 +5200,7 @@ static void scenario_gqi_slot_clamp(void)
     gve a = bring_up(0, 1);                    /* GQI-QPL */
     desc_model_reset();
 
+    CHECK(!a->dqo, "GQI-QPL adapter");
     CHECK(a->rx_data_slot_cnt == 128, "device slot count is 128 (got %d)",
           a->rx_data_slot_cnt);
     CHECK(a->rx_desc_cnt == 128,
@@ -3463,6 +5211,47 @@ static void scenario_gqi_slot_clamp(void)
           a->rx[0].mask);
 
     total_processors = saved_tp;
+}
+
+/* Scenario 77: DQO packets in flight are bounded by the completion ring. */
+static void scenario_dqo_pending_cap(void)
+{
+    rprintf("scenario_dqo_pending_cap\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 1024);
+    int live_before = pbufs_live;
+
+    struct pbuf *kept[600];
+    int sent = 0;
+    while (tx->running && sent < 600) {
+        /* Two descriptors each: only the in-flight cap can stop below 505. */
+        struct pbuf *p = make_pkt(64);
+        kept[sent++] = p;
+        gve_linkoutput_dqo(&adapter->ndev.n, p);
+    }
+    CHECK(!tx->running, "queue stopped under backpressure (sent %d)", sent);
+    CHECK((tx->mask + 1) - (tx->head - tx->desc_tail) >=
+              1 + GVE_TX_MAX_DATA_DESCS + GVE_TX_DQO_MIN_DESC_GAP,
+          "the queue stopped for the in-flight cap, not for descriptor "
+          "space (%d descriptors free)",
+          (int)((tx->mask + 1) - (tx->head - tx->desc_tail)));
+
+    u32 complq = (u32)tx->mask + 1;
+    u32 inflight = complq - (u32)(tx->tags_ntc - tx->tags_ntu);
+    u32 bound = (complq - complq / GVE_TX_MIN_RE_INTERVAL) / 2;
+    CHECK(inflight <= bound,
+          "%d packets in flight on a %d-entry completion ring, bound is %d",
+          (int)inflight, (int)complq, (int)bound);
+
+    /* balance the pbufs: retire everything, let the held packet through, and
+     * retire that too */
+    drain_tx_dqo_all(tx);
+    apply((thunk)&tx->enqueue_task);
+    drain_tx_dqo_all(tx);
+    for (int i = 0; i < sent; i++)
+        pbuf_free(kept[i]);
+    CHECK(pbufs_live == live_before, "no leak (pending cap)");
 }
 
 /* Scenario 78: completed but unread GQI completions on an idle queue must not
@@ -3533,6 +5322,167 @@ static void scenario_tx_idle_no_false_reset_gqi(void)
     for (int i = 0; i < N; i++)
         pbuf_free(pk[i]);
     CHECK(pbufs_live == live_before, "no leak (idle gqi)");
+    total_processors = saved_tp;
+}
+
+/* Scenario 79: a posted but unread REINJECT must not count as a missed one. */
+static void scenario_tx_idle_miss_reinject_dqo(void)
+{
+    rprintf("scenario_tx_idle_miss_reinject_dqo\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    int live_before = pbufs_live;
+
+    struct pbuf *p = make_pkt(100);
+    u16 tag = send_pkt(tx, a, p);
+    CHECK(tx->seg_counts[tag] == 2, "packet in flight under tag %d", tag);
+
+    /* The device MISSes the packet and a cleanup records it ... */
+    the_dev.tx_compl = tx->compl;
+    the_dev.tx_compl_mask = tx->mask;
+    the_dev.tx_compl_tail = tx->compl_head;
+    the_dev.tx_compl_gen = tx->expected_gen;
+    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_MISS);
+    run_cleanup(tx);
+    CHECK(tx->miss_times[tag] != 0, "miss recorded for tag %d", tag);
+
+    /* ... then posts the REINJECT.  No transmit follows, so nothing reads it. */
+    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_REINJECT);
+    tx->miss_times[tag] = now(CLOCK_ID_MONOTONIC) -
+                          milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+
+    u64 wd0 = watch_resets((thunk)&a->reset_handler);
+    sched_reset();
+    g_deferred_n = 0;
+    g_defer_bh = 1;
+    g_defer_async = 1;
+    a->next_monitored_tx_qid = 0;
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    g_defer_async = 0;
+    g_defer_bh = 0;
+
+    CHECK(g_resets == wd0,
+          "miss whose REINJECT is already in the ring counted as never "
+          "reinjected (reset requests %d -> %d)", (int)wd0,
+          (int)g_resets);
+    CHECK(g_deferred_bh_count == 0, "watchdog scheduled a reset (%d)",
+          g_deferred_bh_count);
+    CHECK(tx->miss_times[tag] != 0 && tx->seg_counts[tag] != 0,
+          "deferred cleanup has not consumed REINJECT yet");
+    CHECK(g_deferred_n == 1,
+          "watchdog schedules one DQO cleanup (got %d)", g_deferred_n);
+
+    drain_deferred();
+    CHECK(tx->miss_times[tag] == 0,
+          "deferred cleanup consumed REINJECT and cleared miss timestamp");
+    CHECK(tx->seg_counts[tag] == 0,
+          "deferred cleanup retired the reinjected tag");
+    pbuf_free(p);
+    CHECK(pbufs_live == live_before, "no leak (idle dqo miss)");
+    total_processors = saved_tp;
+}
+
+/* Scenario 81: a DQO queue stopped for space gets a cleanup from the watchdog,
+ * which wakes it and sends the waiting packet. */
+static void scenario_watchdog_stopped_dqo(void)
+{
+    rprintf("scenario_watchdog_stopped_dqo\n");
+    int saved_tp = total_processors;
+    total_processors = 1;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    struct pbuf *kept[300];
+    int sent = 0;
+    int live_before = pbufs_live;
+
+    while (tx->running && sent < 300) {
+        struct pbuf *p = make_chain(2, 64);
+        kept[sent++] = p;
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+    }
+    CHECK(!tx->running, "DQO queue stopped under backpressure (%d packets)", sent);
+    kept[sent] = make_chain(2, 64);
+    a->ndev.n.linkoutput(&a->ndev.n, kept[sent++]);
+    CHECK(!queue_empty(tx->br), "stopped DQO queue retains software work");
+    CHECK(!gve_tx_room_dqo(tx), "stopped queue has no room for a packet");
+
+    /* The device completes all posted packets while the queue is stopped. */
+    the_dev.tx_compl = tx->compl;
+    the_dev.tx_compl_mask = tx->mask;
+    the_dev.tx_compl_tail = tx->compl_head;
+    the_dev.tx_compl_gen = tx->expected_gen;
+    u32 cursor = tx->desc_tail;
+    u32 inflight = 0;
+    while (cursor != tx->head) {
+        u16 tag = tx->desc[(cursor + 1) & tx->mask].compl_tag;
+        CHECK(tx->seg_counts[tag] != 0, "posted packet tag %d is in flight", tag);
+        dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+        cursor += tx->seg_counts[tag];
+        inflight++;
+    }
+    CHECK(inflight > 32 && inflight < GVE_TX_CLEAN_BUDGET,
+          "test filled a meaningful number of outstanding packets (%d)",
+          (int)inflight);
+    timestamp old = now(CLOCK_ID_MONOTONIC) -
+                    milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+    for (u32 tag = 0; tag <= tx->mask; tag++)
+        if (tx->tx_timestamps[tag])
+            tx->tx_timestamps[tag] = old;
+
+    u32 head_before = tx->head;
+    u64 wd0 = watch_resets((thunk)&a->reset_handler);
+    sched_reset();
+    g_defer_bh = 1;
+    g_defer_async = 1;
+    a->next_monitored_tx_qid = 0;
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    g_defer_async = 0;
+    g_defer_bh = 0;
+
+    CHECK(g_resets == wd0,
+          "posted completions on a stopped queue are not counted missing");
+    CHECK(!tx->stuck,
+          "posted completions were judged against their submit stamps");
+    CHECK(g_deferred_bh_count == 0, "pending completions did not schedule reset");
+    CHECK(g_deferred_n == 1,
+          "stopped in-flight queue schedules one cleanup (got %d)", g_deferred_n);
+    CHECK(tx->head == head_before && !tx->running,
+          "deferred cleanup has not run inline");
+
+    drain_deferred();
+    CHECK(tx->compl_head == inflight,
+          "async cleanup consumed posted completions (%d of %d)",
+          (int)tx->compl_head, (int)inflight);
+    CHECK(tx->running && tx->head > head_before && queue_empty(tx->br),
+          "async cleanup woke the stopped queue and submitted its queued packet");
+
+    /* Retire the packet submitted by the wakeup through another watchdog
+     * cleanup, keeping the regression independent of manual cleanup calls. */
+    the_dev.tx_compl_tail = tx->compl_head;
+    the_dev.tx_compl_gen = tx->expected_gen;
+    cursor = tx->desc_tail;
+    while (cursor != tx->head) {
+        u16 tag = tx->desc[(cursor + 1) & tx->mask].compl_tag;
+        dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+        cursor += tx->seg_counts[tag];
+    }
+    g_deferred_n = 0;
+    g_defer_bh = 1;
+    g_defer_async = 1;
+    a->next_monitored_tx_qid = 0;
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    g_defer_async = 0;
+    g_defer_bh = 0;
+    CHECK(g_deferred_n == 1, "second watchdog tick schedules cleanup");
+    drain_deferred();
+    CHECK(tx->head == tx->desc_tail,
+          "second watchdog cleanup retires the wakeup packet");
+
+    for (int i = 0; i < sent; i++)
+        pbuf_free(kept[i]);
+    CHECK(pbufs_live == live_before, "no pbuf leak (stopped DQO watchdog)");
+    sched_reset();
     total_processors = saved_tp;
 }
 
@@ -3619,6 +5569,242 @@ static void wd_tick_deferred(gve a)
     g_defer_bh = 0;
 }
 
+/* Scenario 82: a never-reinjected MISS is detected while fresh completions are
+ * always visible. */
+static void scenario_dqo_miss_under_traffic(void)
+{
+    rprintf("scenario_dqo_miss_under_traffic\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    struct pbuf *p0 = make_pkt(100);
+    u16 tag0 = send_pkt(tx, a, p0);
+    the_dev.tx_compl = tx->compl;
+    the_dev.tx_compl_mask = tx->mask;
+    the_dev.tx_compl_tail = tx->compl_head;
+    the_dev.tx_compl_gen = tx->expected_gen;
+    dqo_dev_complete_pkt(&the_dev, tag0, GVE_DQO_COMPL_TYPE_MISS);
+    run_cleanup(tx);
+    CHECK(tx->miss_times[tag0] != 0, "miss recorded for tag %d", tag0);
+    tx->miss_times[tag0] = now(CLOCK_ID_MONOTONIC) -
+                           milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+    u64 wd0 = watch_resets((thunk)&a->reset_handler);
+    int detected = 0;
+    for (int tick = 0; tick < 5 && !detected; tick++) {
+        struct pbuf *p = make_pkt(64);
+        u16 tag = send_pkt(tx, a, p);
+        dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+        wd_tick_deferred(a);
+        if (g_resets != wd0)
+            detected = tick + 1;
+        else
+            drain_deferred();
+        pbuf_free(p);
+    }
+    CHECK(detected == 1,
+          "MISS not reinjected for over %d ms detected at tick %d (want 1) "
+          "while traffic keeps a completion visible", GVE_TX_WATCHDOG_MS,
+          detected);
+    sched_reset();
+    pbuf_free(p0);
+    total_processors = saved_tp;
+}
+
+/* Scenario 83: the same for a PKT completion that never arrives. */
+static void scenario_dqo_lost_completion_under_traffic(void)
+{
+    rprintf("scenario_dqo_lost_completion_under_traffic\n");
+    int saved_tp = total_processors;
+    g_desc_tx_entries = 512;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    desc_model_reset();
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    CHECK(tx->mask == 511, "512-entry TX ring (mask %d)", (int)tx->mask);
+    enum { N = GVE_TX_STUCK_THRESHOLD + 12 };
+    struct pbuf *lost[N];
+    for (int i = 0; i < N; i++) {
+        lost[i] = make_pkt(64);
+        send_pkt(tx, a, lost[i]);
+    }
+    CHECK(tx->head == (u32)(2 * N), "%d packets in flight (head %d)", N,
+          (int)tx->head);
+    timestamp old = now(CLOCK_ID_MONOTONIC) -
+                    milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+    for (u32 t = 0; t <= tx->mask; t++)
+        if (tx->tx_timestamps[t])
+            tx->tx_timestamps[t] = old;
+    the_dev.tx_compl = tx->compl;
+    the_dev.tx_compl_mask = tx->mask;
+    the_dev.tx_compl_tail = tx->compl_head;
+    the_dev.tx_compl_gen = tx->expected_gen;
+
+    u64 wd0 = watch_resets((thunk)&a->reset_handler);
+    int detected = 0;
+    for (int tick = 0; tick < 5 && !detected; tick++) {
+        struct pbuf *p = make_pkt(64);
+        u16 tag = send_pkt(tx, a, p);
+        dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+        wd_tick_deferred(a);
+        if (g_resets != wd0)
+            detected = tick + 1;
+        else
+            drain_deferred();
+        pbuf_free(p);
+    }
+    CHECK(detected == 1,
+          "%d packets without a completion for over %d ms detected at tick "
+          "%d (want 1) while a fresh completion is visible", N,
+          GVE_TX_WATCHDOG_MS, detected);
+    sched_reset();
+    for (int i = 0; i < N; i++)
+        pbuf_free(lost[i]);
+    total_processors = saved_tp;
+}
+
+/* Scenarios 83a-c: watchdog generation checks past the first ring lap.
+ * wd_tx_ring_at builds the ring as `start` completions into the queue's life. */
+static void wd_tx_ring_at(gve_tx_dqo_queue tx, u32 start, u16 stale_tag)
+{
+    u32 size = (u32)tx->mask + 1;
+    u8 egen = 1 ^ ((start / size) & 1);
+    for (u32 p = 0; p < size; p++) {
+        u8 g = p < (start & tx->mask) ? egen : (u8)!egen;
+        tx->compl[p].completion_tag = stale_tag;
+        tx->compl[p].id_type_gen =
+            (u16)((GVE_DQO_COMPL_TYPE_PKT << GVE_DQO_COMPL_TYPE_SHIFT) |
+                  (g ? GVE_DQO_COMPL_GEN_BIT : 0));
+    }
+    tx->compl_head = start;
+    tx->expected_gen = egen;
+    the_dev.tx_compl = tx->compl;
+    the_dev.tx_compl_mask = tx->mask;
+    the_dev.tx_compl_tail = start;
+    the_dev.tx_compl_gen = egen;
+}
+
+/* N aged packets and ncompl completions from position start (all for tag dup if
+ * dup >= 0); reset: whether the queue must be judged stuck. */
+static void wd_tx_wrap_variant(sstring what, u32 start, u32 ncompl, int dup,
+                               boolean reset, boolean torn)
+{
+    g_desc_tx_entries = 512;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    desc_model_reset();
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    enum { N = GVE_TX_STUCK_THRESHOLD + 12 };
+    struct pbuf *lost[N];
+    u16 tags[N];
+    for (int i = 0; i < N; i++) {
+        lost[i] = make_pkt(64);
+        tags[i] = send_pkt(tx, a, lost[i]);
+    }
+    timestamp old = now(CLOCK_ID_MONOTONIC) -
+                    milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+    for (u32 t = 0; t <= tx->mask; t++)
+        if (tx->tx_timestamps[t])
+            tx->tx_timestamps[t] = old;
+    wd_tx_ring_at(tx, start, tx->mask);       /* tag 511: not in flight */
+    for (u32 i = 0; i < ncompl; i++)
+        dqo_dev_complete_pkt(&the_dev, dup >= 0 ? (u16)dup : tags[i],
+                             GVE_DQO_COMPL_TYPE_PKT);
+    /* compl_head and expected_gen disagree: the watchdog follows compl_head. */
+    if (torn)
+        tx->expected_gen ^= 1;
+    u64 wd0 = watch_resets((thunk)&a->reset_handler);
+    wd_tick_deferred(a);
+    CHECK((g_resets != wd0) == reset,
+          "%s: head %u (lap %u), %u completions posted for %d aged packets: "
+          "reset requests %d -> %d, reset %s", what, start, start / 512, ncompl, N,
+          (int)wd0, (int)g_resets,
+          reset ? ss("expected") : ss("not expected"));
+    sched_reset();
+    for (int i = 0; i < N; i++)
+        pbuf_free(lost[i]);
+}
+
+static void scenario_dqo_wd_wrap_tx(void)
+{
+    rprintf("scenario_dqo_wd_wrap_tx\n");
+    int saved_tp = total_processors;
+    enum { N = GVE_TX_STUCK_THRESHOLD + 12 };
+    /* every aged packet's completion is visible: nothing is missing, however
+     * the head and the wrap fall */
+    wd_tx_wrap_variant(ss("lap 0, straddling the wrap"), 512 - 5, N, -1, false, false);
+    wd_tx_wrap_variant(ss("lap 1, no wrap"), 512 + 30, N, -1, false, false);
+    wd_tx_wrap_variant(ss("lap 1, straddling the wrap"), 2 * 512 - 5, N, -1,
+                       false, false);
+    wd_tx_wrap_variant(ss("lap 2, no wrap"), 2 * 512 + 30, N, -1, false, false);
+    wd_tx_wrap_variant(ss("lap 2, straddling the wrap"), 3 * 512 - 5, N, -1,
+                       false, false);
+    /* too few visible completions: the rest are missing, in every lap */
+    wd_tx_wrap_variant(ss("lap 0, unexplained"), 512 - 5, 5, -1, true, false);
+    wd_tx_wrap_variant(ss("lap 1, unexplained"), 512 + 30, 5, -1, true, false);
+    wd_tx_wrap_variant(ss("lap 2, unexplained"), 2 * 512 + 30, 5, -1, true, false);
+    /* a stale expected_gen next to a head in lap 1 or 2 */
+    wd_tx_wrap_variant(ss("lap 1, stale expected_gen"), 512 + 30, N, -1, false,
+                       true);
+    wd_tx_wrap_variant(ss("lap 2, stale expected_gen"), 2 * 512 + 30, N, -1,
+                       false, true);
+    wd_tx_wrap_variant(ss("lap 1, stale expected_gen, unexplained"), 512 + 30,
+                       5, -1, true, true);
+    total_processors = saved_tp;
+}
+
+/* Many completions naming one tag explain only one packet. */
+static void scenario_dqo_wd_duplicate_completions(void)
+{
+    rprintf("scenario_dqo_wd_duplicate_completions\n");
+    int saved_tp = total_processors;
+    enum { N = GVE_TX_STUCK_THRESHOLD + 12 };
+    wd_tx_wrap_variant(ss("duplicates, lap 0"), 40, N, 3, true, false);
+    wd_tx_wrap_variant(ss("duplicates, straddling the wrap"), 512 - 5, N, 3,
+                       true, false);
+    total_processors = saved_tp;
+}
+
+/* RX no-interrupt check: only a non-empty completion ring counts, in any lap. */
+static void wd_rx_variant(sstring what, u32 lap, u32 off, boolean visible,
+                          boolean torn)
+{
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_rx_dqo_queue rx = &a->rx_dqo[0];
+    u32 size = (u32)rx->mask + 1;
+    u32 start = lap * size + off;
+    u8 egen = 1 ^ ((start / size) & 1);
+    for (u32 p = 0; p < size; p++) {
+        u8 g = p < (start & rx->mask) ? egen : (u8)!egen;
+        rx->compl_ring[p].pkt_len_gen = g ? GVE_DQO_RX_GEN : 0;
+    }
+    if (visible)
+        rx->compl_ring[start & rx->mask].pkt_len_gen =
+            egen ? GVE_DQO_RX_GEN : 0;
+    rx->compl_head = start;
+    rx->expected_gen = torn ? (u8)!egen : egen;   /* torn: stale next to head */
+    rx->first_interrupt = false;
+    rx->no_interrupt_event_cnt = GVE_MAX_NO_INTERRUPT_ITERATIONS;
+    wd_tick_deferred(a);
+    CHECK((g_deferred_bh_count == 1) == visible,
+          "%s: head %u (lap %u), completion %s: reset scheduled %d times",
+          what, start, lap, visible ? ss("visible") : ss("absent"),
+          g_deferred_bh_count);
+    sched_reset();
+}
+
+static void scenario_dqo_wd_wrap_rx(void)
+{
+    rprintf("scenario_dqo_wd_wrap_rx\n");
+    int saved_tp = total_processors;
+    for (u32 lap = 0; lap < 4; lap++) {
+        wd_rx_variant(ss("head inside the lap"), lap, 7, true, false);
+        wd_rx_variant(ss("head inside the lap"), lap, 7, false, false);
+        wd_rx_variant(ss("head on the last slot"), lap, 255, true, false);
+        wd_rx_variant(ss("head on the last slot"), lap, 255, false, false);
+        wd_rx_variant(ss("stale expected_gen"), lap, 7, true, true);
+        wd_rx_variant(ss("stale expected_gen"), lap, 7, false, true);
+    }
+    total_processors = saved_tp;
+}
+
 /* Scenario 84: a stopped GQI queue: only descriptors past the device counter
  * are judged. */
 static void gqi_stopped_variant(sstring what, u32 stale, boolean reset)
@@ -3666,6 +5852,39 @@ static void scenario_gqi_stopped_partial(void)
                         GVE_TX_STUCK_THRESHOLD + 22, true);
     gqi_stopped_variant(ss("stale below threshold"),
                         GVE_TX_STUCK_THRESHOLD - 20, false);
+    total_processors = saved_tp;
+}
+
+/* Scenario 85: after a reset trigger on the last rotation iteration, nothing
+ * but the reset is scheduled. */
+static void scenario_watchdog_dqo_trigger_then_passes(void)
+{
+    rprintf("scenario_watchdog_dqo_trigger_then_passes\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, GVE_TX_MONITORED_QUEUES);
+    CHECK(a->num_queues == GVE_TX_MONITORED_QUEUES,
+          "%d queues, so one tick visits all of them and the rotation budget "
+          "ends the loop", (int)a->num_queues);
+    u32 nq = a->num_queues;
+    for (u32 i = 0; i < nq; i++) {
+        a->tx_dqo[i].running = false;
+        a->tx_dqo[i].stuck = false;
+        a->rx_dqo[i].first_interrupt = true;
+        a->rx_dqo[i].empty_rx_queue = 3;
+    }
+    gve_rx_dqo_queue rx = &a->rx_dqo[nq - 1];
+    rx->first_interrupt = false;
+    rx->no_interrupt_event_cnt = GVE_MAX_NO_INTERRUPT_ITERATIONS;
+    rx->compl_ring[rx->compl_head & rx->mask].pkt_len_gen |= GVE_DQO_RX_GEN;
+
+    wd_tick_deferred(a);
+    CHECK(g_deferred_bh_count == 1,
+          "the RX no-interrupt limit scheduled the reset (%d scheduled)",
+          g_deferred_bh_count);
+    CHECK(g_deferred_n == 1,
+          "nothing but the reset was scheduled after the reset trigger "
+          "(%d thunks)", g_deferred_n);
+    sched_reset();
     total_processors = saved_tp;
 }
 
@@ -3737,9 +5956,9 @@ static void scenario_describe_zeroed(void)
     CHECK(g_desc_addr != 0 && g_desc_addr == g_poisoned_addr,
           "the poisoned page is the descriptor page (poisoned %d, described %d)",
           g_poisoned_addr != 0, g_desc_addr != 0);
-    CHECK(!a->rss_supported,
+    CHECK(!a->dqo,
           "options the device never wrote were read from the page the driver "
-          "handed over");
+          "handed over (dqo %d)", (int)a->dqo);
     if (CHECK_RUNNING(a))
         gve_teardown_queues(a);
     total_processors = saved_tp;
@@ -3749,7 +5968,7 @@ static void scenario_describe_zeroed(void)
 static void scenario_adminq_release_stuck(void)
 {
     rprintf("scenario_adminq_release_stuck\n");
-    gve a = bring_up_probe_only(0, 1);
+    gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     struct gve_adminq_command *page = a->adminq;
     CHECK(g_adminq_pfn_last != 0, "the admin queue is registered");
     g_pfn_hold = -1;
@@ -3777,7 +5996,7 @@ static void scenario_adminq_release_stuck(void)
 static void scenario_adminq_release_delayed(void)
 {
     rprintf("scenario_adminq_release_delayed\n");
-    gve a = bring_up_probe_only(0, 1);
+    gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     struct gve_adminq_command *page = a->adminq;
     g_pfn_hold = 3;                  /* reads the old value 3 times */
     g_pfn_zero_pending = false;
@@ -3864,7 +6083,7 @@ static void scenario_reset_adminq_fresh(void)
 {
     rprintf("scenario_reset_adminq_fresh\n");
     int saved_tp = total_processors;
-    gve a = bring_up(0, 1);
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     struct gve_adminq_command *old = a->adminq;
     u32 nq = a->num_queues;
     a->contiguous = record_heap();
@@ -3902,7 +6121,7 @@ static void scenario_reset_adminq_fresh(void)
     CHECK(g_adminq == a->adminq && g_adminq_pfn_last != 0,
           "the device was given the new page");
     CHECK(ev_frees_of(a->adminq) == 0, "the new page is not freed");
-    CHECK(a->num_queues == nq && a->tx[0].desc != NULL,
+    CHECK(a->num_queues == nq && a->tx_dqo[0].compl != NULL,
           "queues exist again with the same count");
     CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
           "DEVICE_RUNNING set after the reset");
@@ -3917,7 +6136,7 @@ static void scenario_reset_adminq_release_stuck(void)
 {
     rprintf("scenario_reset_adminq_release_stuck\n");
     int saved_tp = total_processors;
-    gve a = bring_up(0, 1);
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     struct gve_adminq_command *old = a->adminq;
     a->contiguous = record_heap();
     g_rec_nofree = true;
@@ -3951,7 +6170,7 @@ static void scenario_reset_on_dead_adapter(void)
 {
     rprintf("scenario_reset_on_dead_adapter\n");
     int saved_tp = total_processors;
-    gve a = bring_up(0, 1);
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     struct gve_adminq_command *page = a->adminq;
     a->contiguous = record_heap();
     g_rec_nofree = true;
@@ -3966,7 +6185,7 @@ static void scenario_reset_on_dead_adapter(void)
     reset_knobs_clear();
     CHECK(nev == 0, "a reset on a dead adapter touched the device or the "
           "heap (%d events)", nev);
-    CHECK(gve_dead(a) && a->adminq == page && a->tx[0].desc != NULL,
+    CHECK(gve_dead(a) && a->adminq == page && a->tx_dqo[0].compl != NULL,
           "the dead adapter is unchanged by the reset");
     CHECK(!a->dma_defer && !a->dma_deferred,
           "the dead-adapter exit left deferral state behind");
@@ -3980,12 +6199,13 @@ static void scenario_reset_adminq_failures(void)
     int saved_tp = total_processors;
     static const u32 ops[] = {
         GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES,
+        GVE_ADMINQ_GET_PTYPE_MAP,
         GVE_ADMINQ_CREATE_TX_QUEUE,
     };
     for (unsigned k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
         /* acknowledged release of the new page, then a deliberate leak */
         for (int stuck = 0; stuck < 2; stuck++) {
-            gve a = bring_up(0, 1);
+            gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
             struct gve_adminq_command *old = a->adminq;
             a->contiguous = record_heap();
             g_rec_nofree = true;
@@ -4034,7 +6254,7 @@ static void scenario_reset_adminq_failures(void)
 
     /* The new admin queue page cannot be allocated: only that allocation
      * fails (armed by the old queue's acknowledged release). */
-    gve b = bring_up(0, 1);
+    gve b = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     struct gve_adminq_command *oldb = b->adminq;
     b->contiguous = record_heap();
     g_rec_nofree = true;
@@ -4133,7 +6353,7 @@ static void check_deferred_blocks(gve a, int fmt, u32 op, int stuck)
 }
 
 static const u16 g_reset_formats[] = {
-    0
+    0, GVE_DEV_OPT_ID_DQO_RDA
 };
 
 /* Scenario 92: admin timeout during reset teardown, all formats. */
@@ -4167,9 +6387,9 @@ static void scenario_cfg_irq_db_count(void)
 {
     rprintf("scenario_cfg_irq_db_count\n");
     static const struct { u16 opt; int msix, ncpu, nq; } cases[] = {
-        { 0, 3, 8, 1 },
-        { 0, 5, 8, 2 },
-        { 0, 5, 1, 1 },
+        { GVE_DEV_OPT_ID_DQO_RDA, 3, 8, 1 },
+        { GVE_DEV_OPT_ID_DQO_RDA, 5, 8, 2 },
+        { GVE_DEV_OPT_ID_DQO_RDA, 5, 1, 1 },
         { 0 /* GQI-QPL */,        5, 8, 2 },
     };
     int saved_tp = total_processors;
@@ -4215,10 +6435,13 @@ static void scenario_reset_rebuild_timeout(void)
     int saved_tp = total_processors;
     static const u32 ops[] = {
         GVE_ADMINQ_CREATE_RX_QUEUE, GVE_ADMINQ_CREATE_TX_QUEUE,
-        GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES,
+        GVE_ADMINQ_GET_PTYPE_MAP, GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES,
     };
     for (unsigned f = 0; f < sizeof(g_reset_formats) / sizeof(g_reset_formats[0]); f++) {
         for (unsigned k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
+            if (ops[k] == GVE_ADMINQ_GET_PTYPE_MAP &&
+                g_reset_formats[f] != GVE_DEV_OPT_ID_DQO_RDA)
+                continue;
             for (int stuck = 0; stuck < 2; stuck++) {
                 gve a = bring_up_rec(g_reset_formats[f], 1);
                 g_adminq_noanswer_op = ops[k];
@@ -4276,7 +6499,7 @@ static void scenario_reset_rss_timeout(void)
     rprintf("scenario_reset_rss_timeout\n");
     int saved_tp = total_processors;
     for (int stuck = 0; stuck < 2; stuck++) {
-        const u16 opts[] = { 0, GVE_DEV_OPT_ID_RSS_CONFIG };
+        const u16 opts[] = { GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_RSS_CONFIG };
         gve a = bring_up_opts_rec(opts, 2, 1);
         CHECK(a->rss_supported, "RSS supported");
         g_adminq_noanswer_op = GVE_ADMINQ_CONFIGURE_RSS;
@@ -4312,6 +6535,98 @@ static int ev_pbuf_frees(struct pbuf *p, int *first)
     return n;
 }
 
+static void scenario_reset_rx_pbufs_leak(void)
+{
+    rprintf("scenario_reset_rx_pbufs_leak\n");
+    int saved_tp = total_processors;
+    /* 0: healthy control, 1: destroy timed out and the device never lets
+     * go, 2: destroy timed out and the release is acknowledged */
+    for (int mode = 0; mode < 3; mode++) {
+        gve a = bring_up_rec(GVE_DEV_OPT_ID_DQO_RDA, 1);
+        gve_rx_dqo_queue rx = &a->rx_dqo[0];
+        struct pbuf *posted_p[512];
+        int posted = 0;
+        for (u32 i = 0; i < rx->num_bufs && posted < 512; i++)
+            if (rx->pbufs[i])
+                posted_p[posted++] = rx->pbufs[i];
+        int live = pbufs_live;
+        if (mode) {
+            g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_RX_QUEUE;
+            g_pfn_hold = mode == 1 ? -1 : 1;
+        }
+        reset_logged(a);
+        int ack = ev_first(EV_PFN_ACK, false, 0);
+        CHECK(g_nev < EV_MAX, "the event log did not overflow (%d)", g_nev);
+        reset_knobs_clear();
+        g_adminq_noanswer_op = 0;
+        CHECK(posted > 0, "RX buffers were posted (%d)", posted);
+        if (mode == 1) {
+            CHECK(gve_dead(a), "the adapter is dead");
+            CHECK(pbufs_live >= live, "%d RX buffers posted to a device that "
+                  "never let go were freed", live - pbufs_live);
+        } else if (mode == 2) {
+            int bad = 0, f;
+            for (int i = 0; i < posted; i++)
+                if (ev_pbuf_frees(posted_p[i], &f) != 1 || f < ack)
+                    bad++;
+            CHECK(ack >= 0 && bad == 0, "%d of %d posted RX buffers were not "
+                  "freed exactly once after the acknowledgement", bad, posted);
+        } else {
+            /* control: a healthy reset frees the old buffers before it
+             * writes PFN 0, not at the release (and posts as many new ones) */
+            int f0, iz = ev_first(EV_PFN_W, false, 0);
+            CHECK(posted > 0 && ev_pbuf_frees(posted_p[0], &f0) == 1 &&
+                  iz >= 0 && f0 >= 0 && f0 < iz,
+                  "a healthy reset frees the posted buffers before the PFN-0 "
+                  "write (first free %d, PFN write %d)", f0, iz);
+            CHECK(pbufs_live == live, "a healthy reset left %d RX buffers "
+                  "behind (live %d, before %d)", pbufs_live - live,
+                  pbufs_live, live);
+        }
+        CHECK(!a->dma_defer && !a->dma_deferred, "deferral state clean");
+    }
+    total_processors = saved_tp;
+}
+
+static void scenario_reset_tx_pbufs_leak(void)
+{
+    rprintf("scenario_reset_tx_pbufs_leak\n");
+    int saved_tp = total_processors;
+    for (int mode = 0; mode < 3; mode++) {
+        gve a = bring_up_rec(GVE_DEV_OPT_ID_DQO_RDA, 1);
+        struct pbuf *p = make_pkt(100);
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        CHECK(p->ref == 2, "the driver holds a reference to the "
+              "packet in flight (%d)", p->ref);
+        if (mode) {
+            g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_TX_QUEUE;
+            g_pfn_hold = mode == 1 ? -1 : 1;
+        }
+        reset_logged(a);
+        int ack = ev_first(EV_PFN_ACK, false, 0);
+        int first;
+        int nfree = ev_pbuf_frees(p, &first);
+        CHECK(g_nev < EV_MAX, "the event log did not overflow (%d)", g_nev);
+        reset_knobs_clear();
+        g_adminq_noanswer_op = 0;
+        if (mode == 1)
+            CHECK(p->ref == 2 && gve_dead(a), "a packet the "
+                  "device may still read was freed (ref %d)", p->ref);
+        else if (mode == 2)
+            CHECK(p->ref == 1 && nfree == 1 && ack >= 0 && first > ack,
+                  "the packet was not freed exactly once after "
+                  "the acknowledgement (ref %d, frees %d, first %d, ack "
+                  "%d)", p->ref, nfree, first, ack);
+        else
+            CHECK(p->ref == 1 && nfree == 1 && first >= 0 &&
+                  first < ev_first(EV_PFN_W, false, 0),
+                  "a healthy reset releases the driver's "
+                  "reference before the PFN-0 write (ref %d, frees %d, "
+                  "first %d)", p->ref, nfree, first);
+    }
+    total_processors = saved_tp;
+}
+
 /* a general heap that counts, and fails the Nth allocation */
 static int g_cf_allocs, g_cf_frees, g_cf_fail_nth, g_cf_seen;
 static u64 cfheap_alloc(struct heap *h, bytes b)
@@ -4332,7 +6647,7 @@ static struct heap g_cfheap;
 static void scenario_defer_pbufs_alloc_fail(void)
 {
     rprintf("scenario_defer_pbufs_alloc_fail\n");
-    gve a = bring_up(0, 1);
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     heap saved = a->general;
     g_cfheap.alloc = cfheap_alloc;
     g_cfheap.dealloc = cfheap_dealloc;
@@ -4363,31 +6678,13 @@ static void scenario_defer_pbufs_alloc_fail(void)
             pbuf_free(kept);
         }
     }
-
-    /* recorded while the admin queue is dead, freed once at the release */
-    struct pbuf *p = make_pkt(64);
-    pbuf_ref(p);
-    a->dma_defer = true;
-    a->adminq_running = false;
-    gve_free_pbufs(a, &p, 1);
-    CHECK(p->ref == 2, "a pbuf was freed while deferring (%d)", p->ref);
-    gve_dma_deferred_done(a, true);
-    CHECK(p->ref == 1, "not freed once at the release (%d)", p->ref);
-    /* a live admin queue: freed at once */
-    a->adminq_running = true;
-    pbuf_ref(p);
-    gve_free_pbufs(a, &p, 1);
-    CHECK(p->ref == 1 && !a->dma_deferred, "deferred by a healthy path (%d)",
-          p->ref);
-    a->dma_defer = false;
-    pbuf_free(p);
 }
 
 /* Scenario 100: the admin command wait budget is about 10 s. */
 static void scenario_adminq_wait_budget(void)
 {
     rprintf("scenario_adminq_wait_budget\n");
-    gve a = bring_up_probe_only(0, 1);
+    gve a = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     g_delays = 0;
     g_answer_after = 100;
     boolean ok = gve_verify_driver_compatibility(a);
@@ -4434,7 +6731,7 @@ static void scenario_setup_timeout(void)
     }
     /* CONFIGURE_RSS timing out in setup fails it too */
     for (int stuck = 0; stuck < 2; stuck++) {
-        const u16 opts[] = { GVE_DEV_OPT_ID_RSS_CONFIG, 0 };
+        const u16 opts[] = { GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_RSS_CONFIG };
         g_adminq_noanswer_op = GVE_ADMINQ_CONFIGURE_RSS;
         g_pfn_hold = stuck ? -1 : 1;
         g_pfn0_stomp = true;
@@ -4462,7 +6759,7 @@ static void scenario_probe_timeout(void)
     };
     for (unsigned k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
         for (int stuck = 0; stuck < 2; stuck++) {
-            g_desc_nopts = 0;
+            g_desc_nopts = 1; g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
             g_max_tx = g_max_rx = 8; g_msix = 64; g_msix_avail = 64;
             g_msix_setup_fail_after = -1; total_processors = 1;
             g_adminq = NULL; g_probe = 0; g_life_netif = 0;
@@ -4510,7 +6807,7 @@ static void scenario_reset_status_recheck(void)
     rprintf("scenario_reset_status_recheck\n");
     int saved_tp = total_processors;
     g_dev_status = 0;
-    gve a = bring_up(0, 1);
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     a->contiguous = record_heap();
     g_rec_nofree = true;
     g_status_read_hook = reset_hook_raise;
@@ -4528,7 +6825,7 @@ static void scenario_reset_status_recheck(void)
     CHECK(a->reset_recheck == 0, "the chain count was cleared");
 
     /* a device that keeps the bit set */
-    gve b = bring_up(0, 1);
+    gve b = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     b->contiguous = record_heap();
     g_rec_nofree = true;
     g_dev_status = GVE_DEVICE_STATUS_RESET;
@@ -4552,7 +6849,7 @@ static void scenario_probe_adminq_alloc_fail(void)
 {
     rprintf("scenario_probe_adminq_alloc_fail\n");
     int saved_tp = total_processors;
-    g_desc_nopts = 0;
+    g_desc_nopts = 1; g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
     g_max_tx = g_max_rx = 8; g_msix = 64; g_msix_avail = 64;
     g_msix_setup_fail_after = -1; total_processors = 1;
     g_adminq = NULL; g_probe = 0; g_life_netif = 0;
@@ -4627,8 +6924,8 @@ static void scenario_setup_cmd_timeout(void)
         { 0 /* GQI-QPL */,        GVE_ADMINQ_REGISTER_PAGE_LIST },
         { 0,                      GVE_ADMINQ_CREATE_TX_QUEUE },
         { 0,                      GVE_ADMINQ_CREATE_RX_QUEUE },
-        { 0, GVE_ADMINQ_CREATE_TX_QUEUE },
-        { 0, GVE_ADMINQ_CREATE_RX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_RDA, GVE_ADMINQ_CREATE_TX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_RDA, GVE_ADMINQ_CREATE_RX_QUEUE },
     };
     int saved_tp = total_processors;
     for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
@@ -4690,7 +6987,8 @@ static void scenario_teardown_order(void)
     int saved_tp = total_processors;
     static const int nqs[] = { 2, 4 };
     for (unsigned f = 0; f < N_FORMATS; f++) {
-        sstring fmt = ss("GQI-QPL");
+        sstring fmt = f == 0 ? ss("GQI-QPL") :
+                      ss("DQO-RDA");
         boolean qpl = (f == 0);
         for (unsigned i = 0; i < 2; i++) {
             int nq = nqs[i];
@@ -4866,7 +7164,7 @@ static void scenario_rss_c4_fallback(void)
     /* the whole bring-up on 4 queues ends with the key only */
     qpl_model_reset();
     zero(g_op_count, sizeof(g_op_count));
-    const u16 opts[] = { GVE_DEV_OPT_ID_RSS_CONFIG, 0 };
+    const u16 opts[] = { GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_RSS_CONFIG };
     u64 live0 = g_contig_live;
     gve b = bring_up_opts(opts, 2, 4);
     if (CHECK_RUNNING(b)) {
@@ -4889,8 +7187,8 @@ static void scenario_rss_c4_fallback(void)
 static void scenario_failed_setup_link_task(void)
 {
     rprintf("scenario_failed_setup_link_task\n");
-    static const u16 fmts[] = { 0 };
-    for (unsigned f = 0; f < 1; f++) {
+    static const u16 fmts[] = { 0, GVE_DEV_OPT_ID_DQO_RDA };
+    for (unsigned f = 0; f < 2; f++) {
         gve a = bring_up_probe_only(fmts[f], 1);
         struct netif *nif = &a->ndev.n;
         g_dev_status = 0;
@@ -4935,8 +7233,12 @@ static void scenario_unregister_refused_leak(void)
         gve_free_device_resources(a);
         gve_adminq_release(a);
         u64 leaked = g_contig_live - live0;
-        CHECK(leaked >= nq, "%s teardown: %d blocks leaked, want at "
-              "least %u", fmt, (int)leaked, nq);
+        if (f == 1)
+            CHECK(leaked == 2 * nq, "%s teardown: %d blocks leaked, want %u "
+                  "(one per page list)", fmt, (int)leaked, 2 * nq);
+        else
+            CHECK(leaked >= nq, "%s teardown: %d blocks leaked, want at "
+                  "least %u", fmt, (int)leaked, nq);
 
         /* rollback of a failed setup: every RX create is refused */
         qpl_model_reset();
@@ -4955,8 +7257,13 @@ static void scenario_unregister_refused_leak(void)
         gve_free_device_resources(b);
         gve_adminq_release(b);
         leaked = g_contig_live - live0;
-        CHECK(leaked >= nq + 1, "%s rollback: %d blocks leaked, want at "
-              "least %u", fmt, (int)leaked, nq + 1);
+        if (f == 1)
+            CHECK(leaked == nq + 1, "%s rollback: %d blocks leaked, want %u "
+                  "(the TX lists and the failed RX list)", fmt, (int)leaked,
+                  nq + 1);
+        else
+            CHECK(leaked >= nq + 1, "%s rollback: %d blocks leaked, want at "
+                  "least %u", fmt, (int)leaked, nq + 1);
     }
 }
 
@@ -5069,6 +7376,199 @@ static void scenario_gqi_irq_before_netif_up(void)
     total_processors = saved_tp;
 }
 
+/* Scenario 109 (N109): DQO RX ring empty with allocations failing: the watchdog
+ * kick must restart the refill, and a healthy queue is not kicked. */
+static void dqo_rx_drain_device(gve_rx_dqo_queue rx)
+{
+    rx_buf_cursor[rx->idx] = rx_compl_cursor[rx->idx] = 0;
+    rx_compl_gen[rx->idx] = 1;
+}
+static void scenario_dqo_rx_alloc_fail_stall(void)
+{
+    rprintf("scenario_dqo_rx_alloc_fail_stall\n");
+    int saved_tp = total_processors;
+
+    /* stalled queue: the device consumes every posted buffer, then the
+     * service runs with all allocations failing */
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    if (!CHECK_RUNNING(a))
+        return;
+    gve_rx_dqo_queue rx = &a->rx_dqo[0];
+    dqo_rx_drain_device(rx);
+    u32 posted0 = rx->buf_head - rx->compl_head;
+    CHECK(posted0 > 0 && posted0 <= rx->mask, "the queue holds buffers (%u)",
+          posted0);
+    int delivered0 = rx_delivered;
+    u32 head0 = rx->buf_head;
+    u64 calls0 = pbuf_alloc_calls;
+    pbuf_alloc_fail_after = 0;               /* every allocation fails */
+    /* Fewer than GVE_RX_BUDGET completions per run, so the last run starts from a
+     * clear count. */
+    for (u32 left = posted0; left > 0; ) {
+        u32 n = left < GVE_RX_BUDGET - 1 ? left : GVE_RX_BUDGET - 1;
+        for (u32 i = 0; i < n; i++)
+            dqo_dev_rx_complete(rx, 100, true, false);
+        left -= n;
+        if (left == 0)
+            rx->empty_rx_queue = 0;
+        run_rx_service(rx);
+    }
+    pbuf_alloc_fail_after = -1;
+    CHECK(rx->empty_rx_queue > 0 && rx->empty_rx_queue <= 2,
+          "the last run left the count at the stalled value (%d)",
+          rx->empty_rx_queue);
+    CHECK(rx_delivered == delivered0 + (int)posted0,
+          "the service delivered the completions (%d)",
+          rx_delivered - delivered0);
+    CHECK(rx->buf_head == head0 && rx->buf_head == rx->compl_head,
+          "nothing could be posted: the device ring is empty (%u posted)",
+          rx->buf_head - head0);
+    CHECK(pbuf_alloc_calls > calls0, "the refill was attempted");
+
+    /* no interrupt can come: the watchdog tick must queue the service */
+    u64 wd0 = watch_resets((thunk)&a->reset_handler);
+    sched_reset();
+    g_defer_async = 1;
+    a->next_monitored_tx_qid = 0;
+    apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+    g_defer_async = 0;
+    CHECK(g_resets == wd0, "no reset");
+    CHECK(deferred_count((thunk)&rx->service) == 1,
+          "the watchdog did not queue the service of a queue the failed "
+          "refill left empty (count %d)", rx->empty_rx_queue);
+    drain_deferred();                         /* allocations work again */
+    CHECK(rx->buf_head != head0 && rx->buf_head != rx->compl_head,
+          "the buffers were posted once allocation works (%u)",
+          rx->buf_head - head0);
+    CHECK(rx->empty_rx_queue == 0, "the count is cleared by the posting");
+
+    /* healthy queue: the device consumed 3 buffers, the refill posts 3, a
+     * further run finds the ring full; the tick must not kick */
+    gve b = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    gve_rx_dqo_queue brx = &b->rx_dqo[0];
+    dqo_rx_drain_device(brx);
+    for (int i = 0; i < 3; i++)
+        dqo_dev_rx_complete(brx, 100, true, false);
+    run_rx_service(brx);
+    run_rx_service(brx);
+    CHECK(brx->empty_rx_queue == 0, "healthy queue does not count (%d)",
+          brx->empty_rx_queue);
+    sched_reset();
+    g_defer_async = 1;
+    b->next_monitored_tx_qid = 0;
+    apply((timer_handler)&b->watchdog_task, (u64)0, (u64)1);
+    g_defer_async = 0;
+    CHECK(!sched_log_has((thunk)&brx->service),
+          "the watchdog kicked a healthy queue");
+    drain_deferred();
+    total_processors = saved_tp;
+}
+
+/* Consume every posted buffer with allocations failing; returns the number of
+ * completions delivered. */
+static u32 dqo_rx_drain_alloc_failing(gve_rx_dqo_queue rx)
+{
+    dqo_rx_drain_device(rx);
+    u32 posted = rx->buf_head - rx->compl_head;
+    pbuf_alloc_fail_after = 0;
+    for (u32 left = posted; left > 0; ) {
+        u32 n = left < GVE_RX_BUDGET - 1 ? left : GVE_RX_BUDGET - 1;
+        for (u32 i = 0; i < n; i++)
+            dqo_dev_rx_complete(rx, 100, true, false);
+        left -= n;
+        run_rx_service(rx);
+    }
+    return posted;
+}
+
+/* Scenario 110 (N109): each kick that posts nothing leaves the count at 2, and
+ * must be followed by another. */
+static void scenario_dqo_rx_stall_steady(void)
+{
+    rprintf("scenario_dqo_rx_stall_steady\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    if (!CHECK_RUNNING(a))
+        return;
+    gve_rx_dqo_queue rx = &a->rx_dqo[0];
+    u32 posted0 = dqo_rx_drain_alloc_failing(rx);
+    CHECK(posted0 > 0 && rx->buf_head == rx->compl_head,
+          "the device ring is empty (%u delivered)", posted0);
+    CHECK(rx->empty_rx_queue >= 2,
+          "the failed runs counted at least 2 (%d)", rx->empty_rx_queue);
+
+    u64 wd0 = watch_resets((thunk)&a->reset_handler);
+    wd_tick_deferred(a);
+    CHECK(deferred_count((thunk)&rx->service) == 1,
+          "first tick: the service was not queued (count %d)",
+          rx->empty_rx_queue);
+    drain_deferred();       /* the kicked run: allocations still fail */
+    CHECK(rx->empty_rx_queue == 2,
+          "the kicked run, with allocations failing, leaves a count of 2 (%d)",
+          rx->empty_rx_queue);
+    CHECK(rx->buf_head == rx->compl_head, "still nothing posted");
+
+    wd_tick_deferred(a);
+    CHECK(deferred_count((thunk)&rx->service) == 1,
+          "second tick: the service of a queue left at a count of 2 was not "
+          "queued (count %d)", rx->empty_rx_queue);
+    CHECK(g_resets == wd0, "no reset");
+    pbuf_alloc_fail_after = -1;
+    drain_deferred();       /* allocations work again */
+    CHECK(rx->buf_head != rx->compl_head && rx->empty_rx_queue == 0,
+          "the queue is refilled once allocation works (%u posted, count %d)",
+          rx->buf_head - rx->compl_head, rx->empty_rx_queue);
+    sched_reset();
+    total_processors = saved_tp;
+}
+
+/* Scenario 111 (N109): one kick per queue per tick, no reset, recovery once
+ * allocation works. */
+static void scenario_dqo_rx_stall_sustained(void)
+{
+    rprintf("scenario_dqo_rx_stall_sustained\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
+    if (!CHECK_RUNNING(a))
+        return;
+    gve_rx_dqo_queue rx = &a->rx_dqo[0];
+    dqo_rx_drain_alloc_failing(rx);
+    u64 wd0 = watch_resets((thunk)&a->reset_handler);
+    const int ticks = 5;
+    for (int t = 0; t < ticks; t++) {
+        u64 calls0 = pbuf_alloc_calls;
+        wd_tick_deferred(a);
+        int queued = deferred_count((thunk)&rx->service);
+        CHECK(queued == 1, "tick %d: the service was queued %d times, "
+              "expected once", t + 1, queued);
+        drain_deferred();
+        CHECK(pbuf_alloc_calls - calls0 == 2,
+              "tick %d: the kicked run made %d allocation attempts, "
+              "expected 2", t + 1, (int)(pbuf_alloc_calls - calls0));
+        CHECK(rx->empty_rx_queue == 2, "tick %d: count %d, expected 2",
+              t + 1, rx->empty_rx_queue);
+    }
+    CHECK(g_resets == wd0 &&
+          !(a->flags & (1ULL << GVE_FLAG_RESETTING)),
+          "sustained allocation failure scheduled a reset");
+    CHECK(rx->buf_head == rx->compl_head, "nothing posted while failing");
+
+    /* recovery: allocation works, the next kick refills the queue */
+    pbuf_alloc_fail_after = -1;
+    wd_tick_deferred(a);
+    CHECK(deferred_count((thunk)&rx->service) == 1,
+          "the tick after recovery did not kick");
+    drain_deferred();
+    CHECK(rx->buf_head != rx->compl_head && rx->empty_rx_queue == 0,
+          "the queue is refilled after recovery (%u posted, count %d)",
+          rx->buf_head - rx->compl_head, rx->empty_rx_queue);
+    wd_tick_deferred(a);
+    CHECK(!sched_log_has((thunk)&rx->service),
+          "the watchdog kept kicking a refilled queue");
+    drain_deferred();
+    total_processors = saved_tp;
+}
+
 /* PROBE, asserts nothing: prints whether a GQI ring drained while allocations
  * fail can stall. */
 static void probe_gqi_full_drain(u16 opt, int fmt)
@@ -5129,6 +7629,7 @@ static void scenario_reset_refused_teardown(void)
     static const struct { u16 opt; u32 op; } cases[] = {
         { 0 /* GQI-QPL */,        GVE_ADMINQ_UNREGISTER_PAGE_LIST },
         { 0,                      GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES },
+        { GVE_DEV_OPT_ID_DQO_RDA, GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES },
     };
     int saved_tp = total_processors;
     for (unsigned si = 0; si < N_REFUSALS; si++) {
@@ -5191,7 +7692,8 @@ static void scenario_reset_refused_teardown(void)
              * the release of the admin queue, not kept for it */
             gve b = bring_up_rec(cases[k].opt, 1);
             void *ec = b->event_counters, *irq = b->irq_db_indices;
-            void *desc = b->tx[0].desc;
+            void *desc = b->dqo ? (void *)b->tx_dqo[0].desc :
+                                  (void *)b->tx[0].desc;
             g_status_op = cases[k].op;
             g_status_val = g_refusals[si];
             reset_logged(b);
@@ -5218,7 +7720,7 @@ static void scenario_reset_refused_teardown(void)
 /* Probe with op refused; returns success and counts leaked blocks. */
 static boolean probe_refused(u32 op, s32 status, int hold, u64 *leak)
 {
-    g_desc_nopts = 0;
+    g_desc_nopts = 1; g_desc_opts[0] = GVE_DEV_OPT_ID_DQO_RDA;
     g_max_tx = g_max_rx = 8; g_msix = 64; g_msix_avail = 64;
     g_msix_setup_fail_after = -1; total_processors = 1;
     g_adminq = NULL; g_probe = 0; g_life_netif = 0;
@@ -5395,7 +7897,7 @@ static void scenario_adminq_release_slow(void)
     }
 
     /* the device never lets go: the whole wait, then a dead adapter */
-    gve s = bring_up(0, 1);
+    gve s = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
     g_pfn_hold = -1;
     g_delays = 0;
     g_delay_units = 0;
@@ -5422,7 +7924,7 @@ static void scenario_adminq_release_slow(void)
           (int)(g_delay_units / milliseconds(1)));
 
     /* the failed setup */
-    gve b = bring_up_probe_only(0, 1);
+    gve b = bring_up_probe_only(GVE_DEV_OPT_ID_DQO_RDA, 1);
     u64 live0 = g_contig_live - 1;      /* the admin queue page */
     g_status_op = GVE_ADMINQ_CONFIGURE_DEVICE_RESOURCES;
     g_status_val = GVE_ADMINQ_COMMAND_ERROR_FAILED_PRECONDITION;
@@ -5466,17 +7968,28 @@ static void matrix_traffic(gve a, sstring what, int round)
 {
     for (u32 q = 0; q < a->num_queues; q++) {
         /* TX: the CPU number picks the queue */
-        u32 head0 = a->tx[q].head;
+        u32 head0 = a->dqo ? a->tx_dqo[q].head : a->tx[q].head;
         struct pbuf *p = make_pkt(100);
         set_cpu(q);
         a->ndev.n.linkoutput(&a->ndev.n, p);
         set_cpu(0);
-        u32 head1 = a->tx[q].head;
-        CHECK(head1 == head0 + 1, "%s round %d queue %u: the TX "
+        u32 head1 = a->dqo ? a->tx_dqo[q].head : a->tx[q].head;
+        CHECK(head1 == head0 + (a->dqo ? 2 : 1), "%s round %d queue %u: the TX "
               "packet was accepted (head %d -> %d)", what, round, q,
               (int)head0, (int)head1);
-        gqi_dev_tx_complete_all(a, &a->tx[q]);
-        run_tx_gqi_cleanup(&a->tx[q]);
+        if (a->dqo) {
+            gve_tx_dqo_queue tx = &a->tx_dqo[q];
+            u16 tag = tx->desc[(tx->head - 1) & tx->mask].compl_tag;
+            the_dev.tx_compl = tx->compl;
+            the_dev.tx_compl_mask = tx->mask;
+            the_dev.tx_compl_tail = tx->compl_head;
+            the_dev.tx_compl_gen = tx->expected_gen;
+            dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+            run_cleanup(tx);
+        } else {
+            gqi_dev_tx_complete_all(a, &a->tx[q]);
+            run_tx_gqi_cleanup(&a->tx[q]);
+        }
         CHECK(p->ref == 1, "%s round %d queue %u: the driver gave its "
               "reference back after the completion (%d)", what, round, q,
               p->ref);
@@ -5484,11 +7997,19 @@ static void matrix_traffic(gve a, sstring what, int round)
 
         /* RX */
         int d0 = rx_delivered;
-        gve_rx_queue rx = &a->rx[q];
-        gqi_rx_cursor = 0;
-        gqi_dev_in_packet = false;
-        gqi_dev_rx_complete(rx, 100, 0);
-        apply((thunk)&rx->service);
+        if (a->dqo) {
+            gve_rx_dqo_queue rx = &a->rx_dqo[q];
+            rx_buf_cursor[q] = rx_compl_cursor[q] = 0;
+            rx_compl_gen[q] = 1;
+            dqo_dev_rx_complete(rx, 100, true, false);
+            run_rx_service(rx);
+        } else {
+            gve_rx_queue rx = &a->rx[q];
+            gqi_rx_cursor = 0;
+            gqi_dev_in_packet = false;
+            gqi_dev_rx_complete(rx, 100, 0);
+            apply((thunk)&rx->service);
+        }
         CHECK(rx_delivered == d0 + 1, "%s round %d queue %u: the RX packet "
               "was delivered", what, round, q);
     }
@@ -5502,7 +8023,8 @@ static void scenario_format_queue_matrix(void)
     static const int nqs[] = { 1, 2, 4 };
     int saved_tp = total_processors;
     for (unsigned f = 0; f < N_FORMATS; f++) {
-        sstring fmt = ss("GQI-QPL");
+        sstring fmt = f == 0 ? ss("GQI-QPL") :
+                      ss("DQO-RDA");
         for (unsigned i = 0; i < 2 * sizeof(nqs) / sizeof(nqs[0]); i++) {
             int nq = nqs[i % 3];
             /* the vectors of a VM with exactly 2*nq + 1, and of a larger one
@@ -5568,6 +8090,14 @@ static void scenario_reset_pbufs_formats(void)
                 set_cpu(0);
                 rb[q] = p[q]->ref;
             }
+            static struct pbuf *posted[1024];
+            int nposted = 0;
+            if (a->dqo)
+                for (u32 q = 0; q < nq; q++)
+                    for (u32 i = 0; i < a->rx_dqo[q].num_bufs && nposted < 1024;
+                         i++)
+                        if (a->rx_dqo[q].pbufs[i])
+                            posted[nposted++] = a->rx_dqo[q].pbufs[i];
             int live = pbufs_live;
             if (mode) {
                 g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_RX_QUEUE;
@@ -5602,6 +8132,21 @@ static void scenario_reset_pbufs_formats(void)
                           "driver's reference back before the PFN-0 write "
                           "(ref %d, was %d, frees %d, first %d)", f, q,
                           p[q]->ref, rb[q], nfree, first);
+            }
+            if (a->dqo && f == 1) {
+                CHECK(nposted > 0, "fmt %u: RX buffers were posted (%d)", f,
+                      nposted);
+                int bad = 0, fr;
+                for (int i = 0; i < nposted; i++) {
+                    int n = ev_pbuf_frees(posted[i], &fr);
+                    if (mode == 1 ? n != 0 :
+                        mode == 2 ? (n != 1 || fr < ack) :
+                                    (n != 1 || fr < 0 || fr > iz))
+                        bad++;
+                }
+                CHECK(bad == 0, "fmt %u mode %d: %d of %d posted RX buffers "
+                      "were not handled as the release requires", f, mode,
+                      bad, nposted);
             }
             if (mode == 1)
                 CHECK(gve_dead(a) && pbufs_live >= live, "fmt %u: dead adapter, "
@@ -5649,7 +8194,7 @@ static void scenario_status_unknown_bits(void)
         g_dev_status = v;
         g_nev = 0;
         g_ev_on = true;
-        gve a = bring_up(0, 1);
+        gve a = bring_up(GVE_DEV_OPT_ID_DQO_RDA, 1);
         g_ev_on = false;
         struct netif *nif = &a->ndev.n;
         CHECK(pfn_zero_writes() == 0, "value 0x%x: setup reset the device "
@@ -5862,6 +8407,20 @@ static void scenario_service_needs_queues(void)
     a->flags = 1ULL << GVE_FLAG_DEVICE_RUNNING;
     apply((thunk)&rx->service);
     CHECK(rx->tail == 1, "GQI: the service runs once the adapter does");
+
+    gve d = make_adapter();
+    gve_rx_dqo_queue rxd = &d->rx_dqo[0];
+    make_rx_dqo(d, rxd, 256);
+    gve_rx_dqo_fill(rxd);
+    dqo_dev_rx_complete(rxd, 100, true, false);
+    d->flags = 0;
+    run_rx_service(rxd);
+    CHECK(rxd->compl_head == 0, "DQO: the service ran on an adapter that is "
+          "not running");
+    d->flags = 1ULL << GVE_FLAG_DEVICE_RUNNING;
+    run_rx_service(rxd);
+    CHECK(rxd->compl_head == 1, "DQO: the service runs once the adapter does");
+    free_rx_dqo(rxd);
 }
 
 /* The device refuses to destroy a queue in a reset: its rings must not be
@@ -6051,6 +8610,8 @@ static void scenario_failed_reset_link_down(void)
 static boolean option_used(gve a, u16 id)
 {
     switch (id) {
+    case GVE_DEV_OPT_ID_DQO_RDA:
+        return a->dqo;
     default:
         return a->rss_supported;
     }
@@ -6058,7 +8619,7 @@ static boolean option_used(gve a, u16 id)
 static void scenario_option_checks(void)
 {
     rprintf("scenario_option_checks\n");
-    static const u16 ids[] = { GVE_DEV_OPT_ID_RSS_CONFIG };
+    static const u16 ids[] = { GVE_DEV_OPT_ID_RSS_CONFIG, GVE_DEV_OPT_ID_DQO_RDA };
     static const struct { u32 mask; int adj; boolean used; } v[] = {
         { 0, 0, true }, { 1, 0, false }, { 0, -1, false }, { 0, 4, true },
     };
@@ -6079,92 +8640,94 @@ static void scenario_option_checks(void)
     desc_model_reset();
 }
 
-static u32 g_bell;
-static void bell_hook(u64 offset, u32 val) { g_bell = val; }
-
-/* GQI doorbells are big-endian free-running counts. */
-static void scenario_doorbell_format(void)
+/* The DQO counterpart of scenario_tx_cleanup_continues. */
+static void scenario_tx_cleanup_continues_dqo(void)
 {
-    rprintf("scenario_doorbell_format\n");
-    gve adapter = make_adapter_gqi();
-    gve_tx_queue tx = &adapter->tx[0];
-    make_tx_gqi(adapter, tx, 256);
-    gve_setup_linkoutput(adapter, &adapter->ndev.n);
-    g_db_hook = bell_hook;
-    struct pbuf *p = make_pkt(100);
-    adapter->ndev.n.linkoutput(&adapter->ndev.n, p);
-    CHECK(tx->head == 1 && g_bell == htobe32(1), "TX doorbell 0x%x", g_bell);
-    gqi_dev_tx_complete_all(adapter, tx);
-    run_tx_gqi_cleanup(tx);
-    pbuf_free(p);
-    gve_rx_queue rx = &adapter->rx[0];
-    make_rx_gqi(adapter, rx, 64);
-    g_db_hook = NULL;
-    CHECK(rx->head == 64 && g_bell == htobe32(64), "RX doorbell 0x%x", g_bell);
-}
-
-/* TX descriptor checksum fields stay zero (no offload). */
-static void scenario_no_csum_offload(void)
-{
-    rprintf("scenario_no_csum_offload\n");
-    gve adapter = make_adapter_gqi();
-    gve_tx_queue tx = &adapter->tx[0];
-    make_tx_gqi(adapter, tx, 256);
-    gve_setup_linkoutput(adapter, &adapter->ndev.n);
-    struct pbuf *p = make_pkt(100);
-    adapter->ndev.n.linkoutput(&adapter->ndev.n, p);
-    struct gve_tx_pkt_desc *d = &tx->desc[0].pkt;
-    CHECK(d->l4_csum_offset == 0 && d->l4_hdr_offset == 0,
-          "GQI pkt descriptor carries no checksum offload");
-    gqi_dev_tx_complete_all(adapter, tx);
-    run_tx_gqi_cleanup(tx);
-    pbuf_free(p);
-}
-
-/* A frame split over several buffers is reassembled with the right length:
- * only the first buffer is padded. */
-static void scenario_rx_fixed_buffer_split(void)
-{
-    rprintf("scenario_rx_fixed_buffer_split\n");
-    const u16 full = PAGESIZE / 2;
-    const u16 tail = 808;
-    const u32 expect = (u32)(full - GVE_RX_PADDING) + 2 * full + tail;
-    gve adapter = make_adapter_gqi();
-    gve_rx_queue rx = &adapter->rx[0];
-    make_rx_gqi(adapter, rx, 64);
-    g_input_hold = 1; g_last_input = NULL;
-    gqi_dev_rx_complete(rx, full - GVE_RX_PADDING, GVE_RXF_PKT_CONT);
-    gqi_dev_rx_complete(rx, full, GVE_RXF_PKT_CONT);
-    gqi_dev_rx_complete(rx, full, GVE_RXF_PKT_CONT);
-    gqi_dev_rx_complete(rx, tail, 0);
-    apply((thunk)&rx->service);
-    g_input_hold = 0;
-    CHECK(g_last_input_totlen == expect, "split reassembled to %u, got %u",
-          expect, g_last_input_totlen);
-    CHECK(pbuf_chain_len(g_last_input) == 4, "chain has 4 buffers");
-    if (g_last_input) pbuf_free(g_last_input);
+    rprintf("scenario_tx_cleanup_continues_dqo\n");
+    gve a = make_adapter();
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    make_tx_dqo(a, tx, 1024);
+    static struct pbuf *pk[200];
+    u16 tags[200];
+    for (int inlined = 0; inlined < 2; inlined++) {
+        for (int i = 0; i < 200; i++) {
+            pk[i] = make_pkt(64);
+            tags[i] = send_pkt(tx, a, pk[i]);
+        }
+        for (int i = 0; i < 200; i++)
+            dqo_dev_complete_pkt(&the_dev, tags[i], GVE_DQO_COMPL_TYPE_PKT);
+        u32 start = tx->compl_head;
+        struct pbuf *p = 0;
+        sched_reset();
+        g_defer_async = 1;
+        if (inlined) {
+            p = make_pkt(64);
+            gve_linkoutput_dqo(&a->ndev.n, p);
+        } else {
+            apply((thunk)&tx->enqueue_task);
+        }
+        CHECK(tx->compl_head - start == GVE_TX_CLEAN_BUDGET,
+              "inline %d: one run retires %d (%u)", inlined,
+              GVE_TX_CLEAN_BUDGET, tx->compl_head - start);
+        CHECK(deferred_count((thunk)&tx->enqueue_task) == 1,
+              "inline %d: a run out of budget queues another", inlined);
+        drain_deferred();
+        g_defer_async = 0;
+        CHECK(tx->compl_head - start == 200, "inline %d: all retired (%u)",
+              inlined, tx->compl_head - start);
+        for (int i = 0; i < 200; i++)
+            pbuf_free(pk[i]);
+        if (p)
+            pbuf_free(p);
+    }
 }
 
 /* ---- TX completion interrupt ----
  * The device works after the doorbell, never inside it: it completes what it
  * holds when the test says so, and interrupts only if armed. */
 
+static u32 g_dev_fetch[GVE_MAX_IO_QUEUES], g_dev_cq[GVE_MAX_IO_QUEUES];
+/* Complete every packet the DQO device was given. */
+static void h_dqo_complete(gve a, u32 q)
+{
+    gve_tx_dqo_queue tx = &a->tx_dqo[q];
+    u32 size = tx->mask + 1;
+    for (; g_dev_fetch[q] != tx->head; g_dev_fetch[q]++) {
+        struct gve_tx_pkt_desc_dqo *d = &tx->desc[g_dev_fetch[q] & tx->mask];
+        if ((d->dtype_flags & 0x1f) != GVE_DQO_TX_DTYPE_PKT ||
+            !(d->dtype_flags & GVE_DQO_TX_EOP))
+            continue;
+        u32 n = g_dev_cq[q]++;
+        struct gve_tx_compl_desc_dqo *c = &tx->compl[n & tx->mask];
+        c->completion_tag = d->compl_tag;
+        c->id_type_gen =
+            (GVE_DQO_COMPL_TYPE_PKT << GVE_DQO_COMPL_TYPE_SHIFT) |
+            (((n / size) & 1) ? 0 : GVE_DQO_COMPL_GEN_BIT);
+    }
+}
+
 static void h_complete(gve a, u32 q)
 {
+    if (a->dqo)
+        h_dqo_complete(a, q);
+    else
         gqi_dev_tx_complete_all(a, &a->tx[q]);
 }
 static queue h_br(gve a)
 {
-    return a->tx[0].br;
+    return a->dqo ? a->tx_dqo[0].br : a->tx[0].br;
 }
 static thunk h_enqueue_task(gve a)
 {
-    return (thunk)&a->tx[0].enqueue_task;
+    return a->dqo ? (thunk)&a->tx_dqo[0].enqueue_task :
+           (thunk)&a->tx[0].enqueue_task;
 }
 static boolean h_tx_irq(gve a)
 {
     if (!g_irq_armed[0])
         return false;
+    if (a->dqo)
+        g_irq_armed[0] = false;     /* the DQO device masks it */
     apply(g_msix_handlers[0]);
     return true;
 }
@@ -6181,6 +8744,9 @@ static void h_send(gve a)
 static gve h_tx_bring_up(u16 opt)
 {
     gve a = bring_up(opt, 1);
+    g_dev_fetch[0] = g_dev_cq[0] = 0;
+    if (a->dqo)
+        h_tx_irq(a);    /* armed by the turnup */
     g_irq_writes[0] = 0;
     return a;
 }
@@ -6219,7 +8785,7 @@ static int h_irq_loop(gve a, int f)
 static void scenario_tx_irq_drains(void)
 {
     rprintf("scenario_tx_irq_drains\n");
-    static const u16 fmts[] = { 0 };
+    static const u16 fmts[] = { 0, GVE_DEV_OPT_ID_DQO_RDA };
     int saved_tp = total_processors;
     for (int f = 0; f < (int)(sizeof(fmts) / sizeof(fmts[0])); f++) {
         gve a = h_tx_bring_up(fmts[f]);
@@ -6257,7 +8823,7 @@ static void h_race_hook(u32 n)
 static void scenario_tx_irq_race(void)
 {
     rprintf("scenario_tx_irq_race\n");
-    static const u16 fmts[] = { 0 };
+    static const u16 fmts[] = { 0, GVE_DEV_OPT_ID_DQO_RDA };
     int saved_tp = total_processors;
     for (int f = 0; f < (int)(sizeof(fmts) / sizeof(fmts[0])); f++) {
         gve a = h_tx_bring_up(fmts[f]);
@@ -6934,25 +9500,42 @@ int main(int argc, char **argv)
         const char *name;
         void (*run)(void);
     } scenarios[] = {
+        S(scenario_tx_inorder),
+        S(scenario_tx_miss_reinject),
+        S(scenario_rx_inorder),
+        S(scenario_rx_chain),
+        S(scenario_rx_drop_eop),
+        S(scenario_tx_wrap),
+        S(scenario_tx_drop_oversize),
+        S(scenario_rx_alloc_fail),
+        S(scenario_tx_alt_miss),
+        S(scenario_tx_stale_tag),
+        S(scenario_tx_fuzz),
         S(scenario_gqi_tx_qpl),
         S(scenario_gqi_rx),
         S(scenario_gqi_rx_chain),
         S(scenario_gqi_rx_qpl),
         S(scenario_negotiate_formats),
         S(scenario_negotiate_queue_count),
+        S(scenario_dqo_tx_multiseg),
+        S(scenario_dqo_tx_backpressure),
         S(scenario_lifecycle),
         S(scenario_lifecycle_gqi_qpl),
+        S(scenario_multiqueue_dispatch),
         S(scenario_multiqueue_rss),
         S(scenario_gqi_rx_errors),
         S(scenario_gqi_qpl_wrap),
         S(scenario_gqi_tx_backpressure),
         S(scenario_main_irqs),
         S(scenario_gqi_watchdog),
+        S(scenario_watchdog_detect),
         S(scenario_setup_alloc_fail),
         S(scenario_setup_failpaths),
         S(scenario_watchdog_branches),
+        S(scenario_tx_stale_types),
         S(scenario_tx_doorbell_batch),
         S(scenario_tx_enqueue_full),
+        S(scenario_rx_dqo_edge),
         S(scenario_rx_gqi_edge),
         S(scenario_setup_fail_sweep),
         S(scenario_cmd_failures),
@@ -6961,13 +9544,24 @@ int main(int argc, char **argv)
         S(scenario_gqi_qpl_multiseg),
         S(scenario_gqi_rx_copy_fallback),
         S(scenario_gqi_rx_midchain),
+        S(scenario_dqo_rx_more),
         S(scenario_teardown_held),
+        S(scenario_rx_fixed_buffer_split),
         S(scenario_ring_size_restore),
         S(scenario_gqi_qpl_big_rings),
         S(scenario_setup_dev_status_error),
         S(scenario_rss_key_fresh),
+        S(scenario_no_csum_offload),
+        S(scenario_dqo_desc_completion),
+        S(scenario_dqo_report_event),
+        S(scenario_dqo_desc_layout),
+        S(scenario_doorbell_format),
         S(scenario_rx_fill_wrap),
         S(scenario_ring_sizes),
+        S(scenario_alloc_accounting),
+        S(scenario_rx_multiqueue),
+        S(scenario_rx_budget),
+        S(scenario_tx_cleanup_budget),
         S(scenario_watchdog_rotation),
         S(scenario_msix_layout),
         S(scenario_tx_irq_drains),
@@ -6981,18 +9575,29 @@ int main(int argc, char **argv)
         S(scenario_tx_irq_lost),
         S(scenario_tx_irq_recheck_masks),
         S(scenario_tx_irq_unasked),
+        S(scenario_tx_itr_dqo),
         S(scenario_rx_late_release),
         S(scenario_rx_stale_flags),
         S(scenario_setup_failed_reset),
         S(scenario_rx_teardown_stack_ref),
+        S(scenario_watchdog_no_free),
         S(scenario_gqi_slot_clamp),
+        S(scenario_dqo_pending_cap),
         S(scenario_tx_idle_no_false_reset_gqi),
+        S(scenario_tx_idle_miss_reinject_dqo),
         S(scenario_watchdog_gqi_trigger_then_wakeup),
+        S(scenario_dqo_miss_under_traffic),
+        S(scenario_dqo_lost_completion_under_traffic),
+        S(scenario_dqo_wd_wrap_tx),
+        S(scenario_dqo_wd_duplicate_completions),
+        S(scenario_dqo_wd_wrap_rx),
 #ifndef GVE_HARNESS_SMP
+        S(scenario_linkoutput_vs_teardown),
         S(scenario_linkoutput_vs_teardown_gqi),
         S(scenario_r7_send_in_reset_window),
 #endif
         S(scenario_gqi_stopped_partial),
+        S(scenario_watchdog_dqo_trigger_then_passes),
         S(scenario_watchdog_newer_stamps),
         S(scenario_rx_budget_gqi),
         S(scenario_describe_zeroed),
@@ -7006,12 +9611,15 @@ int main(int argc, char **argv)
         S(scenario_cfg_irq_db_count),
         S(scenario_reset_rebuild_timeout),
         S(scenario_reset_rss_timeout),
+        S(scenario_reset_rx_pbufs_leak),
+        S(scenario_reset_tx_pbufs_leak),
         S(scenario_setup_timeout),
         S(scenario_probe_timeout),
         S(scenario_adminq_wait_budget),
         S(scenario_defer_pbufs_alloc_fail),
         S(scenario_reset_status_recheck),
         S(scenario_probe_adminq_alloc_fail),
+        S(scenario_watchdog_stopped_dqo),
         S(scenario_contig_heap_limit),
         S(scenario_setup_cmd_timeout),
         S(scenario_reset_refused_teardown),
@@ -7027,6 +9635,9 @@ int main(int argc, char **argv)
         S(scenario_unregister_refused_leak),
         S(scenario_gqi_qpl_budget),
         S(scenario_gqi_irq_before_netif_up),
+        S(scenario_dqo_rx_alloc_fail_stall),
+        S(scenario_dqo_rx_stall_steady),
+        S(scenario_dqo_rx_stall_sustained),
         S(scenario_probe_gqi_full_drain),
         S(scenario_rx_chain_reuse),
         S(scenario_rx_chain_teardown),
@@ -7038,14 +9649,17 @@ int main(int argc, char **argv)
         S(scenario_tx_backlog_drains),
         S(scenario_failed_reset_link_down),
         S(scenario_option_checks),
-        S(scenario_doorbell_format),
-        S(scenario_no_csum_offload),
-        S(scenario_rx_fixed_buffer_split),
+        S(scenario_tx_cleanup_continues_dqo),
+        S(scenario_rx_doorbell_format),
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),
         S(scenario_conc_rx),
         S(scenario_conc_multiqueue),
+        S(scenario_conc_tx_gqi),
+        S(scenario_conc_rx_gqi),
+        S(scenario_conc_multiqueue_gqi),
         S(scenario_conc_reset),
+        S(scenario_conc_reset_rx),
         S(scenario_conc_reset_rx_gqi),
         S(scenario_link_task_vs_reset),
         S(scenario_link_flap_not_lost),

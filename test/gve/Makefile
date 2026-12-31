@@ -1,6 +1,6 @@
-# Standalone host build for the gve harness.
+# Standalone host build for the gve DQO datapath harness.
 #
-# Compiles the real driver sources against the nanos
+# Compiles the real src/gcp/gve/gve_dqo.c (via harness.c) against the nanos
 # runtime + the unix_process host simulator, with shim headers for the
 # device/kernel glue.  Not wired into the kernel build; run with `make run`.
 
@@ -26,6 +26,10 @@ RUNTIME := bitmap buffer crypto/chacha extra_prints format \
 RUNTIME_SRCS := $(addprefix $(ROOT)/src/runtime/,$(addsuffix .c,$(RUNTIME))) \
 	$(ROOT)/src/unix_process/unix_process_runtime.c
 
+# gve_datapath.c (GQI) is a separate TU: it includes gve_priv.h, which (no
+# include guard) cannot be pulled twice, so it is NOT #included into
+# harness.c the way gve_dqo.c is.  harness.c calls its non-static entry
+# points (gve_setup_linkoutput, gve_rx_fill/init, gve_tx_init_gqi).
 SRCS := harness.c trap.c $(ROOT)/src/gcp/gve/gve_datapath.c \
 	$(ROOT)/src/gcp/gve/gve_adminq.c $(ROOT)/src/gcp/gve/gve_main.c \
 	$(RUNTIME_SRCS)

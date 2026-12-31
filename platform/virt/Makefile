@@ -36,6 +36,7 @@ SRCS-kernel.elf= \
 	$(SRCDIR)/gcp/gve/gve_main.c \
 	$(SRCDIR)/gcp/gve/gve_adminq.c \
 	$(SRCDIR)/gcp/gve/gve_datapath.c \
+	$(SRCDIR)/gcp/gve/gve_dqo.c \
 	$(SRCDIR)/drivers/netconsole.c \
 	$(SRCDIR)/drivers/ns16550.c \
 	$(SRCDIR)/drivers/nvme.c \
