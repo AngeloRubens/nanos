@@ -348,7 +348,6 @@ struct gve_tx_ctx_desc_dqo {
 /* Minimum descriptor distance between two report_event requests. */
 #define GVE_TX_MIN_RE_INTERVAL  32
 
-#define GVE_TX_MAX_DATA_DESCS   10
 
 /* Free slots kept between head and tail, so that the device never fetches from
  * the cacheline being written. */
@@ -442,7 +441,15 @@ struct gve_rx_desc {
 } __attribute__((packed));
 
 #define GVE_BUF_RING_SIZE       4096   /* software TX queue depth */
-#define GVE_TX_RESUME_THRESH    8      /* wake when >= this many HW slots free */
+/* A queue stops when a worst-case packet might not fit, so that a packet
+ * taken from the software queue is always written.  Larger ones are dropped.
+ * The QPL ring can also lose up to one packet at its end. */
+#define GVE_TX_MAX_DATA_DESCS   10
+#define GVE_TX_MAX_PKT_LEN      9216
+#define GVE_TX_MAX_QPL_BYTES    \
+    (2 * (GVE_TX_MAX_PKT_LEN + GVE_TX_MAX_DATA_DESCS * GVE_TX_PAD))
+/* The watchdog kicks a stopped queue with this many slots free. */
+#define GVE_TX_RESUME_THRESH    GVE_TX_MAX_DATA_DESCS
 #define GVE_TX_DOORBELL_BATCH   64     /* max packets per doorbell write */
 
 /* Completions retired per GQI or DQO cleanup call. */
@@ -494,6 +501,7 @@ typedef struct gve_tx_queue {
     struct spinlock  ring_mtx;
     closure_struct(thunk, enqueue_task);
     closure_struct(thunk, irq_handler);
+    boolean          irq_armed;
 } *gve_tx_queue;
 
 typedef struct gve_rx_queue {
@@ -590,6 +598,7 @@ typedef struct gve_tx_dqo_queue {
     struct spinlock  ring_mtx;
     closure_struct(thunk, enqueue_task);
     closure_struct(thunk, irq_handler);
+    boolean          irq_armed;
 } *gve_tx_dqo_queue;
 
 typedef struct gve_rx_dqo_queue {
@@ -703,6 +712,16 @@ static inline boolean gve_running(gve adapter)
 {
     return !!(__atomic_load_n(&adapter->flags, __ATOMIC_ACQUIRE) &
               (1ULL << GVE_FLAG_DEVICE_RUNNING));
+}
+
+/* The flag is cleared after the mask: whoever still reads it set runs before
+ * the drain that follows the handler. */
+static inline void gve_tx_irq_mask_gqi(gve_tx_queue tx)
+{
+    pci_bar_write_4(&tx->adapter->db_bar, tx->irq_db_idx * sizeof(u32),
+                    GVE_IRQ_MASK);
+    memory_barrier();
+    __atomic_store_n(&tx->irq_armed, false, __ATOMIC_RELEASE);
 }
 
 static inline void gve_netif_set_up(struct netif *n, boolean up)
