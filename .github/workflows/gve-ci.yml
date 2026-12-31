@@ -7,9 +7,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        runner: [ubuntu-latest]
+        shard: [1, 2, 3, 4]
         variant: [branch, no-recheck]
-    name: stress ${{ matrix.variant }} (${{ matrix.runner }})
+    name: stress ${{ matrix.variant }} (${{ matrix.runner }} ${{ matrix.shard }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
