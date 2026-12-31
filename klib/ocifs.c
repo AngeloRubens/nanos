@@ -187,15 +187,33 @@ static void ocifs_req_free(tuple req)
     oci_auth_req_free(req);
 }
 
+closure_function(2, 2, boolean, ocifs_find_header,
+                 sstring, name, buffer *, pv,
+                 value k, value v)
+{
+    if (!is_symbol(k) || buffer_compare_with_sstring_ci(symbol_string(k), bound(name)))
+        return true;
+    *bound(pv) = v;
+    return false;
+}
+
+/* Header names are case-insensitive, and are stored as sent by the server. */
+static buffer ocifs_header(value resp, sstring name)
+{
+    buffer v = 0;
+    iterate(resp, stack_closure(ocifs_find_header, name, &v));
+    return v;
+}
+
 static void ocifs_resp_store(struct ocifs_resp *r, value resp)
 {
     r->code = oci_http_code(resp);
     if (!resp)
         return;
-    buffer cl = get(resp, sym(Content-Length));
+    buffer cl = ocifs_header(resp, ss("Content-Length"));
     if (cl && ocifs_length_parse(cl, &r->len))
         r->has_len = true;
-    buffer lm = get(resp, sym(Last-Modified));
+    buffer lm = ocifs_header(resp, ss("Last-Modified"));
     if (lm && ocifs_last_modified_parse(lm, &r->mtime))
         r->has_mtime = true;
     buffer content = get(resp, sym(content));
@@ -576,7 +594,7 @@ static status ocifs_read_result(ocifs_io io, value resp)
         return ocifs_status(ret);
     buffer body = get(resp, sym(content));
     bytes len = body ? buffer_length(body) : 0;
-    buffer cl = get(resp, sym(Content-Length));
+    buffer cl = ocifs_header(resp, ss("Content-Length"));
     u64 clen = 0;
     if (len > MIN(range_span(io->q), OCIFS_GET_MAX) ||
         (io->q.start && oci_http_code(resp) != 206) ||
@@ -759,7 +777,7 @@ closure_func_basic(value_handler, void, ocifs_write_get_vh,
         if (ret == 0) {
             buffer body = get(resp, sym(content));
             len = body ? buffer_length(body) : 0;
-            buffer cl = get(resp, sym(Content-Length));
+            buffer cl = ocifs_header(resp, ss("Content-Length"));
             u64 clen = 0;
             /* A server that ignores the range returns the whole object. */
             if (len > OCIFS_GET_MAX || (off && code != 206) ||
