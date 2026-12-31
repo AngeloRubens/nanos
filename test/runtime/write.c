@@ -573,6 +573,36 @@ static void write_straddle_test(void)
     unlink("straddle");
 }
 
+/* The destination of read() is a mapping that cannot be written without taking a fault. */
+static void read_dest_test(int prot, int flags, int touch)
+{
+    unsigned char wbuf[8192];
+    int fd = open("rsrc", O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
+    int fd2 = open("rmap", O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
+    test_assert(fd >= 0 && fd2 >= 0);
+    for (int i = 0; i < sizeof(wbuf); i++)
+        wbuf[i] = i;
+    test_assert(write(fd, wbuf, sizeof(wbuf)) == sizeof(wbuf));
+    test_assert(pwrite(fd2, wbuf, sizeof(wbuf), 0) == sizeof(wbuf));
+    unsigned char *map = mmap(NULL, sizeof(wbuf), prot, flags,
+                              (flags & MAP_ANONYMOUS) ? -1 : fd2, 0);
+    test_assert(map != MAP_FAILED);
+    if (touch)
+        test_assert(*(volatile unsigned char *)map == 0);
+    ssize_t n = pread(fd, map + 100, 4096, 1024);
+    if (prot & PROT_WRITE) {
+        test_assert(n == 4096 && !memcmp(map + 100, wbuf + 1024, 4096));
+        test_assert(pread(fd2, wbuf, 4096, 0) == 4096 && wbuf[100] == 100);
+    } else {
+        test_assert(n < 0 && errno == EFAULT);
+    }
+    test_assert(munmap(map, sizeof(wbuf)) == 0);
+    close(fd);
+    close(fd2);
+    unlink("rsrc");
+    unlink("rmap");
+}
+
 /* isn't this in a std include somewhere? */
 static inline void timerspec_sub(struct timespec *a, struct timespec *b, struct timespec *r)
 {
@@ -950,6 +980,10 @@ int main(int argc, char **argv)
         write_exec_test(argv[0]);
         write_test_direct();
         write_straddle_test();
+        read_dest_test(PROT_READ | PROT_WRITE, MAP_PRIVATE, 0);
+        read_dest_test(PROT_READ | PROT_WRITE, MAP_PRIVATE, 1);
+        read_dest_test(PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, 1);
+        read_dest_test(PROT_READ, MAP_PRIVATE, 0);
         fs_stress_test();
     }
 

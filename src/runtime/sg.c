@@ -173,7 +173,7 @@ u64 sg_copy_to_buf_and_release(void *target, sg_list sg, u64 n)
 
 /* Touch n bytes from sg, without consuming the SG list or its buffers, and return whether the
  * buffers being accessed point to valid memory. */
-boolean sg_fault_in(sg_list sg, u64 n)
+boolean sg_fault_in(sg_list sg, u64 n, boolean write)
 {
     sg_buf sgb;
     u64 sgb_index = 0;
@@ -184,14 +184,14 @@ boolean sg_fault_in(sg_list sg, u64 n)
         s64 len = MIN(n, sg_buf_len(sgb));
         n -= len;
         volatile u8 *bp = sgb->buf + sgb->offset;
-
-        /* Start from the page boundary, so that the last page is touched too. */
-        len += u64_from_pointer(bp) & PAGEMASK;
-        bp -= u64_from_pointer(bp) & PAGEMASK;
         while (len > 0) {
-            (void)*bp;
-            bp += PAGESIZE;
-            len -= PAGESIZE;
+            u8 c = *bp;
+            /* A destination is written too, so that write faults are taken here as well. */
+            if (write)
+                *bp = c;
+            u64 step = PAGESIZE - (u64_from_pointer(bp) & PAGEMASK);
+            bp += step;
+            len -= step;
         }
         sgb_index++;
     }
