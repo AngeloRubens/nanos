@@ -128,7 +128,7 @@ static boolean gve_tx_drain_gqi(gve_tx_queue tx)
             write_barrier();
             pci_bar_write_4(&adapter->db_bar,
                             tx->db_idx * sizeof(u32),
-                            htobe32(tx->head));
+                            tx->head);
             pkts = 0;
         }
     }
@@ -136,7 +136,7 @@ static boolean gve_tx_drain_gqi(gve_tx_queue tx)
         write_barrier();
         pci_bar_write_4(&adapter->db_bar,
                         tx->db_idx * sizeof(u32),
-                        htobe32(tx->head));
+                        tx->head);
     }
     return more;
 }
