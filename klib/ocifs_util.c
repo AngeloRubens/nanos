@@ -2,7 +2,8 @@
 
 #include "ocifs_util.h"
 
-#define OCIFS_LIST_QUERY_FIXED  "&delimiter=/&limit=1000&fields=name"
+/* A page of long names must fit in one contiguous heap allocation. */
+#define OCIFS_LIST_QUERY_FIXED  "&delimiter=/&limit=250&fields=name"
 
 static const char ocifs_hex[] = "0123456789ABCDEF";
 static const char ocifs_months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";

@@ -82,10 +82,10 @@ static boolean ocifs_test_query(heap h, sstring prefix, sstring start, const cha
 static boolean ocifs_query_test(heap h)
 {
     ocifs_test_assert(ocifs_test_query(h, ss("dir/a b/"), sstring_null(),
-                                       "?prefix=dir%2Fa%20b%2F&delimiter=/&limit=1000"
+                                       "?prefix=dir%2Fa%20b%2F&delimiter=/&limit=250"
                                        "&fields=name"));
     ocifs_test_assert(ocifs_test_query(h, sstring_empty(), ss("x+y/z"),
-                                       "?prefix=&delimiter=/&limit=1000&fields=name"
+                                       "?prefix=&delimiter=/&limit=250&fields=name"
                                        "&start=x%2By%2Fz"));
     return true;
 }
@@ -106,6 +106,9 @@ static boolean ocifs_rename_test(heap h)
     ocifs_test_assert(ocifs_test_rename(h, ss("x\ny"), ss("plain/name"),
                                         "{\"sourceName\": \"x\\u000Ay\", "
                                         "\"newName\": \"plain/name\"}"));
+    ocifs_test_assert(ocifs_test_rename(h, ss("\x10"), ss("\x1f"),
+                                        "{\"sourceName\": \"\\u0010\", "
+                                        "\"newName\": \"\\u001F\"}"));
     return true;
 }
 
@@ -186,6 +189,10 @@ static boolean ocifs_last_modified_test(heap h)
     ocifs_test_assert(ts == 0);
     ocifs_test_assert(ocifs_test_lm(h, leap, sizeof(leap) - 1, &ts));
     ocifs_test_assert(ts == seconds(951868799));
+    /* 2100 is not a leap year. */
+    char century[] = "Mon, 01 Mar 2100 00:00:00 GMT";
+    ocifs_test_assert(ocifs_test_lm(h, century, sizeof(century) - 1, &ts));
+    ocifs_test_assert(ts == seconds(4107542400ull));
     ocifs_test_assert(!ocifs_test_lm(h, bad_month, sizeof(bad_month) - 1, &ts));
     ocifs_test_assert(!ocifs_test_lm(h, bad_digit, sizeof(bad_digit) - 1, &ts));
     ocifs_test_assert(!ocifs_test_lm(h, short_s, sizeof(short_s) - 1, &ts));
@@ -231,7 +238,8 @@ static boolean ocifs_ns_backoff_test(heap h)
 static boolean ocifs_overlay_check(heap h, char *base, char *data, u64 offset, const char *want,
                                    bytes len)
 {
-    buffer dest = allocate_buffer(h, 1);
+    buffer dest = allocate_buffer(h, 64);
+    runtime_memset(buffer_ref(dest, 0), 'z', 64);
     buffer b = base ? alloca_wrap_buffer(base, strlen(base)) : 0;
     buffer d = alloca_wrap_buffer(data, strlen(data));
     boolean ok = ocifs_overlay(dest, b, d, offset) && buffer_length(dest) == len &&
