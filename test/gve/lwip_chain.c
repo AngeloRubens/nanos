@@ -10,6 +10,7 @@ extern void *malloc(unsigned long);
 extern void free(void *);
 extern int printf(const char *, ...);
 
+void (*g_rb_hook)(void);
 static int live, fails;
 void *mem_malloc(mem_size_t s) { live++; return malloc(s); }
 void mem_free(void *p) { live--; free(p); }
