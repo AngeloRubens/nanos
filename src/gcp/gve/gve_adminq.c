@@ -901,7 +901,7 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     return true;
 
   fail:
-    gve_release_rx_queue(adapter, rx, index);
+    gve_unregister_qpl(adapter, adapter->num_queues + index); gve_release_rx_queue(adapter, rx, index);
     return false;
 }
 
