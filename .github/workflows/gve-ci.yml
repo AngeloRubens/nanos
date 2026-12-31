@@ -3,31 +3,6 @@ on:
   push:
     branches: ['check/rev-r2-*']
 jobs:
-  tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
-        variant: [branch, prototype-fix]
-    name: review tests ${{ matrix.variant }} (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - if: matrix.variant == 'prototype-fix'
-        run: python3 test/gve/rev2-fix.py && git diff src
-      - run: make -C test/gve gve_harness
-      - run: |
-          set +e; cd test/gve; rc=0
-          for s in deconfigure_refused late_release stale_flags setup_failed_reset tx_ack_restart; do
-            timeout 60 ./gve_harness scenario_rev2_$s; r=$?; echo "RESULT $s rc=$r"; [ $r = 0 ] || rc=1
-          done
-          exit $rc
-      - if: always()
-        name: whole suite
-        run: |
-          set +e; cd test/gve; timeout 300 ./gve_harness > all.txt; echo "rc=$?"
-          grep -n FAIL all.txt; tail -1 all.txt
   lwip:
     name: unchain against the real pbuf.c
     runs-on: ubuntu-latest
@@ -40,28 +15,3 @@ jobs:
           make -C test/gve closure_templates.h
           make -C test/gve lwip_chain LWIP=/tmp/lwip
           ./test/gve/lwip_chain
-  tsan-m2-reverted:
-    name: tsan with M2 reverted, trap ${{ matrix.trap }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        trap: [as-is, lock-released]
-    steps:
-      - uses: actions/checkout@v4
-      - run: |
-          sed -i 's/if (!gve_running(adapter) .. !gve_netif_up(net_if))/if (!gve_netif_up(net_if))/' src/gcp/gve/gve_datapath.c
-          git diff --stat src
-          if [ ${{ matrix.trap }} = lock-released ]; then
-            sed -i 's/^        g_retry_fault = trap_call(retry_service, &a->rx\[0\]);$/&\n        if (g_retry_fault) spin_unlock(\&a->rx[0].service_lock);/' test/gve/harness.c
-            grep -n -A1 'g_retry_fault = trap_call' test/gve/harness.c
-          fi
-          make -C test/gve gve_harness_tsan
-      - run: |
-          set +e; cd test/gve
-          export TSAN_OPTIONS=suppressions=tsan.supp
-          timeout 60 setarch $(uname -m) -R ./gve_harness_tsan scenario_setup_retry_service > one.txt 2>&1; echo "RESULT one scenario rc=$?"
-          grep -a 'FAIL\|SUMMARY\|checks,' one.txt
-          timeout 300 setarch $(uname -m) -R ./gve_harness_tsan > all.txt 2>&1; echo "RESULT whole suite rc=$?"
-          grep -a 'FAIL\|SUMMARY\|checks,' all.txt; grep -a '^scenario_' all.txt | tail -1
