@@ -85,7 +85,7 @@ closure_func_basic(thunk, void, direct_receive_service)
                 }
                 if (!done) {
                     tcp_lock(dc->p);
-                    tcp_recved(dc->p, p->tot_len);
+                    tcp_recved(dc->p, p->len);
                     tcp_unlock(dc->p);
                 }
                 pbuf_free(p);
