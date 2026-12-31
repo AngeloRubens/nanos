@@ -121,6 +121,12 @@ static void oom(long fixed)
         }
     int r = fsync(fd);
     P("fsync=%d errno=%d", r, r ? errno : 0);
+    if (fixed == 70) {
+        r = pwrite(fd, "P", 1, 1 << 20);
+        P("patched %d byte", r);
+        r = fsync(fd);
+        P("fsync=%d errno=%d", r, r ? errno : 0);
+    }
 }
 
 static void *sync_thread(void *a)
@@ -201,6 +207,8 @@ int main(int argc, char **argv)
         oom(0);
     else if (!strncmp(s, "big", 3))
         oom(atol(s + 3));
+    else if (!strcmp(s, "patch70"))
+        oom(70);
     else if (!strcmp(s, "stack"))
         stack(3000);
     else if (!strcmp(s, "stackfew"))

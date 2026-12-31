@@ -1,7 +1,7 @@
 name: review scenarios
 on:
   push:
-    branches: [big100, big140, oom, oom-notlsfix, stackfew, big140-kfix]
+    branches: [review-ocifs-scen]
 jobs:
   scen:
     runs-on: ubuntu-22.04
@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        s: [big100, big140, oom, oom-notlsfix, stackfew, big140-kfix]
+        s: [patch70, big100, big140, oom, oom-notlsfix, stackfew, big140-kfix]
     steps:
     - uses: actions/checkout@v4
       with:
