@@ -179,7 +179,7 @@ static boolean gve_tx_room_dqo(gve_tx_dqo_queue tx)
 static boolean gve_tx_irq_arm_dqo(gve_tx_dqo_queue tx)
 {
     u32 db = tx->irq_db_idx * sizeof(u32);
-    if (!__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE)) {
+    if (1) {
         __atomic_store_n(&tx->irq_armed, true, __ATOMIC_RELAXED);
         write_barrier();
         pci_bar_write_4(&tx->adapter->db_bar, db,
