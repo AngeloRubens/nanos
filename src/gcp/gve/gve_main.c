@@ -72,8 +72,6 @@ closure_func_basic(thunk, void, gve_tx_irq)
     gve_tx_queue tx = struct_from_field(closure_self(),
                                         gve_tx_queue, irq_handler);
     /* An interrupt nobody asked for may find no queue. */
-    if (!tx->adapter || !gve_running(tx->adapter))
-        return;
     gve_tx_irq_mask_gqi(tx);
     async_apply_bh((thunk)&tx->enqueue_task);
 }
@@ -82,8 +80,6 @@ closure_func_basic(thunk, void, gve_tx_dqo_irq)
 {
     gve_tx_dqo_queue tx = struct_from_field(closure_self(),
                                             gve_tx_dqo_queue, irq_handler);
-    if (!tx->adapter || !gve_running(tx->adapter))
-        return;
     __atomic_store_n(&tx->irq_armed, false, __ATOMIC_RELEASE);
     async_apply_bh((thunk)&tx->enqueue_task);
 }
@@ -93,8 +89,6 @@ closure_func_basic(thunk, void, gve_rx_irq)
     gve_debug("GQI RX irq");
     gve_rx_queue rx = struct_from_field(closure_self(),
                                         gve_rx_queue, irq_handler);
-    if (!rx->adapter)
-        return;
     rx->first_interrupt = true;
     async_apply_bh((thunk)&rx->service);
 }
@@ -104,8 +98,6 @@ closure_func_basic(thunk, void, gve_rx_dqo_irq)
     gve_debug("DQO RX irq");
     gve_rx_dqo_queue rx = struct_from_field(closure_self(),
                                             gve_rx_dqo_queue, irq_handler);
-    if (!rx->adapter)
-        return;
     rx->first_interrupt = true;
     async_apply_bh((thunk)&rx->service);
 }
