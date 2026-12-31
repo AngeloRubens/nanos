@@ -85,7 +85,7 @@ static boolean gve_tx_room_gqi(gve_tx_queue tx)
 {
     return tx->head - tx->tail + GVE_TX_MAX_DATA_DESCS <=
                tx->adapter->tx_desc_cnt &&
-           tx->qpl_used + MIN(GVE_TX_MAX_QPL_BYTES, tx->qpl_size) <=
+           tx->qpl_used + GVE_TX_MAX_QPL_BYTES <=
                    tx->qpl_size;
 }
 
