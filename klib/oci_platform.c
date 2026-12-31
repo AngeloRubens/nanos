@@ -61,6 +61,10 @@ static status oci_md_store(buffer content)
         return timm("result", "instance metadata response has no content");
     if (!oci_instance_md_parse(oci.h, content, &oci.md))
         return timm("result", "failed to parse instance metadata");
+    /* Requests cannot be sent without the region, so the metadata is fetched again. */
+    if (!oci.md.canonical_region.len)
+        return timm_append(timm("result", "instance metadata has no canonicalRegionName"),
+                           "retry", "true");
     msg_info("OCI instance metadata loaded, region %s",
              isstring(oci.md.region.data, oci.md.region.len));
     return STATUS_OK;
