@@ -31,10 +31,11 @@ static void gve_tx_dqo_retire(gve_tx_dqo_queue tx, u16_t tag)
     tx->tags_ntc++;
 }
 
-static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
+/* Returns true if the budget ran out. */
+static boolean gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
 {
     int budget = GVE_TX_CLEAN_BUDGET;
-    while (budget-- > 0) {
+    for (; budget > 0; budget--) {
         u32 slot = tx->compl_head & tx->mask;
         struct gve_tx_compl_desc_dqo *c = &tx->compl[slot];
 
@@ -72,6 +73,7 @@ static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
         if (!(next_head & tx->mask))
             tx->expected_gen ^= 1;
     }
+    return budget == 0;
 }
 
 /*
@@ -175,20 +177,21 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
     return true;
 }
 
-/* Called with ring_mtx held. */
-static void gve_tx_drain_dqo(gve_tx_dqo_queue tx)
+/* Called with ring_mtx held.  Returns true if the caller, after unlocking,
+ * must queue the enqueue task for the completions left. */
+static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
 {
     gve adapter = tx->adapter;
 
     if (adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET))
-        return;
+        return false;
 
-    gve_tx_dqo_cleanup(tx);
+    boolean more = gve_tx_dqo_cleanup(tx);
 
     if (!tx->running) {
         u32 free = (tx->mask + 1) - (tx->head - tx->desc_tail);
         if (free < GVE_TX_RESUME_THRESH)
-            return;
+            return more;
         tx->running = true;
         memory_barrier();
     }
@@ -221,6 +224,7 @@ static void gve_tx_drain_dqo(gve_tx_dqo_queue tx)
                         tx->db_idx * sizeof(u32),
                         tx->head & tx->mask);
     }
+    return more;
 }
 
 closure_func_basic(thunk, void, gve_tx_enqueue_dqo)
@@ -228,8 +232,10 @@ closure_func_basic(thunk, void, gve_tx_enqueue_dqo)
     gve_tx_dqo_queue tx = struct_from_field(closure_self(),
                                             gve_tx_dqo_queue, enqueue_task);
     spin_lock(&tx->ring_mtx);
-    gve_tx_drain_dqo(tx);
+    boolean more = gve_tx_drain_dqo(tx);
     spin_unlock(&tx->ring_mtx);
+    if (more)
+        async_apply((thunk)&tx->enqueue_task);
 }
 
 err_t gve_linkoutput_dqo(struct netif *netif, struct pbuf *p)
@@ -250,8 +256,10 @@ err_t gve_linkoutput_dqo(struct netif *netif, struct pbuf *p)
         return ERR_MEM;
     }
     if (is_empty && spin_try(&tx->ring_mtx)) {
-        gve_tx_drain_dqo(tx);
+        boolean more = gve_tx_drain_dqo(tx);
         spin_unlock(&tx->ring_mtx);
+        if (more)
+            async_apply((thunk)&tx->enqueue_task);
     } else {
         /* Not interrupt context: runqueue, not bhqueue. */
         async_apply((thunk)&tx->enqueue_task);
@@ -342,8 +350,8 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
     struct netif *net_if = &adapter->ndev.n;
     /* Runs queued by IRQ, watchdog and turnup may overlap on two CPUs. */
     spin_lock(&rx->service_lock);
-    if (!gve_netif_up(net_if))
-        /* Only a reset teardown can cause this: do not re-arm. */
+    if (!gve_running(adapter) || !gve_netif_up(net_if))
+        /* No queues yet or being torn down: do not re-arm. */
         goto out;
     boolean irq_acked = false;
   begin:

@@ -22,13 +22,11 @@
 #define GVE_DOORBELL_BAR    2
 
 #define GVE_REG_DEVICE_STATUS   0x00
-#define GVE_REG_DRIVER_STATUS   0x04
 #define GVE_REG_MAX_TX_QUEUES   0x08
 #define GVE_REG_MAX_RX_QUEUES   0x0C
 #define GVE_REG_ADMINQ_PFN      0x10
 #define GVE_REG_ADMINQ_DOORBELL 0x14
 #define GVE_REG_ADMINQ_EVT_CNT  0x18
-#define GVE_REG_DRIVER_VERSION  0x1F
 
 #define GVE_DEVICE_STATUS_RESET         htobe32(U32_FROM_BIT(1))
 #define GVE_DEVICE_STATUS_LINK_STATUS   htobe32(U32_FROM_BIT(2))
@@ -59,10 +57,15 @@
 
 #define GVE_DEV_OPT_ID_GQI_RAW_ADDRESSING  0x1  /* legacy RDA option */
 #define GVE_DEV_OPT_ID_GQI_RDA             0x2
-#define GVE_DEV_OPT_ID_GQI_QPL             0x3
 #define GVE_DEV_OPT_ID_DQO_RDA             0x4
 #define GVE_DEV_OPT_ID_DQO_QPL             0x7
 #define GVE_DEV_OPT_ID_RSS_CONFIG          0xe
+
+/* Data bytes of the options used; a newer device may send more. */
+#define GVE_DEV_OPT_LEN_RSS_CONFIG   8
+#define GVE_DEV_OPT_LEN_DQO_RDA      8
+#define GVE_DEV_OPT_LEN_DQO_QPL      8
+#define GVE_DEV_OPT_LEN_GQI_RDA      4
 
 /* Admin queue polling uses exponential backoff. */
 #define GVE_ADMINQ_MIN_POLL_US  100
@@ -285,7 +288,6 @@ struct gve_adminq_command {
 /* GQI IRQ doorbell bits.  GQI RX is acked with ACK alone. */
 #define GVE_IRQ_ACK     htobe32(U32_FROM_BIT(31))
 #define GVE_IRQ_MASK    htobe32(U32_FROM_BIT(30))
-#define GVE_IRQ_EVENT   htobe32(U32_FROM_BIT(29))
 
 /*
  * The DQO IRQ doorbell takes a little-endian ITR word, not the bits above:
@@ -315,7 +317,6 @@ struct gve_queue_resources {
 } __attribute__((packed));
 
 #define GVE_TXD_STD 0x00
-#define GVE_TXD_TSO 0x10   /* TSO: not used (lwIP always segments at MSS) */
 #define GVE_TXD_SEG 0x20
 
 /* dtype_flags: dtype[4:0], end_of_packet[5], checksum offload[6],
@@ -370,7 +371,6 @@ struct gve_tx_compl_desc_dqo {
 #define GVE_DQO_COMPL_GEN_BIT       0x8000u  /* bit 15 of id_type_gen */
 #define GVE_DQO_COMPL_TYPE_SHIFT    11       /* type field in bits[13:11] */
 #define GVE_DQO_COMPL_TYPE_PKT      0x2u     /* normal packet completion */
-#define GVE_DQO_COMPL_TYPE_DESC     0x4u     /* descriptor completion (context descriptors) */
 #define GVE_DQO_COMPL_TYPE_MISS     0x1u     /* miss path: device buffered packet */
 #define GVE_DQO_COMPL_TYPE_REINJECT 0x3u     /* reinjection: buffered packet delivered */
 
@@ -699,6 +699,13 @@ static inline boolean gve_netif_up(struct netif *n)
     return !!(__atomic_load_n(&n->flags, __ATOMIC_RELAXED) & NETIF_FLAG_UP);
 }
 
+/* Set once every queue exists, cleared before a reset destroys them. */
+static inline boolean gve_running(gve adapter)
+{
+    return !!(__atomic_load_n(&adapter->flags, __ATOMIC_ACQUIRE) &
+              (1ULL << GVE_FLAG_DEVICE_RUNNING));
+}
+
 static inline void gve_netif_set_up(struct netif *n, boolean up)
 {
     if (up)
@@ -706,6 +713,20 @@ static inline void gve_netif_set_up(struct netif *n, boolean up)
     else
         __atomic_fetch_and(&n->flags, (typeof(n->flags))~NETIF_FLAG_UP,
                            __ATOMIC_SEQ_CST);
+}
+
+/* The stack may chain pbufs behind an in-place one (TCP reassembly), then
+ * frees only the head, on which the driver keeps a reference: release the chain
+ * here.  p->ref must be 1. */
+static inline boolean gve_rx_unchain(struct pbuf *p)
+{
+    read_barrier();     /* p->next was written before the reference went */
+    struct pbuf *q = p->next;
+    if (!q)
+        return false;
+    p->next = NULL;
+    pbuf_free(q);
+    return true;
 }
 
 /* Reachable from the mgmt interrupt handler, hence async_apply_bh. */

@@ -249,15 +249,20 @@ boolean gve_describe_device(gve adapter)
             u16 len = be16toh(opt->option_length);
             if ((u8 *)(opt + 1) + len > desc_end)
                 break;
+            /* As Linux: an option that requires a feature, or is shorter than
+             * its layout, is not used. */
+            boolean usable = !opt->required_features_mask;
             if (id == GVE_DEV_OPT_ID_DQO_RDA)
-                opt_dqo_rda = true;
+                opt_dqo_rda |= usable && (len >= GVE_DEV_OPT_LEN_DQO_RDA);
             else if (id == GVE_DEV_OPT_ID_DQO_QPL)
-                opt_dqo_qpl = true;
-            else if (id == GVE_DEV_OPT_ID_GQI_RDA ||
-                     id == GVE_DEV_OPT_ID_GQI_RAW_ADDRESSING)
-                opt_gqi_rda = true;
+                opt_dqo_qpl |= usable && (len >= GVE_DEV_OPT_LEN_DQO_QPL);
+            else if (id == GVE_DEV_OPT_ID_GQI_RDA)
+                opt_gqi_rda |= usable && (len >= GVE_DEV_OPT_LEN_GQI_RDA);
+            else if (id == GVE_DEV_OPT_ID_GQI_RAW_ADDRESSING)
+                opt_gqi_rda |= usable;      /* no data */
             else if (id == GVE_DEV_OPT_ID_RSS_CONFIG)
-                adapter->rss_supported = true;
+                adapter->rss_supported |=
+                    usable && (len >= GVE_DEV_OPT_LEN_RSS_CONFIG);
             opt = (struct gve_device_option *)((u8 *)(opt + 1) + len);
         }
         if (opt_dqo_rda) {
@@ -728,7 +733,13 @@ static void gve_destroy_queue_cmd(gve adapter, u32 opcode, u32 index)
     struct gve_adminq_command *cmd = gve_adminq_new_cmd(adapter);
     cmd->opcode = htobe32(opcode);
     cmd->destroy_tx_queue.queue_id = htobe32(index);   /* same layout for RX */
-    gve_adminq_execute_cmd(adapter, cmd);
+    if (!gve_adminq_execute_cmd(adapter, cmd) && adapter->adminq_running) {
+        /* The device may still use the queue: as after a timeout, keep its
+         * memory until the admin queue is released. */
+        msg_err("GVE: queue %u: destroy refused by the device, status 0x%x",
+                index, be32toh(cmd->status));
+        adapter->adminq_running = false;
+    }
 }
 
 /* The release functions free whatever a queue holds, whether it was created
@@ -918,6 +929,15 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
         pbuf_free(rx->ctx_head);
         rx->ctx_head = NULL;
     }
+
+    /* A freed chain can release another buffer of the pool: repeat. */
+    boolean unchained;
+    do {
+        unchained = false;
+        for (u32 i = 0; i < rx->qpl_count; i++)
+            if (rx->pbufs[i].ref == 1 && gve_rx_unchain(&rx->pbufs[i]))
+                unchained = true;
+    } while (unchained);
 
     /* Bounded wait for delivered pbufs: lwIP may keep them in a receive
      * buffer. */

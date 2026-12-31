@@ -246,6 +246,7 @@ closure_func_basic(thunk, void, gve_reset)
     gve_dma_deferred_done(adapter, gve_adminq_release(adapter));
   done:
     adapter->dma_defer = false;
+    netif_set_link_down(net_if);
     /* RESETTING and ONGOING_RESET stay set, so that nothing touches the freed
      * resources until the image restarts; the task does nothing while
      * ONGOING_RESET is set. */
@@ -348,9 +349,8 @@ static boolean gve_watchdog_dqo_tx(gve adapter, gve_tx_dqo_queue tx, u32 ri,
     /* A MISS without REINJECT leaks its tag and slots: only a reset reclaims
      * them. */
     for (u32 mi = 0; mi <= mask; mi++) {
-        if (!tx->miss_times[mi])
-            continue;
-        if (!gve_stamp_expired(tx->miss_times[mi], now_ts, deadline))
+        timestamp miss = __atomic_load_n(&tx->miss_times[mi], __ATOMIC_RELAXED);
+        if (!miss || !gve_stamp_expired(miss, now_ts, deadline))
             continue;
         /* Retirement already posted. */
         if (gve_tag_seen(seen, mi))

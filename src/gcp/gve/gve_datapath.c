@@ -7,8 +7,9 @@
 #include "gve_priv.h"
 
 /* No read_barrier after the event counter: only driver-written state is read.
- * In RDA mode every slot before head has a pending pbuf. */
-static void gve_tx_cleanup_rda(gve_tx_queue tx)
+ * In RDA mode every slot before head has a pending pbuf.
+ * Both cleanups return true if completions are left after the budget. */
+static boolean gve_tx_cleanup_rda(gve_tx_queue tx)
 {
     u32 tail = be32toh(tx->adapter->event_counters[tx->event_counter_idx]);
     int budget = GVE_TX_CLEAN_BUDGET;
@@ -18,9 +19,10 @@ static void gve_tx_cleanup_rda(gve_tx_queue tx)
         pbuf_free(tx->pending[slot]);
         tx->pending[slot] = NULL;
     }
+    return tx->tail != tail;
 }
 
-static void gve_tx_cleanup_qpl(gve_tx_queue tx)
+static boolean gve_tx_cleanup_qpl(gve_tx_queue tx)
 {
     u32 tail = be32toh(tx->adapter->event_counters[tx->event_counter_idx]);
     gve_debug("TX tail %d -> %d, QPL used %d", tx->tail, tail,
@@ -31,6 +33,7 @@ static void gve_tx_cleanup_qpl(gve_tx_queue tx)
         tx->tx_timestamps[slot] = 0;
         tx->qpl_used -= tx->qpl_allocated[slot];
     }
+    return tx->tail != tail;
 }
 
 /* *allocated: QPL bytes consumed, padding and wasted ring end included. */
@@ -142,24 +145,22 @@ static boolean gve_tx_write_rda(gve_tx_queue tx, struct pbuf *p)
     return true;
 }
 
-/* Called with ring_mtx held. */
-static void gve_tx_drain_gqi(gve_tx_queue tx)
+/* Called with ring_mtx held.  Returns true if the caller, after unlocking,
+ * must queue the enqueue task for the completions left. */
+static boolean gve_tx_drain_gqi(gve_tx_queue tx)
 {
     gve adapter = tx->adapter;
     boolean qpl = !adapter->raw_addressing;
 
     if (adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET))
-        return;
+        return false;
 
-    if (qpl)
-        gve_tx_cleanup_qpl(tx);
-    else
-        gve_tx_cleanup_rda(tx);
+    boolean more = qpl ? gve_tx_cleanup_qpl(tx) : gve_tx_cleanup_rda(tx);
 
     if (!tx->running) {
         u32 free = adapter->tx_desc_cnt - (tx->head - tx->tail);
         if (free < GVE_TX_RESUME_THRESH)
-            return;
+            return more;
         tx->running = true;
         memory_barrier();
     }
@@ -195,6 +196,7 @@ static void gve_tx_drain_gqi(gve_tx_queue tx)
                         tx->db_idx * sizeof(u32),
                         htobe32(tx->head));
     }
+    return more;
 }
 
 closure_func_basic(thunk, void, gve_tx_enqueue_gqi)
@@ -202,8 +204,10 @@ closure_func_basic(thunk, void, gve_tx_enqueue_gqi)
     gve_tx_queue tx = struct_from_field(closure_self(),
                                         gve_tx_queue, enqueue_task);
     spin_lock(&tx->ring_mtx);
-    gve_tx_drain_gqi(tx);
+    boolean more = gve_tx_drain_gqi(tx);
     spin_unlock(&tx->ring_mtx);
+    if (more)
+        async_apply((thunk)&tx->enqueue_task);
 }
 
 /* Drain inline if the software ring was empty and the lock is free, otherwise
@@ -226,8 +230,10 @@ static err_t gve_linkoutput_gqi(struct netif *netif, struct pbuf *p)
         return ERR_MEM;
     }
     if (is_empty && spin_try(&tx->ring_mtx)) {
-        gve_tx_drain_gqi(tx);
+        boolean more = gve_tx_drain_gqi(tx);
         spin_unlock(&tx->ring_mtx);
+        if (more)
+            async_apply((thunk)&tx->enqueue_task);
     } else {
         /* Not interrupt context: runqueue, not bhqueue. */
         async_apply((thunk)&tx->enqueue_task);
@@ -302,7 +308,9 @@ closure_func_basic(thunk, void, gve_rx_service)
     /* Serialize concurrent runs (IRQ handler + watchdog kicks may enqueue
      * two instances picked up by different CPUs). */
     spin_lock(&rx->service_lock);
-    if (!gve_netif_up(net_if))
+    /* The netif flag is not enough: it is set from probe on, while setup
+     * destroys and recreates queues when it retries with smaller rings. */
+    if (!gve_running(adapter) || !gve_netif_up(net_if))
         goto out;
     boolean irq_acked = false;
   begin:
@@ -359,6 +367,7 @@ closure_func_basic(thunk, void, gve_rx_service)
                 struct pbuf *p;
                 if (qpl_offset == (u64)qpl_index * PAGESIZE) {
                     p = &rx->pbufs[qpl_index];
+                    gve_rx_unchain(p);
                     p->payload = payload;
                     p->len = p->tot_len = frag_len;
                     pbuf_ref(p);

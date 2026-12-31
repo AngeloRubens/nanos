@@ -168,6 +168,37 @@ W9 a stale completion tag retires|gve_dqo.c|s/^            if (tx->seg_counts\[t
 W10 an alternate miss retires the packet|gve_dqo.c|s/(c->completion_tag \& GVE_DQO_ALT_MISS_COMPL_BIT))) {$/0)) {/|scenario_tx_alt_miss
 W11 a descriptor completion is taken for a miss|gve_dqo.c|s/if (type == GVE_DQO_COMPL_TYPE_MISS /if (type == 4) { tx->miss_times[tag] = 1; } else if (type == GVE_DQO_COMPL_TYPE_MISS /|scenario_dqo_desc_completion
 W12 a failed create unregisters its page list at once|gve_adminq.c|/^  fail:$/{n;s/^    gve_release_rx_queue(adapter, rx, index);$/    gve_unregister_qpl(adapter, adapter->num_queues + index); gve_release_rx_queue(adapter, rx, index);/}|scenario_teardown_order
+R1 an in-place pbuf is delivered again with its old chain|gve_datapath.c|s/^                    gve_rx_unchain(p);$/                    (void)0;/|scenario_rx_chain_reuse
+R2 queue destroy leaves the chains behind released buffers|gve_adminq.c|s/if (rx->pbufs\[i\].ref == 1 \&\& gve_rx_unchain(\&rx->pbufs\[i\]))/if (0)/|scenario_rx_chain_teardown
+R3 queue destroy looks at the chains only once|gve_adminq.c|s/} while (unchained);/} while (0);/|scenario_rx_chain_teardown
+R4 the GQI RX service runs on an adapter that is not running|gve_datapath.c|s/if (!gve_running(adapter) .. !gve_netif_up(net_if))/if (!gve_netif_up(net_if))/|scenario_service_needs_queues,scenario_setup_retry_service
+R5 a refused queue destroy leaves the admin queue alive|gve_adminq.c|/^static void gve_destroy_queue_cmd/,/^}/s/^        adapter->adminq_running = false;$/        (void)0;/|scenario_destroy_refused
+R6 GQI segment address written to the packet descriptor|gve_datapath.c|s/seg->seg_addr   = htobe64(seg_off);/pkt->seg_addr = htobe64(seg_off);/|scenario_gqi_seg_desc
+R7 GQI segment descriptor of type STD|gve_datapath.c|s/seg->type_flags = GVE_TXD_SEG;/seg->type_flags = GVE_TXD_STD;/|scenario_gqi_seg_desc
+R8 GQI segment length of the first pbuf|gve_datapath.c|s/seg->seg_len    = htobe16(q->len);/seg->seg_len    = htobe16(p->len);/|scenario_gqi_seg_desc
+R9 GQI descriptor count always 1|gve_datapath.c|s/pkt->desc_cnt = seg_count;/pkt->desc_cnt = 1;/|scenario_gqi_seg_desc
+R10 GQI packet length is the first segment|gve_datapath.c|s/pkt->len      = htobe16(p->tot_len);/pkt->len      = htobe16(p->len);/|scenario_gqi_seg_desc
+R11 GQI TX payload not copied|gve_datapath.c|s/^    runtime_memcpy(tx->qpl_base + \*offset, p->payload, p->len);/    (void)0;/|scenario_gqi_seg_desc
+R12 GQI TX doorbell not big-endian|gve_datapath.c|s/htobe32(tx->head)/tx->head/|scenario_doorbell_format
+R13 GQI RX doorbell not big-endian|gve_datapath.c|s/htobe32(rx->head)/rx->head/|scenario_rx_doorbell_format
+R14 GQI checksum offset set|gve_datapath.c|s/pkt->l4_csum_offset = 0;/pkt->l4_csum_offset = 8;/|scenario_no_csum_offload
+R15 GQI TX cleanup without budget|gve_datapath.c|s/tx->tail++, budget--) {/tx->tail++) {/|scenario_tx_cleanup_continues
+R16 GQI linkoutput takes its reference after the enqueue|gve_datapath.c|/^static err_t gve_linkoutput_gqi/,/^}/s/^    pbuf_ref(p);$/    (void)0;/;;/^static err_t gve_linkoutput_gqi/,/^}/s/^    if (is_empty/    pbuf_ref(p);\\n    if (is_empty/|scenario_tx_enqueue_full
+R17 GQI cleanup never reports completions left|gve_datapath.c|s/return tx->tail != tail;/return false;/|scenario_tx_cleanup_continues,scenario_tx_backlog_drains
+R18 GQI enqueue task does not queue itself again|gve_datapath.c|/^closure_func_basic(thunk, void, gve_tx_enqueue_gqi)/,/^}/s/if (more)$/if (0)/|scenario_tx_cleanup_continues
+R19 GQI inline drain does not queue the enqueue task|gve_datapath.c|/^static err_t gve_linkoutput_gqi/,/^}/s/if (more)$/if (0)/|scenario_tx_cleanup_continues
+R20 the link stays up after a failed reset|gve_main.c|/^  done:/,/^}/s/netif_set_link_down(net_if);/(void)0;/|scenario_failed_reset_link_down
+R21 a device option with a required feature is used|gve_adminq.c|s/boolean usable = !opt->required_features_mask;/boolean usable = true;/|scenario_option_checks
+R22 a short RSS option is used|gve_adminq.c|s/len >= GVE_DEV_OPT_LEN_RSS_CONFIG/len >= 0/|scenario_option_checks
+R23 a longer RSS option is not used|gve_adminq.c|s/len >= GVE_DEV_OPT_LEN_RSS_CONFIG/len == GVE_DEV_OPT_LEN_RSS_CONFIG/|scenario_option_checks
+R24 every GQI buffer of a packet is treated as padded|gve_datapath.c|s/u16 pad = first ? GVE_RX_PADDING : 0;/u16 pad = GVE_RX_PADDING;/|scenario_rx_fixed_buffer_split
+R25 the DQO RX service runs on an adapter that is not running|gve_dqo.c|s/if (!gve_running(adapter) .. !gve_netif_up(net_if))/if (!gve_netif_up(net_if))/|scenario_service_needs_queues
+R26 DQO cleanup never reports completions left|gve_dqo.c|s/return budget == 0;/return false;/|scenario_tx_cleanup_continues_dqo
+R27 DQO enqueue task does not queue itself again|gve_dqo.c|/^closure_func_basic(thunk, void, gve_tx_enqueue_dqo)/,/^}/s/if (more)$/if (0)/|scenario_tx_cleanup_continues_dqo
+R28 DQO inline drain does not queue the enqueue task|gve_dqo.c|/^err_t gve_linkoutput_dqo/,/^}/s/if (more)$/if (0)/|scenario_tx_cleanup_continues_dqo
+R29 a short DQO-RDA option is used|gve_adminq.c|s/len >= GVE_DEV_OPT_LEN_DQO_RDA/len >= 0/|scenario_option_checks
+R30 a short DQO-QPL option is used|gve_adminq.c|s/len >= GVE_DEV_OPT_LEN_DQO_QPL/len >= 0/|scenario_option_checks
+R31 a short GQI-RDA option is used|gve_adminq.c|s/len >= GVE_DEV_OPT_LEN_GQI_RDA/len >= 0/|scenario_option_checks
 "
 
 # Second pass: scenarios that exist only in the concurrency build
@@ -185,6 +216,9 @@ S7 setup arms the interrupts after releasing global_lock|gve_main.c|/^closure_fu
 S8 the watchdog tick runs without global_lock|gve_main.c|/^closure_func_basic(timer_handler, void, gve_watchdog_task/,/^}/s/^    if (!spin_try(&adapter->global_lock))$/    if (0)/|scenario_watchdog_skips_when_locked
 S9 DQO queue create initialises the queue locks again|gve_dqo.c|s/^    init_closure_func(&tx->enqueue_task, thunk, gve_tx_enqueue_dqo);$/&\n    spin_lock_init(\&tx->ring_mtx);/;;s/^    init_closure_func(&rx->service, thunk, gve_rx_dqo_service);$/&\n    spin_lock_init(\&rx->service_lock);/|scenario_queue_locks_kept
 S10 GQI queue create initialises the queue locks again|gve_datapath.c|s/^    init_closure_func(&tx->enqueue_task, thunk, gve_tx_enqueue_gqi);$/&\n    spin_lock_init(\&tx->ring_mtx);/;;s/^    init_closure_func(&rx->service, thunk, gve_rx_service);$/&\n    spin_lock_init(\&rx->service_lock);/|scenario_queue_locks_kept
+S11 the GQI TX paths do not take ring_mtx|gve_datapath.c|s/^    spin_lock(&tx->ring_mtx);$/    (void)0;/;;s/^    spin_unlock(&tx->ring_mtx);$/    (void)0;/;;s/if (is_empty \&\& spin_try(&tx->ring_mtx)) {/if (is_empty) {/|scenario_conc_tx_gqi
+S12 the GQI RX service does not take service_lock|gve_datapath.c|s/^    spin_lock(&rx->service_lock);$/    (void)0;/;;s/^    spin_unlock(&rx->service_lock);$/    (void)0;/|scenario_conc_rx_gqi
+S13 every CPU sends on queue 0|gve_datapath.c|s/current_cpu()->id % adapter->num_queues/0/|scenario_conc_multiqueue_gqi
 "
 
 T=${MUTANT_TIMEOUT:-120}
