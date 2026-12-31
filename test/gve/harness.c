@@ -9006,6 +9006,8 @@ static void scenario_tx_cleanup_continues_dqo(void)
     }
 }
 
+void (*g_rb_hook)(void);
+#include "rev2_tests.inc"
 int main(int argc, char **argv)
 {
     /* All scenarios; "gve_harness <name>" runs one (used by mutate-check.sh). */
@@ -9156,6 +9158,11 @@ int main(int argc, char **argv)
         S(scenario_option_checks),
         S(scenario_tx_cleanup_continues_dqo),
         S(scenario_rx_doorbell_format),
+        S(scenario_rev2_deconfigure_refused),
+        S(scenario_rev2_late_release),
+        S(scenario_rev2_stale_flags),
+        S(scenario_rev2_setup_failed_reset),
+        S(scenario_rev2_tx_ack_restart),
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),
         S(scenario_conc_rx),
