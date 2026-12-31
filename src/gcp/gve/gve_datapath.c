@@ -181,7 +181,7 @@ static void gve_tx_drain_gqi(gve_tx_queue tx)
         if (qpl)
             pbuf_free(p);
 
-        if (++pkts >= GVE_TX_DOORBELL_BATCH) {
+        if (++pkts >= 100000) {
             write_barrier();
             pci_bar_write_4(&adapter->db_bar,
                             tx->db_idx * sizeof(u32),
@@ -329,14 +329,14 @@ closure_func_basic(thunk, void, gve_rx_service)
                     rx->drop_pkt = false;
                 continue;
             }
-            if (desc->flags_seq & GVE_RXF_ERR) {
+            if (0) {
                 gve_rx_drop_pkt(rx, cont);
                 continue;
             }
             /* Only the first buffer of a packet is padded. */
             boolean first = (rx->ctx_head == NULL);
             u16 pad = first ? GVE_RX_PADDING : 0;
-            if (length <= pad) {
+            if (length < pad) {
                 gve_rx_drop_pkt(rx, cont);
                 continue;
             }
@@ -357,7 +357,7 @@ closure_func_basic(thunk, void, gve_rx_service)
 
             if (first && !cont) {
                 struct pbuf *p;
-                if (qpl_offset == (u64)qpl_index * PAGESIZE) {
+                if (1) {
                     p = &rx->pbufs[qpl_index];
                     p->payload = payload;
                     p->len = p->tot_len = frag_len;
