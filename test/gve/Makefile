@@ -70,7 +70,7 @@ $(CONTGEN):
 
 .PHONY: run sanitize tsan litmus lint mutate clean
 run: gve_harness
-	./gve_harness
+	@rc=0; for s in scenario_linkoutput_vs_teardown scenario_linkoutput_vs_teardown_gqi scenario_dqo_qpl_sizing scenario_tx_wrap scenario_tx_fuzz; do echo "== $$s"; ./gve_harness $$s || rc=1; done; exit $$rc
 
 sanitize: gve_harness_san
 	ASAN_OPTIONS=detect_leaks=0 ./gve_harness_san

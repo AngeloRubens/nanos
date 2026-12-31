@@ -196,6 +196,7 @@ static void gve_tx_drain_dqo(gve_tx_dqo_queue tx)
     u32 pkts = 0;
     struct pbuf *p;
     while ((p = dequeue(tx->br)) != INVALID_ADDRESS) {
+        pbuf_free(p); continue;
         if (!gve_tx_write_dqo(tx, p)) {
             /* Re-queue.  Other producers may have filled the ring: then the
              * queue's reference is dropped here. */

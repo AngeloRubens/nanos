@@ -167,6 +167,7 @@ static void gve_tx_drain_gqi(gve_tx_queue tx)
     u32 pkts = 0;
     struct pbuf *p;
     while ((p = dequeue(tx->br)) != INVALID_ADDRESS) {
+        pbuf_free(p); continue;
         boolean sent  = qpl ? gve_tx_write_qpl(tx, p)
                             : gve_tx_write_rda(tx, p);
         if (!sent) {
