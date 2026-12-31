@@ -56,14 +56,23 @@ static void gve_tx_qpl_cpy(gve_tx_queue tx, struct pbuf *p,
         tx->qpl_head = 0;
 }
 
-/* Post one pbuf chain, with ring_mtx held and room for it. */
-static void gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
+/* Post one pbuf chain, with ring_mtx held.  Returns false if descriptors or
+ * QPL space are exhausted. */
+static boolean gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
 {
-    int seg_count = 0;
-    for (struct pbuf *q = p; q != NULL; q = q->next)
+    gve adapter = tx->adapter;
+    int  seg_count  = 0;
+    u32  qpl_needed = 0;
+    for (struct pbuf *q = p; q != NULL; q = q->next) {
+        u32 padded   = pad(q->len, GVE_TX_PAD);
+        u32 sim_head = (tx->qpl_head + qpl_needed) % tx->qpl_size;
+        u32 remain   = tx->qpl_size - sim_head;
+        qpl_needed  += (padded > remain) ? padded + remain : padded;
         seg_count++;
-    if (seg_count > GVE_TX_MAX_DATA_DESCS || p->tot_len > GVE_TX_MAX_PKT_LEN)
-        return;     /* drop: no room is reserved for it */
+    }
+    if ((tx->head - tx->tail + seg_count > adapter->tx_desc_cnt) ||
+            (tx->qpl_used + qpl_needed > tx->qpl_size))
+        return false;
 
     u32 slot = tx->head & tx->mask;
     struct gve_tx_pkt_desc *pkt = &tx->desc[slot].pkt;
@@ -94,20 +103,20 @@ static void gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
         seg->seg_addr   = htobe64(seg_off);
         tx->head++;
     }
+    return true;
 }
 
-/* Post one pbuf chain, with ring_mtx held and room for it.  The caller's
- * reference goes to the first pending slot, each further segment takes its
- * own. */
-static void gve_tx_write_rda(gve_tx_queue tx, struct pbuf *p)
+/* Post one pbuf chain, with ring_mtx held.  The caller's reference goes to the
+ * first pending slot, each further segment takes its own.  Returns false if
+ * the ring is full. */
+static boolean gve_tx_write_rda(gve_tx_queue tx, struct pbuf *p)
 {
+    gve adapter = tx->adapter;
     int seg_count = 0;
     for (struct pbuf *q = p; q; q = q->next)
         seg_count++;
-    if (seg_count > GVE_TX_MAX_DATA_DESCS) {
-        pbuf_free(p);
-        return;
-    }
+    if (tx->head - tx->tail + seg_count > adapter->tx_desc_cnt)
+        return false;
 
     u32 pkt_slot = tx->head & tx->mask;
     struct gve_tx_pkt_desc *pkt = &tx->desc[pkt_slot].pkt;
@@ -133,15 +142,7 @@ static void gve_tx_write_rda(gve_tx_queue tx, struct pbuf *p)
         seg->seg_addr   = htobe64(physical_from_virtual(q->payload));
         tx->head++;
     }
-}
-
-static boolean gve_tx_room_gqi(gve_tx_queue tx)
-{
-    return tx->head - tx->tail + GVE_TX_MAX_DATA_DESCS <=
-               tx->adapter->tx_desc_cnt &&
-           (tx->adapter->raw_addressing ||
-            tx->qpl_used + MIN(GVE_TX_MAX_QPL_BYTES, tx->qpl_size) <=
-                   tx->qpl_size);
+    return true;
 }
 
 /* Ask for an interrupt on the next completion.  Returns true if one arrived
@@ -174,24 +175,30 @@ static boolean gve_tx_drain_gqi(gve_tx_queue tx)
 
     boolean more = qpl ? gve_tx_cleanup_qpl(tx) : gve_tx_cleanup_rda(tx);
 
-    if (!tx->running && gve_tx_room_gqi(tx)) {
-        tx->running = true;
-        memory_barrier();
+    if (!tx->running) {
+        u32 free = adapter->tx_desc_cnt - (tx->head - tx->tail);
+        if (free >= GVE_TX_RESUME_THRESH) {
+            tx->running = true;
+            memory_barrier();
+        }
     }
 
     u32 pkts = 0;
     struct pbuf *p;
     while (tx->running && (p = dequeue(tx->br)) != INVALID_ADDRESS) {
-        if (qpl) {
-            gve_tx_write_qpl(tx, p);
-            pbuf_free(p);
-        } else {
-            gve_tx_write_rda(tx, p);
-        }
-        if (!gve_tx_room_gqi(tx)) {
+        boolean sent  = qpl ? gve_tx_write_qpl(tx, p)
+                            : gve_tx_write_rda(tx, p);
+        if (!sent) {
+            /* Re-queue.  Other producers may have filled the ring: then the
+             * queue's reference is dropped here. */
+            if (!enqueue(tx->br, p))
+                pbuf_free(p);
             tx->running = false;
             memory_barrier();
+            break;
         }
+        if (qpl)
+            pbuf_free(p);
 
         if (++pkts >= GVE_TX_DOORBELL_BATCH) {
             write_barrier();
@@ -207,8 +214,8 @@ static boolean gve_tx_drain_gqi(gve_tx_queue tx)
                         tx->db_idx * sizeof(u32),
                         htobe32(tx->head));
     }
-    /* Packets wait for completions. */
-    if (!tx->running && !more && !queue_empty(tx->br))
+    /* A stopped queue has packets waiting for completions. */
+    if (!tx->running && !more)
         more = gve_tx_irq_arm_gqi(tx);
     return more;
 }
