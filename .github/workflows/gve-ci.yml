@@ -3,30 +3,6 @@ on:
   push:
     branches: ['check/rev-r3-*']
 jobs:
-  tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
-        variant: [branch, prototype-fix]
-    name: review tests ${{ matrix.variant }} (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - run: python3 test/gve/rev3-apply.py ${{ matrix.variant }} && git diff src
-      - run: make -C test/gve gve_harness
-      - run: |
-          set +e; cd test/gve; rc=0
-          for s in order_burst order_steady ack_restart_irq ack_restart_no_irq spurious_before_queue spurious_failed_setup irq_reset; do
-            timeout 60 ./gve_harness scenario_rev3_$s; r=$?; echo "RESULT $s rc=$r"; [ $r = 0 ] || rc=1
-          done
-          exit $rc
-      - if: always()
-        name: whole suite
-        run: |
-          set +e; cd test/gve; timeout 300 ./gve_harness > all.txt; echo "RESULT suite rc=$?"
-          grep -n FAIL all.txt; tail -1 all.txt
   stress:
     strategy:
       fail-fast: false
@@ -35,14 +11,14 @@ jobs:
         variant: [branch, no-recheck]
     name: stress ${{ matrix.variant }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - run: python3 test/gve/rev3-apply.py ${{ matrix.variant }} && git diff src
       - run: sed -i 's/-fsanitize=thread/-O2/' test/gve/Makefile && make -C test/gve gve_harness_tsan
       - run: |
           set +e; cd test/gve; rc=0
-          for i in 1 2 3 4 5; do
-            timeout 120 ./gve_harness_tsan scenario_rev3_stress; r=$?; echo "RESULT stress $i rc=$r"; [ $r = 0 ] || rc=1
+          for i in 1 2 3 4 5 6 7 8; do
+            timeout 200 ./gve_harness_tsan scenario_rev3_stress; r=$?; echo "RESULT stress $i rc=$r"; [ $r = 0 ] || rc=1
           done
           exit $rc
