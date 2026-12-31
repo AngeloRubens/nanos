@@ -55,6 +55,8 @@ jobs:
         git config user.name ci
         git config user.email ci@localhost
         if [ ${{ matrix.variant }} = revert-large ]; then
+          # A later commit changed the same lines, so it is reverted first.
+          git revert --no-edit "$(git log --no-merges --format=%H --grep='match response header names case-insensitively' -1)"
           git revert --no-edit "$(git log --no-merges --format=%H --grep='map large buffers with small pages' -1)"
         fi
         git revert --no-edit "$(git log --no-merges --format=%H --grep="$msg" -1)"

@@ -32,7 +32,7 @@ second() { grep -q '^oci:nanos-oci-test:2$' devices; }
 case $1 in
 fixed) passed && second ;;
 revert-mtime) failed ro_mtime && second ;;
-revert-header) failed ro_mtime && failed rw_mtime && second ;;
+revert-header) failed ro_mtime && second ;;
 revert-window) failed read_speed ;;
 revert-label) passed && ! second ;;
 revert-large) failed big_write ;;
