@@ -6125,6 +6125,43 @@ static void scenario_rx_fixed_buffer_split(void)
     if (g_last_input) pbuf_free(g_last_input);
 }
 
+/* d: a burst larger than the ring, then no more sends; the device completes
+ * everything at once. */
+static void scenario_rev_tx_residue(void)
+{
+    rprintf("scenario_rev_tx_residue\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(0, 1);
+    gve_tx_queue tx = &a->tx[0];
+    enum { N = 1000 };
+    static struct pbuf *pk[N];
+    for (int i = 0; i < N; i++) {
+        pk[i] = make_pkt(64);
+        a->ndev.n.linkoutput(&a->ndev.n, pk[i]);
+    }
+    int q0 = (int)queue_length(tx->br), ticks = 0;
+    rprintf("  ring %d, %d packets, %d left in the software ring\n",
+            (int)a->tx_desc_cnt, N, q0);
+    CHECK(q0 > 0, "the burst overflowed the ring");
+    /* a received packet, as an ACK would be, does not restart the queue */
+    gqi_dev_tx_complete_all(a, tx);
+    gqi_rx_cursor = 0;
+    gqi_dev_in_packet = false;
+    gqi_dev_rx_complete(&a->rx[0], 60, 0);
+    apply((thunk)&a->rx[0].service);
+    rprintf("  after a received packet: %d left\n", (int)queue_length(tx->br));
+    while (!queue_empty(tx->br) && ticks < 100) {
+        gqi_dev_tx_complete_all(a, tx);
+        apply((timer_handler)&a->watchdog_task, (u64)0, (u64)1);
+        ticks++;
+        rprintf("  watchdog tick %d: %d left\n", ticks,
+                (int)queue_length(tx->br));
+    }
+    CHECK(ticks <= 1, "with an idle ring the software ring took %d watchdog "
+          "ticks (seconds) to drain", ticks);
+    total_processors = saved_tp;
+}
+
 int main(int argc, char **argv)
 {
     /* All scenarios; "gve_harness <name>" runs one (used by mutate-check.sh). */
@@ -6214,6 +6251,7 @@ int main(int argc, char **argv)
         S(scenario_gqi_qpl_budget),
         S(scenario_gqi_irq_before_netif_up),
         S(scenario_probe_gqi_full_drain),
+        S(scenario_rev_tx_residue),
         S(scenario_rx_chain_reuse),
         S(scenario_rx_chain_teardown),
         S(scenario_setup_retry_service),
