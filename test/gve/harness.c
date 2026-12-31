@@ -355,7 +355,6 @@ static void set_cpu(u32 id) { the_cpu.id = id; }
 /* An option the driver does not implement. */
 #define H_OPT_GQI_RDA 0x2
 #define H_DQO_COMPL_TYPE_DESC 0x4u
-#define H_OPT_DQO_QPL 0x7
 
 #define SCHED_LOG_MAX 64
 static thunk g_sched_log[SCHED_LOG_MAX];
@@ -1207,7 +1206,8 @@ static void dqo_dev_complete_pkt(dqo_device dev, u16 tag, u8 type)
 /* Build a DQO TX queue (mirrors gve_create_tx_queue_dqo init, RDA mode) */
 /* ------------------------------------------------------------------ */
 
-static void make_tx_dqo(gve adapter, gve_tx_dqo_queue tx, u16 desc_cnt)
+static void make_tx_dqo_mode(gve adapter, gve_tx_dqo_queue tx, u16 desc_cnt,
+                             boolean qpl)
 {
     tx->desc       = allocate_zero(gh, desc_cnt * sizeof(*tx->desc));
     tx->compl      = allocate_zero(gh, desc_cnt * sizeof(*tx->compl));
@@ -1234,6 +1234,22 @@ static void make_tx_dqo(gve adapter, gve_tx_dqo_queue tx, u16 desc_cnt)
     tx->tags_ntu = 0;
     tx->tags_ntc = desc_cnt;
 
+    adapter->dqo_qpl = qpl;
+    if (qpl) {
+        adapter->tx_pages_per_qpl = 64;
+        u32 qsize = adapter->tx_pages_per_qpl * PAGESIZE;
+        tx->qpl_base = allocate(gh, qsize);
+        tx->qpl_base_phys = physical_from_virtual(tx->qpl_base);
+        tx->qpl_num_slots = adapter->tx_pages_per_qpl * (PAGESIZE / GVE_DQO_BUF_SIZE);
+        tx->qpl_slot_list = allocate(gh, tx->qpl_num_slots * sizeof(*tx->qpl_slot_list));
+        for (u32 i = 0; i < tx->qpl_num_slots; i++)
+            tx->qpl_slot_list[i] = (u16)i;
+        tx->qpl_slot_head = tx->qpl_slot_tail = 0;
+        tx->qpl_free_slots = tx->qpl_num_slots;
+        tx->tag_qpl_slots = allocate(gh, desc_cnt * sizeof(*tx->tag_qpl_slots));
+        tx->tag_qpl_n = allocate_zero(gh, desc_cnt * sizeof(*tx->tag_qpl_n));
+    }
+
     gve_tx_init_dqo(tx);
 
     /* wire the device model to this queue's completion ring */
@@ -1241,6 +1257,11 @@ static void make_tx_dqo(gve adapter, gve_tx_dqo_queue tx, u16 desc_cnt)
     the_dev.tx_compl_mask = desc_cnt - 1;
     the_dev.tx_compl_tail = 0;
     the_dev.tx_compl_gen = 1;
+}
+
+static void make_tx_dqo(gve adapter, gve_tx_dqo_queue tx, u16 desc_cnt)
+{
+    make_tx_dqo_mode(adapter, tx, desc_cnt, false);
 }
 
 static gve make_adapter_common(void)
@@ -1261,6 +1282,7 @@ static gve make_adapter(void)                 /* DQO */
 {
     gve adapter = make_adapter_common();
     adapter->dqo = true;
+    adapter->dqo_qpl = false;
     return adapter;
 }
 
@@ -1268,6 +1290,7 @@ static gve make_adapter_gqi(void)
 {
     gve adapter = make_adapter_common();
     adapter->dqo = false;
+    adapter->dqo_qpl = false;
     adapter->tx_desc_cnt = 256;
     adapter->rx_desc_cnt = 256;
     return adapter;
@@ -1405,8 +1428,15 @@ static u32 rx_buf_cursor[GVE_MAX_IO_QUEUES];    /* next buf_ring entry to consum
 static u32 rx_compl_cursor[GVE_MAX_IO_QUEUES];  /* next compl_ring entry to write */
 static u8  rx_compl_gen[GVE_MAX_IO_QUEUES];     /* device generation bit */
 
-static void make_rx_dqo(gve adapter, gve_rx_dqo_queue rx, u16 num_bufs)
+static void make_rx_dqo_mode(gve adapter, gve_rx_dqo_queue rx, u16 num_bufs,
+                             boolean qpl)
 {
+    adapter->dqo_qpl = qpl;
+    if (qpl) {
+        u32 pages = (num_bufs * GVE_DQO_BUF_SIZE + PAGESIZE - 1) >> PAGELOG;
+        rx->qpl_base = allocate(gh, pages * PAGESIZE);
+        rx->qpl_base_phys = physical_from_virtual(rx->qpl_base);
+    }
     rx->pbufs     = allocate_zero(gh, num_bufs * sizeof(*rx->pbufs));
     rx->free_ids  = allocate(gh, num_bufs * sizeof(*rx->free_ids));
     rx->buf_ring  = allocate_zero(gh, num_bufs * sizeof(*rx->buf_ring));
@@ -1438,6 +1468,11 @@ static void make_rx_dqo(gve adapter, gve_rx_dqo_queue rx, u16 num_bufs)
     rx_compl_gen[rx->idx] = 1;
 }
 
+static void make_rx_dqo(gve adapter, gve_rx_dqo_queue rx, u16 num_bufs)
+{
+    make_rx_dqo_mode(adapter, rx, num_bufs, false);
+}
+
 /* Device consumes the next posted buffer and writes a completion for it. */
 static void dqo_dev_rx_complete(gve_rx_dqo_queue rx, u16 len, boolean eop,
                                 boolean err)
@@ -1445,6 +1480,12 @@ static void dqo_dev_rx_complete(gve_rx_dqo_queue rx, u16 len, boolean eop,
     u16 q = rx->idx;
     u16 buf_id = rx->buf_ring[rx_buf_cursor[q] & rx->mask].buf_id;
     rx_buf_cursor[q]++;
+    /* DQO-QPL: the device writes the payload into the registered slot the
+     * driver will copy out. */
+    if (rx->adapter->dqo_qpl && !err && len) {
+        u8 *dst = (u8 *)rx->qpl_base + (u64)buf_id * GVE_DQO_BUF_SIZE;
+        for (u16 i = 0; i < len; i++) dst[i] = (u8)(i + 7);
+    }
     u32 slot = rx_compl_cursor[q] & rx->mask;
     struct gve_rx_compl_desc_dqo *c = &rx->compl_ring[slot];
     c->buf_id   = buf_id;
@@ -1623,6 +1664,40 @@ static void scenario_rx_alloc_fail(void)
     gve_rx_dqo_fill(rx);             /* recovers, posts more */
     CHECK(rx->buf_head > 5, "fill resumes after allocations recover");
     free_rx_dqo(rx);
+}
+
+/* Scenario 9: DQO-QPL TX bounces the payload into a registered slot, frees
+ * the pbuf inline, and returns the slot on completion. */
+static void scenario_tx_qpl(void)
+{
+    rprintf("scenario_tx_qpl\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo_mode(adapter, tx, 256, true);
+    int live_before = pbufs_live;
+    u32 slots_before = tx->qpl_free_slots;
+
+    struct pbuf *p = make_pkt(128);
+    /* fill the payload with a known pattern to verify the bounce copy */
+    for (int i = 0; i < 128; i++) ((u8 *)p->payload)[i] = (u8)(i + 1);
+
+    u16 tag = send_pkt(tx, adapter, p);
+    CHECK(p->ref == 1, "QPL frees the driver's ref inline (1 left), got %d", p->ref);
+    CHECK(tx->qpl_free_slots == slots_before - 1, "one bounce slot taken");
+    CHECK(tx->tag_qpl_n[tag] == 1, "one slot recorded for the tag");
+    u16 sid = tx->tag_qpl_slots[tag][0];
+    u8 *bounce = (u8 *)tx->qpl_base + (u64)sid * GVE_DQO_BUF_SIZE;
+    boolean copied = true;
+    for (int i = 0; i < 128; i++) if (bounce[i] != (u8)(i + 1)) copied = false;
+    CHECK(copied, "payload bounce-copied into the QPL slot");
+
+    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+    run_cleanup(tx);
+    CHECK(tx->qpl_free_slots == slots_before, "bounce slot returned on completion");
+    CHECK(tx->tag_qpl_n[tag] == 0, "slot record cleared");
+
+    pbuf_free(p);
+    CHECK(pbufs_live == live_before, "no pbuf leak (QPL)");
 }
 
 /* Scenario 10: alternate-miss encoding (a PKT-type completion whose
@@ -1952,6 +2027,28 @@ static void scenario_gqi_rx_qpl(void)
     CHECK(rx->tail == 1, "completion consumed");
 }
 
+/* Scenario 18: DQO-QPL RX copies the payload out of the registered slot
+ * into a fresh pbuf and recycles the buffer id. */
+static void scenario_dqo_rx_qpl(void)
+{
+    rprintf("scenario_dqo_rx_qpl\n");
+    gve adapter = make_adapter();
+    adapter->dqo_qpl = true;
+    gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+    make_rx_dqo_mode(adapter, rx, 256, true);
+    int delivered_before = rx_delivered;
+    int live_before = pbufs_live;
+
+    gve_rx_dqo_fill(rx);                 /* posts QPL slots, no pbufs */
+    CHECK(pbufs_live == live_before, "QPL fill allocates no pbufs");
+
+    dqo_dev_rx_complete(rx, 128, true, false);
+    run_rx_service(rx);
+    CHECK(rx_delivered == delivered_before + 1, "dqo-qpl rx delivered (copied out)");
+    CHECK(rx->compl_head == 1, "completion consumed");
+    CHECK(pbufs_live == live_before, "copy-out pbuf freed on delivery");
+}
+
 /* ------------------------------------------------------------------ */
 /* Device negotiation / fallback (gve_adminq.c, third TU)               */
 /* ------------------------------------------------------------------ */
@@ -1988,17 +2085,17 @@ static void scenario_negotiate_formats(void)
     /* No options at all -> GQI-QPL fallback (the common case on older
      * devices; the allocate_zero fix makes this deterministic). */
     gve a = negotiate(NULL, 0);
-    CHECK(!a->dqo,
+    CHECK(!a->dqo && !a->dqo_qpl,
           "no options -> GQI-QPL fallback (all format flags false)");
     CHECK(!a->rss_supported, "no RSS option -> rss_supported false");
 
     u16 o_dqo_rda[] = { GVE_DEV_OPT_ID_DQO_RDA };
     a = negotiate(o_dqo_rda, 1);
-    CHECK(a->dqo, "DQO_RDA option -> DQO-RDA");
+    CHECK(a->dqo && !a->dqo_qpl, "DQO_RDA option -> DQO-RDA");
 
-    u16 o_dqo_qpl[] = { H_OPT_DQO_QPL };
+    u16 o_dqo_qpl[] = { GVE_DEV_OPT_ID_DQO_QPL };
     a = negotiate(o_dqo_qpl, 1);
-    CHECK(!a->dqo, "DQO_QPL option ignored -> GQI-QPL");
+    CHECK(a->dqo && a->dqo_qpl, "DQO_QPL option -> DQO-QPL");
 
     u16 o_gqi_rda[] = { H_OPT_GQI_RDA };
     a = negotiate(o_gqi_rda, 1);
@@ -2020,19 +2117,19 @@ static void scenario_negotiate_formats(void)
     CHECK(a->rss_supported, "RSS_CONFIG option -> rss_supported");
     CHECK(!a->dqo, "RSS option alone keeps GQI-QPL");
 
-    /* A non-empty option payload that looks like an option header: an option walk
+    /* A non-empty option payload that looks like a DQO-QPL header: an option walk
      * that does not skip payloads selects the wrong format. */
     u16 o_payload[] = { H_OPT_GQI_RDA, GVE_DEV_OPT_ID_DQO_RDA,
                         GVE_DEV_OPT_ID_RSS_CONFIG };
     zero(g_desc_opt_data, sizeof(g_desc_opt_data));
     g_desc_opt_len[0] = 8;
     g_desc_opt_data[0][0] = 0x00;           /* option_id 0x0007 (DQO-QPL) */
-    g_desc_opt_data[0][1] = H_OPT_DQO_QPL;
+    g_desc_opt_data[0][1] = GVE_DEV_OPT_ID_DQO_QPL;
     g_desc_opt_len[1] = 8;
     g_desc_opt_data[1][0] = 0xff;
     a = negotiate(o_payload, 3);
     desc_model_reset();
-    CHECK(a->dqo,
+    CHECK(a->dqo && !a->dqo_qpl,
           "DQO-RDA found behind a payload-carrying option, and the payload "
           "was not parsed as an option of its own");
     CHECK(a->rss_supported,
@@ -2193,7 +2290,7 @@ static void scenario_lifecycle(void)
     CHECK(ok, "probe matched and brought the device up to netif_add");
 
     gve adapter = g_life_netif->state;
-    CHECK(adapter->dqo, "negotiated DQO-RDA");
+    CHECK(adapter->dqo && !adapter->dqo_qpl, "negotiated DQO-RDA");
 
     /* net.c applies the setup closure once the config tuple is available */
     boolean up = apply((netif_dev_setup)&adapter->ndev.setup, (tuple)0);
@@ -3060,6 +3157,37 @@ static void scenario_rx_gqi_edge(void)
     CHECK(rx_delivered == delivered_at + 1, "rejected GQI packet reached input once");
 }
 
+/* Scenario 42: DQO-QPL RX error and copy allocation failure inside a chain. */
+static void scenario_rx_dqo_qpl_edge(void)
+{
+    rprintf("scenario_rx_dqo_qpl_edge\n");
+    gve adapter = make_adapter();
+    gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+    make_rx_dqo_mode(adapter, rx, 256, true);    /* DQO-QPL */
+    int delivered_before = rx_delivered;
+    gve_rx_dqo_fill(rx);
+
+    /* error fragment (!EOP) drops and arms drop_pkt; the following buffer
+     * takes the QPL drop-recycle branch; EOP clears the drop. */
+    dqo_dev_rx_complete(rx, 1400, false, true);    /* frag 1: error, !EOP */
+    dqo_dev_rx_complete(rx, 600,  true,  false);   /* frag 2: recycled, EOP */
+    run_rx_service(rx);
+    CHECK(rx->drop_pkt == false, "QPL drop-to-EOP cleared at end of packet");
+    CHECK(rx_delivered == delivered_before, "QPL error fragment dropped");
+
+    /* good fragment then a continuation whose copy-out alloc fails. */
+    int delivered1 = rx_delivered;
+    dqo_dev_rx_complete(rx, 1400, false, false);   /* frag 1: copied, ctx_head */
+    dqo_dev_rx_complete(rx, 600,  true,  false);   /* frag 2: copy will fail */
+    pbuf_alloc_fail_after = 1;          /* frag 1 copy ok, frag 2 fails */
+    run_rx_service(rx);
+    pbuf_alloc_fail_after = -1;
+    CHECK(rx_delivered == delivered1, "QPL continuation alloc fail dropped");
+    CHECK(rx->ctx_head == NULL, "QPL partial chain freed on alloc fail");
+
+    free_rx_dqo(rx);
+}
+
 /* Scenario 43: move the allocation failure one step deeper each time, through
  * every queue-create error path of the four formats. */
 static void sweep_setup_fail(u16 opt)
@@ -3088,6 +3216,7 @@ static void scenario_setup_fail_sweep(void)
 {
     rprintf("scenario_setup_fail_sweep\n");
     sweep_setup_fail(GVE_DEV_OPT_ID_DQO_RDA);
+    sweep_setup_fail(GVE_DEV_OPT_ID_DQO_QPL);
     sweep_setup_fail(0);                       /* GQI-QPL */
 }
 
@@ -3418,22 +3547,22 @@ static void scenario_gqi_rx_midchain(void)
     CHECK(rx_delivered == delivered_at + 1, "rejected GQI chain reached input once");
 }
 
-/* Scenario 48: DQO error inside a chain and the generation flip at wrap. */
+/* Scenario 48: DQO-QPL error inside a chain and the generation flip at wrap. */
 static void scenario_dqo_rx_more(void)
 {
     rprintf("scenario_dqo_rx_more\n");
 
-    /* good fragment then an error fragment (ctx_head was set). */
+    /* QPL: good fragment then an error fragment (ctx_head was set). */
     {
         gve adapter = make_adapter();
         gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
-        make_rx_dqo(adapter, rx, 256);
+        make_rx_dqo_mode(adapter, rx, 256, true);   /* DQO-QPL */
         gve_rx_dqo_fill(rx);
         dqo_dev_rx_complete(rx, 1400, false, false);  /* frag 1: copied */
         dqo_dev_rx_complete(rx, 600,  false, true);   /* frag 2: error */
         dqo_dev_rx_complete(rx, 1,    true,  false);  /* EOP, recycled */
         run_rx_service(rx);
-        CHECK(rx->ctx_head == NULL, "error on a started chain freed the partial");
+        CHECK(rx->ctx_head == NULL, "QPL error on a started chain freed the partial");
         free_rx_dqo(rx);
     }
 
@@ -3591,7 +3720,7 @@ static int pbuf_chain_len(struct pbuf *p)
 }
 
 /* Scenario 50: a frame split over several 2 KB buffers is reassembled with the
- * right length, in DQO-RDA and GQI. */
+ * right length, in DQO-RDA, DQO-QPL and GQI. */
 static void scenario_rx_fixed_buffer_split(void)
 {
     rprintf("scenario_rx_fixed_buffer_split\n");
@@ -3622,6 +3751,28 @@ static void scenario_rx_fixed_buffer_split(void)
         free_rx_dqo(rx);
     }
 
+    /* DQO-QPL (copy-out path). */
+    {
+        gve adapter = make_adapter();
+        gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
+        make_rx_dqo_mode(adapter, rx, 256, true);
+        gve_rx_dqo_fill(rx);
+        g_input_hold = 1; g_last_input = NULL;
+        dqo_dev_rx_complete(rx, full, false, false);
+        dqo_dev_rx_complete(rx, full, false, false);
+        dqo_dev_rx_complete(rx, full, false, false);
+        dqo_dev_rx_complete(rx, full, false, false);
+        dqo_dev_rx_complete(rx, tail, true,  false);
+        run_rx_service(rx);
+        g_input_hold = 0;
+        CHECK(g_last_input_totlen == expect,
+              "DQO-QPL 5-buffer split reassembled to %u, got %u",
+              expect, g_last_input_totlen);
+        CHECK(pbuf_chain_len(g_last_input) == 5, "DQO-QPL chain has 5 buffers");
+        if (g_last_input) pbuf_free(g_last_input);
+        free_rx_dqo(rx);
+    }
+
     /* Only the first GQI fragment loses the 2-byte pad. */
     {
         gve adapter = make_adapter_gqi();
@@ -3642,6 +3793,39 @@ static void scenario_rx_fixed_buffer_split(void)
         CHECK(pbuf_chain_len(g_last_input) == 4, "GQI chain has 4 buffers");
         if (g_last_input) pbuf_free(g_last_input);
     }
+}
+
+/* Scenario 51: DQO-QPL drops a segment larger than a bounce slot and the queue
+ * stays usable. */
+static void scenario_tx_qpl_oversize(void)
+{
+    rprintf("scenario_tx_qpl_oversize\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo_mode(adapter, tx, 256, true);      /* DQO-QPL */
+    int live_before = pbufs_live;
+    int free0 = (int)(tx->tags_ntc - tx->tags_ntu);
+    u32 slots0 = tx->qpl_free_slots;
+
+    struct pbuf *p = make_pkt(GVE_DQO_BUF_SIZE + 1000);   /* 3 KB > 2 KB slot */
+    err_t e = gve_linkoutput_dqo(&adapter->ndev.n, p);
+    CHECK(e == ERR_OK, "QPL oversize linkoutput accepts then drops, returns OK");
+    CHECK(tx->head == 0, "no descriptors written for the oversize segment");
+    CHECK((int)(tx->tags_ntc - tx->tags_ntu) == free0, "no tag consumed");
+    CHECK(tx->qpl_free_slots == slots0, "no bounce slot taken");
+    CHECK(tx->running == true, "queue not wedged by the oversize drop");
+    CHECK(p->ref == 1, "driver released its ref on the dropped segment");
+
+    /* the queue still works: a normal packet goes through afterwards. */
+    struct pbuf *q = make_pkt(128);
+    u16 tag = send_pkt(tx, adapter, q);
+    CHECK(tx->head == 2, "a normal packet sends after the oversize drop");
+    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
+    run_cleanup(tx);
+
+    pbuf_free(p);
+    pbuf_free(q);
+    CHECK(pbufs_live == live_before, "no leak across oversize drop + normal send");
 }
 
 /* Scenario 53: a ring-size backoff does not shrink later setups. */
@@ -3774,6 +3958,9 @@ static void scenario_setup_dev_status_error(void)
         { 0,                          GVE_ADMINQ_REGISTER_PAGE_LIST },
         { GVE_DEV_OPT_ID_DQO_RDA,     GVE_ADMINQ_CREATE_TX_QUEUE },
         { GVE_DEV_OPT_ID_DQO_RDA,     GVE_ADMINQ_CREATE_RX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_QPL,     GVE_ADMINQ_CREATE_TX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_QPL,     GVE_ADMINQ_CREATE_RX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_QPL,     GVE_ADMINQ_REGISTER_PAGE_LIST },
     };
     /* both statuses the device used on real hardware: INVALID_ARGUMENT
      * (-9, 0xfffffff7) and FAILED_PRECONDITION (-11, 0xfffffff5) */
@@ -4902,28 +5089,31 @@ static void scenario_ring_sizes(void)
     for (unsigned s = 0; s < sizeof(sizes)/sizeof(sizes[0]); s++) {
         u16 n = sizes[s];
 
-        /* DQO TX + RX. */
-        {
+        /* DQO-RDA and DQO-QPL TX + RX. */
+        for (int qpl = 0; qpl <= 1; qpl++) {
             gve adapter = make_adapter();
             gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
             gve_rx_dqo_queue rx = &adapter->rx_dqo[0];
             int live = pbufs_live;
-            make_tx_dqo(adapter, tx, n);
+            make_tx_dqo_mode(adapter, tx, n, qpl);
             struct pbuf *p = make_pkt(100);
             u16 tag = send_pkt(tx, adapter, p);
-            CHECK(tx->head >= 2, "DQO TX size %u: descriptors written", n);
+            CHECK(tx->head >= 2, "DQO%s TX size %u: descriptors written",
+                  qpl ? ss("-QPL") : ss("-RDA"), n);
             dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
             run_cleanup(tx);
             pbuf_free(p);
 
-            make_rx_dqo(adapter, rx, n);
+            make_rx_dqo_mode(adapter, rx, n, qpl);
             gve_rx_dqo_fill(rx);
             int d = rx_delivered;
             dqo_dev_rx_complete(rx, 100, true, false);
             run_rx_service(rx);
-            CHECK(rx_delivered == d + 1, "DQO RX size %u: packet delivered", n);
+            CHECK(rx_delivered == d + 1, "DQO%s RX size %u: packet delivered",
+                  qpl ? ss("-QPL") : ss("-RDA"), n);
             free_rx_dqo(rx);
-            CHECK(pbufs_live == live, "DQO size %u: no leak", n);
+            CHECK(pbufs_live == live, "DQO%s size %u: no leak",
+                  qpl ? ss("-QPL") : ss("-RDA"), n);
         }
 
         /* GQI TX + RX. */
@@ -5185,6 +5375,124 @@ static void scenario_gqi_slot_clamp(void)
     CHECK(a->rx[0].mask == 127,
           "RX ring mask is %d, ring would address past the 128-entry data ring",
           a->rx[0].mask);
+
+    total_processors = saved_tp;
+}
+
+/* Bring up DQO-QPL (descriptor reporting NO TX pages) and send one packet;
+ * report whether the queue accepted it. */
+static boolean dqo_qpl_send_one(gve a, struct pbuf **kept)
+{
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    struct pbuf *p = make_pkt(100);
+    *kept = p;
+    a->ndev.n.linkoutput(&a->ndev.n, p);
+    return tx->head != 0;
+}
+
+/* Scenario 76: DQO-QPL page lists provide a slot per tag and respect
+ * max_registered_pages. */
+static void scenario_dqo_qpl_sizing(void)
+{
+    rprintf("scenario_dqo_qpl_sizing\n");
+    int saved_tp = total_processors;
+
+    /* (a) descriptor reports no TX pages. */
+    qpl_model_reset();
+    g_desc_tx_pages = 0;
+    gve a = bring_up(GVE_DEV_OPT_ID_DQO_QPL, 1);
+    desc_model_reset();
+    CHECK(a->dqo && a->dqo_qpl, "negotiated DQO-QPL");
+    if (CHECK_RUNNING(a)) {
+        gve_tx_dqo_queue tx = &a->tx_dqo[0];
+        int live_before = pbufs_live;
+        CHECK(tx->qpl_num_slots >= a->tx_desc_cnt,
+              "TX QPL has %d bounce slots for %d descriptors; with "
+              "tx_pages_per_qpl == 0 the driver must size it itself",
+              (int)tx->qpl_num_slots, (int)a->tx_desc_cnt);
+        struct pbuf *p;
+        boolean sent = dqo_qpl_send_one(a, &p);
+        CHECK(sent, "packet accepted by the DQO-QPL TX queue (head %d, "
+              "running %d)", (int)tx->head, (int)tx->running);
+        gve_teardown_queues(a);     /* releases anything the driver kept */
+        pbuf_free(p);
+        CHECK(pbufs_live == live_before, "no pbuf leak (a)");
+    }
+
+    /* (b) the device caps the registered pages below what the queue pair
+     * needs (2 KB buffers: 128 pages of TX bounce + 128 pages of RX). */
+    qpl_model_reset();
+    g_desc_tx_pages = 0;
+    g_desc_max_reg_pages = 100;
+    gve b = bring_up(GVE_DEV_OPT_ID_DQO_QPL, 1);
+    desc_model_reset();
+    CHECK(g_reg_pages_peak <= 100,
+          "driver asked the device to register %d pages in total, over the "
+          "device's max_registered_pages of 100", (int)g_reg_pages_peak);
+    if (CHECK_RUNNING(b)) {
+        gve_tx_dqo_queue tx = &b->tx_dqo[0];
+        int live_before = pbufs_live;
+        struct pbuf *p;
+        boolean sent = dqo_qpl_send_one(b, &p);
+        CHECK(sent, "packet accepted when the page limit shrinks the QPLs "
+              "(head %d)", (int)tx->head);
+        gve_teardown_queues(b);
+        pbuf_free(p);
+        CHECK(pbufs_live == live_before, "no pbuf leak (b)");
+    }
+    qpl_model_reset();
+
+    /* (c) asymmetric rings must shrink independently: TX already at its
+     * minimum must not prevent RX from fitting the registered-page limit. */
+    g_desc_tx_entries = GVE_MIN_RING_SIZE;
+    g_desc_rx_entries = 256;
+    g_desc_max_reg_pages = 100;
+    gve c = bring_up(GVE_DEV_OPT_ID_DQO_QPL, 1);
+    desc_model_reset();
+    CHECK(g_reg_pages_peak <= 100, "asymmetric rings exceeded the page limit");
+    /* only the ring that has to shrink does: TX stays at its minimum, RX is
+     * halved once (32 + 64 pages fit 100) */
+    CHECK(c->tx_desc_cnt == GVE_MIN_RING_SIZE && c->rx_desc_cnt == 128,
+          "asymmetric rings: TX %d (want %d), RX %d (want 128)",
+          (int)c->tx_desc_cnt, GVE_MIN_RING_SIZE, (int)c->rx_desc_cnt);
+    if (CHECK_RUNNING(c))
+        gve_teardown_queues(c);
+    qpl_model_reset();
+
+    /* (d) a device unable to fit even one minimum-size pair must fail
+     * before registering any pages, rather than submitting an excess QPL. */
+    g_desc_max_reg_pages = GVE_MIN_RING_SIZE - 1;
+    gve d = bring_up(GVE_DEV_OPT_ID_DQO_QPL, 1);
+    desc_model_reset();
+    CHECK(!(d->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)),
+          "setup accepted a page budget below one minimum queue pair");
+    CHECK(g_reg_pages_peak == 0, "impossible budget attempted page registration");
+    qpl_model_reset();
+
+    /* (e) page budgets are 64-bit: capping queue count must precede any
+     * narrowing conversion, even when the quotient is larger than u32. */
+    g_desc_max_reg_pages = ((u64)1 << 32) * GVE_MIN_RING_SIZE;
+    gve e = bring_up(GVE_DEV_OPT_ID_DQO_QPL, 4);
+    desc_model_reset();
+    CHECK(e->num_queues == 4, "large page budget truncated the queue count");
+    if (CHECK_RUNNING(e))
+        gve_teardown_queues(e);
+    qpl_model_reset();
+
+    /* (f) Room for two minimum queue pairs: create two, not four. */
+    u32 min_pair = 2 * ((GVE_MIN_RING_SIZE * GVE_DQO_BUF_SIZE + PAGESIZE - 1) /
+                        PAGESIZE);       /* TX + RX pages at minimum size */
+    g_desc_max_reg_pages = 2 * min_pair + 10;
+    gve f = bring_up(GVE_DEV_OPT_ID_DQO_QPL, 4);
+    desc_model_reset();
+    CHECK(f->num_queues == 2,
+          "page budget of two minimum pairs gave %d queues", (int)f->num_queues);
+    CHECK(g_reg_pages_peak <= 2 * min_pair + 10,
+          "driver asked the device to register %d pages in total, over the "
+          "budget of %d", (int)g_reg_pages_peak, (int)(2 * min_pair + 10));
+    if (CHECK_RUNNING(f))
+        gve_teardown_queues(f);
+    qpl_model_reset();
 
     total_processors = saved_tp;
 }
@@ -5998,7 +6306,7 @@ static void scenario_describe_zeroed(void)
     CHECK(g_desc_addr != 0 && g_desc_addr == g_poisoned_addr,
           "the poisoned page is the descriptor page (poisoned %d, described %d)",
           g_poisoned_addr != 0, g_desc_addr != 0);
-    CHECK(!a->dqo,
+    CHECK(!a->dqo && !a->dqo_qpl,
           "options the device never wrote were read from the page the driver "
           "handed over (dqo %d)", (int)a->dqo);
     if (CHECK_RUNNING(a))
@@ -6395,7 +6703,7 @@ static void check_deferred_blocks(gve a, int fmt, u32 op, int stuck)
 }
 
 static const u16 g_reset_formats[] = {
-    0, GVE_DEV_OPT_ID_DQO_RDA
+    0, GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_DQO_QPL
 };
 
 /* Scenario 92: admin timeout during reset teardown, all formats. */
@@ -6482,7 +6790,8 @@ static void scenario_reset_rebuild_timeout(void)
     for (unsigned f = 0; f < sizeof(g_reset_formats) / sizeof(g_reset_formats[0]); f++) {
         for (unsigned k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
             if (ops[k] == GVE_ADMINQ_GET_PTYPE_MAP &&
-                g_reset_formats[f] != GVE_DEV_OPT_ID_DQO_RDA)
+                g_reset_formats[f] != GVE_DEV_OPT_ID_DQO_RDA &&
+                g_reset_formats[f] != GVE_DEV_OPT_ID_DQO_QPL)
                 continue;
             for (int stuck = 0; stuck < 2; stuck++) {
                 gve a = bring_up_rec(g_reset_formats[f], 1);
@@ -6540,24 +6849,27 @@ static void scenario_reset_rss_timeout(void)
 {
     rprintf("scenario_reset_rss_timeout\n");
     int saved_tp = total_processors;
-    for (int stuck = 0; stuck < 2; stuck++) {
-        const u16 opts[] = { GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_RSS_CONFIG };
-        gve a = bring_up_opts_rec(opts, 2, 1);
-        CHECK(a->rss_supported, "RSS supported");
-        g_adminq_noanswer_op = GVE_ADMINQ_CONFIGURE_RSS;
-        g_pfn_hold = 1;
-        g_pfn_hold_on_reg = stuck ? -1 : 1;
-        g_pfn0_stomp = true;
-        reset_logged(a);
-        g_pfn0_stomp = false;
-        reset_knobs_clear();
-        g_adminq_noanswer_op = 0;
-        CHECK(gve_dead(a), "stuck %d: a reset whose RSS command "
-              "timed out leaves the adapter dead", stuck);
-        int st = ev_first(EV_STALL, false, 0);
-        CHECK(st >= 0 && g_nev < EV_MAX, "the device stalled on "
-              "CONFIGURE_RSS (%d, %d events)", st, g_nev);
-        check_deferred_blocks(a, 0, GVE_ADMINQ_CONFIGURE_RSS, stuck);
+    static const u16 first[] = { GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_DQO_QPL };
+    for (int f = 0; f < 2; f++) {
+        for (int stuck = 0; stuck < 2; stuck++) {
+            const u16 opts[] = { first[f], GVE_DEV_OPT_ID_RSS_CONFIG };
+            gve a = bring_up_opts_rec(opts, 2, 1);
+            CHECK(a->rss_supported, "RSS supported");
+            g_adminq_noanswer_op = GVE_ADMINQ_CONFIGURE_RSS;
+            g_pfn_hold = 1;
+            g_pfn_hold_on_reg = stuck ? -1 : 1;
+            g_pfn0_stomp = true;
+            reset_logged(a);
+            g_pfn0_stomp = false;
+            reset_knobs_clear();
+            g_adminq_noanswer_op = 0;
+            CHECK(gve_dead(a), "fmt %d stuck %d: a reset whose RSS command "
+                  "timed out leaves the adapter dead", f, stuck);
+            int st = ev_first(EV_STALL, false, 0);
+            CHECK(st >= 0 && g_nev < EV_MAX, "fmt %d: the device stalled on "
+                  "CONFIGURE_RSS (%d, %d events)", f, st, g_nev);
+            check_deferred_blocks(a, f, GVE_ADMINQ_CONFIGURE_RSS, stuck);
+        }
     }
     total_processors = saved_tp;
 }
@@ -6968,6 +7280,9 @@ static void scenario_setup_cmd_timeout(void)
         { 0,                      GVE_ADMINQ_CREATE_RX_QUEUE },
         { GVE_DEV_OPT_ID_DQO_RDA, GVE_ADMINQ_CREATE_TX_QUEUE },
         { GVE_DEV_OPT_ID_DQO_RDA, GVE_ADMINQ_CREATE_RX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_REGISTER_PAGE_LIST },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_CREATE_TX_QUEUE },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_CREATE_RX_QUEUE },
     };
     int saved_tp = total_processors;
     for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
@@ -7030,8 +7345,8 @@ static void scenario_teardown_order(void)
     static const int nqs[] = { 2, 4 };
     for (unsigned f = 0; f < N_FORMATS; f++) {
         sstring fmt = f == 0 ? ss("GQI-QPL") :
-                      ss("DQO-RDA");
-        boolean qpl = (f == 0);
+                      f == 1 ? ss("DQO-RDA") : ss("DQO-QPL");
+        boolean qpl = (f == 0 || f == 2);
         for (unsigned i = 0; i < 2; i++) {
             int nq = nqs[i];
 
@@ -7255,9 +7570,9 @@ static void scenario_failed_setup_link_task(void)
 static void scenario_unregister_refused_leak(void)
 {
     rprintf("scenario_unregister_refused_leak\n");
-    static const u16 fmts[] = { 0 };
-    for (unsigned f = 0; f < 1; f++) {
-        sstring fmt = ss("GQI-QPL");
+    static const u16 fmts[] = { 0, GVE_DEV_OPT_ID_DQO_QPL };
+    for (unsigned f = 0; f < 2; f++) {
+        sstring fmt = f == 0 ? ss("GQI-QPL") : ss("DQO-QPL");
         /* teardown */
         qpl_model_reset();
         u64 live0 = g_contig_live;
@@ -7672,6 +7987,8 @@ static void scenario_reset_refused_teardown(void)
         { 0 /* GQI-QPL */,        GVE_ADMINQ_UNREGISTER_PAGE_LIST },
         { 0,                      GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES },
         { GVE_DEV_OPT_ID_DQO_RDA, GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_UNREGISTER_PAGE_LIST },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES },
     };
     int saved_tp = total_processors;
     for (unsigned si = 0; si < N_REFUSALS; si++) {
@@ -7877,6 +8194,9 @@ static void scenario_setup_refused_after_register(void)
         { 0 /* GQI-QPL */,        GVE_ADMINQ_CREATE_TX_QUEUE,     0 },
         { 0,                      GVE_ADMINQ_REGISTER_PAGE_LIST,  1 },
         { 0,                      GVE_ADMINQ_CREATE_RX_QUEUE,     0 },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_CREATE_TX_QUEUE,     0 },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_REGISTER_PAGE_LIST,  1 },
+        { GVE_DEV_OPT_ID_DQO_QPL, GVE_ADMINQ_CREATE_RX_QUEUE,     0 },
     };
     int saved_tp = total_processors;
     for (unsigned si = 0; si < N_REFUSALS; si++) {
@@ -8066,7 +8386,7 @@ static void scenario_format_queue_matrix(void)
     int saved_tp = total_processors;
     for (unsigned f = 0; f < N_FORMATS; f++) {
         sstring fmt = f == 0 ? ss("GQI-QPL") :
-                      ss("DQO-RDA");
+                      f == 1 ? ss("DQO-RDA") : ss("DQO-QPL");
         for (unsigned i = 0; i < 2 * sizeof(nqs) / sizeof(nqs[0]); i++) {
             int nq = nqs[i % 3];
             /* the vectors of a VM with exactly 2*nq + 1, and of a larger one
@@ -8110,6 +8430,19 @@ static void scenario_format_queue_matrix(void)
         }
     }
 
+    /* 2048-entry DQO-QPL page lists exceed 2 MiB: the rings are halved. */
+    g_desc_tx_entries = g_desc_rx_entries = 2048;
+    g_contig_rejects = 0;
+    gve big = bring_up_msix(GVE_DEV_OPT_ID_DQO_QPL, 1, 3);
+    desc_model_reset();
+    if (CHECK_RUNNING(big)) {
+        CHECK(g_contig_rejects >= 1, "DQO-QPL 2048: the driver asked for a "
+              "block above 2 MiB and was refused (%d)", (int)g_contig_rejects);
+        CHECK(big->tx_desc_cnt == 1024 && big->rx_desc_cnt == 1024,
+              "DQO-QPL 2048: the rings were halved once, to the 2 MiB block "
+              "(TX %u RX %u)", (u32)big->tx_desc_cnt, (u32)big->rx_desc_cnt);
+        gve_teardown_queues(big);
+    }
     total_processors = saved_tp;
 }
 
@@ -8652,7 +8985,9 @@ static boolean option_used(gve a, u16 id)
 {
     switch (id) {
     case GVE_DEV_OPT_ID_DQO_RDA:
-        return a->dqo;
+        return a->dqo && !a->dqo_qpl;
+    case GVE_DEV_OPT_ID_DQO_QPL:
+        return a->dqo_qpl;
     default:
         return a->rss_supported;
     }
@@ -8660,7 +8995,7 @@ static boolean option_used(gve a, u16 id)
 static void scenario_option_checks(void)
 {
     rprintf("scenario_option_checks\n");
-    static const u16 ids[] = { GVE_DEV_OPT_ID_RSS_CONFIG, GVE_DEV_OPT_ID_DQO_RDA };
+    static const u16 ids[] = { GVE_DEV_OPT_ID_RSS_CONFIG, GVE_DEV_OPT_ID_DQO_RDA, GVE_DEV_OPT_ID_DQO_QPL };
     static const struct { u32 mask; int adj; boolean used; } v[] = {
         { 0, 0, true }, { 1, 0, false }, { 0, -1, false }, { 0, 4, true },
     };
@@ -9071,6 +9406,7 @@ int main(int argc, char **argv)
         S(scenario_tx_wrap),
         S(scenario_tx_drop_oversize),
         S(scenario_rx_alloc_fail),
+        S(scenario_tx_qpl),
         S(scenario_tx_alt_miss),
         S(scenario_tx_stale_tag),
         S(scenario_tx_fuzz),
@@ -9078,6 +9414,7 @@ int main(int argc, char **argv)
         S(scenario_gqi_rx),
         S(scenario_gqi_rx_chain),
         S(scenario_gqi_rx_qpl),
+        S(scenario_dqo_rx_qpl),
         S(scenario_negotiate_formats),
         S(scenario_negotiate_queue_count),
         S(scenario_dqo_tx_multiseg),
@@ -9100,6 +9437,7 @@ int main(int argc, char **argv)
         S(scenario_tx_enqueue_full),
         S(scenario_rx_dqo_edge),
         S(scenario_rx_gqi_edge),
+        S(scenario_rx_dqo_qpl_edge),
         S(scenario_setup_fail_sweep),
         S(scenario_cmd_failures),
         S(scenario_adminq_timeout),
@@ -9110,6 +9448,7 @@ int main(int argc, char **argv)
         S(scenario_dqo_rx_more),
         S(scenario_teardown_held),
         S(scenario_rx_fixed_buffer_split),
+        S(scenario_tx_qpl_oversize),
         S(scenario_ring_size_restore),
         S(scenario_gqi_qpl_big_rings),
         S(scenario_setup_dev_status_error),
@@ -9136,6 +9475,7 @@ int main(int argc, char **argv)
         S(scenario_rx_teardown_stack_ref),
         S(scenario_watchdog_no_free),
         S(scenario_gqi_slot_clamp),
+        S(scenario_dqo_qpl_sizing),
         S(scenario_dqo_pending_cap),
         S(scenario_tx_idle_no_false_reset_gqi),
         S(scenario_tx_idle_miss_reinject_dqo),
