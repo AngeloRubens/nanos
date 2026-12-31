@@ -3,6 +3,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 P = sys.argv[1] + '/pki'
 PUB = '10.99.0.1'
 store = {}
+SC = sys.argv[2] if len(sys.argv) > 2 else 'reg'
+count = {}
+def nth(what):
+    count[what] = count.get(what, 0) + 1
+    return count[what]
+if SC == 'evict': store.update({'many/f%03d' % i: b'x' * 100 for i in range(40)})
+if SC == 'dirs': store.update({'d%02d/x' % i: b'y' for i in range(30)})
+if SC == 'short': store['short'] = b'S' * 65536
+if SC in ('stall', 'lower'): store.update({'fine': b'fine', 'blackhole': b'b'})
+if SC == 'stale': store['kept/f'] = b'y'
+if SC == 'biglist':
+    deep = 'big/' + 'a' * 250 + '/' + 'b' * 250 + '/' + 'c' * 250 + '/'
+    store.update({deep + '%04d' % i + 'n' * 240: b'n' for i in range(1000)})
 T0 = time.time()
 def log(*a): print('%8.3f' % (time.time() - T0), *a, flush=True)
 
@@ -42,7 +55,8 @@ class H(BaseHTTPRequestHandler):
     def reply(self, code, body=b'', hdrs=(), head=False, clen=None):
         self.send_response(code)
         for k, v in hdrs: self.send_header(k, v)
-        self.send_header('Content-Length', str(len(body) if clen is None else clen))
+        name = 'content-length' if SC == 'lower' and self.server.server_port == 443 else 'Content-Length'
+        self.send_header(name, str(len(body) if clen is None else clen))
         self.send_header('Connection', 'close')
         self.end_headers()
         if not head: self.wfile.write(body)
@@ -60,25 +74,34 @@ class H(BaseHTTPRequestHandler):
         noisy = 'metrics' in path or 'actions/push' in path or 'logs' in path
         if not noisy: log(m, self.path[:120], len(body))
         if path == '/opc/v2/instance/':
-            return self.reply(200, json.dumps({'region': 'eu-milan-1', 'canonicalRegionName': 'eu-milan-1',
+            md = {'region': 'eu-milan-1', 'canonicalRegionName': 'eu-milan-1',
                 'compartmentId': 'fakecompartment', 'id': 'fakeinstance', 'availabilityDomain': 'AD-1',
-                'hostname': 'fake'}).encode())
+                'hostname': 'fake'}
+            if SC == 'meta' and nth('md') == 1: del md['canonicalRegionName']
+            return self.reply(200, json.dumps(md).encode())
         if path.startswith('/opc/v2/identity/'):
             f = {'cert.pem': 'cert.pem', 'key.pem': 'key.pem', 'intermediate.pem': 'inter.pem'}[path.rsplit('/', 1)[1]]
             return self.reply(200, open(P + '/' + f, 'rb').read())
         if path == '/v1/x509':
+            auths = nth('auth')
+            if SC == 'authstall' and auths == 2:
+                log('x509 request', auths, 'never answered'); time.sleep(100000)
             b = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b'=').decode()
-            tok = b({'alg': 'RS256'}) + '.' + b({'exp': int(time.time()) + 3600}) + '.c2ln'
+            tok = b({'alg': 'RS256'}) + '.' + b({'exp': int(time.time()) + (70 if SC == 'authstall' and auths == 1 else 3600)}) + '.c2ln'
             return self.reply(200, json.dumps({'token': tok}).encode())
         if path == '/n' or path == '/n/': return self.reply(200, b'"fakens"')
         if 'metrics' in path:
             for d in sorted(set(s.get('dimensions', {}).get('device', '') for s in json.loads(body)['metricData'])):
                 if d: log('METRIC_DEVICE', d)
+        if 'actions/push' in path:
+            if SC == 'logs' and nth('push') <= 2: return self.reply(404, b'{"code":"NotAuthorizedOrNotFound"}')
+            if b'EARLYMARKER' in body: log('MARKER_ACCEPTED')
         if noisy: return self.reply(200, b'{"failedMetricsCount":0}')
         parts = path.split('/', 6)
         if len(parts) >= 6 and parts[5] == 'o':
             if len(parts) == 6 or not parts[6]:
                 q = urllib.parse.parse_qs(u.query)
+                if SC == 'stale' and 'faillist' in store: return self.reply(500, b'{}')
                 pre = q.get('prefix', [''])[0]
                 objs, pres = [], set()
                 for k, v in sorted(store.items()):
@@ -86,12 +109,30 @@ class H(BaseHTTPRequestHandler):
                     rest = k[len(pre):]
                     if '/' in rest: pres.add(pre + rest.split('/')[0] + '/')
                     else: objs.append({'name': k, 'size': len(v), 'timeModified': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})
-                return self.reply(200, json.dumps({'objects': objs, 'prefixes': sorted(pres)}, ensure_ascii=False).encode())
+                start = q.get('start', [''])[0]
+                limit = int(q.get('limit', ['1000'])[0])
+                names = sorted([o['name'] for o in objs] + list(pres))
+                names = [n for n in names if n >= start]
+                page = set(names[:limit])
+                res = {'objects': [o for o in objs if o['name'] in page], 'prefixes': sorted(pres & page)}
+                if len(names) > limit: res['nextStartWith'] = names[limit]
+                return self.reply(200, json.dumps(res, ensure_ascii=False).encode())
             key = urllib.parse.unquote(parts[6])
             # As OCI, which sends only Content-Length and Content-Type capitalized.
             lm = [('last-modified', self.date_time_string()), ('etag', 'fake')]
             if m == 'PUT' and len(body) > 2097152 and os.path.exists(sys.argv[1] + '/reject'): return self.reply(403, b'{}')
-            if m == 'PUT': store[key] = body; return self.reply(200)
+            if SC == 'stall' and key == 'blackhole' and m == 'HEAD': time.sleep(100000)
+            if m == 'PUT' and body and (key == 'old' and SC in ('rename', 'unlink', 'trunc') or
+                                        key == 'sparse' and SC == 'stack'):
+                time.sleep(12)
+            if m == 'PUT' and SC == 'flaky' and body:
+                n = nth('flaky')
+                if n <= 2: return self.reply(503 if n == 1 else 429, b'{}')
+            if m == 'PUT':
+                if self.headers.get('if-none-match') == '*' and key in store:
+                    return self.reply(412, b'{"code":"IfNoneMatchFailed"}')
+                store[key] = body
+                return self.reply(200)
             if key not in store: return self.reply(404, b'{"code":"ObjectNotFound"}', head=m == 'HEAD')
             v = store[key]
             if m == 'HEAD': return self.reply(200, hdrs=lm, head=True, clen=len(v))
@@ -100,6 +141,7 @@ class H(BaseHTTPRequestHandler):
             if r:
                 a, z = r[6:].split('-')
                 if int(a) >= len(v): return self.reply(416, b'{"code":"InvalidRange"}')
+                if SC == 'short' and key == 'short': return self.reply(206, v[:100], lm)
                 return self.reply(206, v[int(a):int(z)+1], lm)
             return self.reply(200, v, lm)
         if path.endswith('/actions/renameObject'):
