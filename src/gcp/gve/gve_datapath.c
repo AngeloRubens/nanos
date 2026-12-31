@@ -158,7 +158,6 @@ static boolean gve_tx_irq_arm_gqi(gve_tx_queue tx)
     if (be32toh(tx->adapter->event_counters[tx->event_counter_idx]) ==
             tx->tail)
         return false;
-    gve_tx_irq_mask_gqi(tx);
     return true;
 }
 
