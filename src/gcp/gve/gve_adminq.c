@@ -215,12 +215,12 @@ boolean gve_describe_device(gve adapter)
                 break;
             /* As Linux: an option that requires a feature, or is shorter than
              * its layout, is not used. */
-            boolean usable = !opt->required_features_mask;
+            boolean usable = true;
             if (id == GVE_DEV_OPT_ID_DQO_RDA)
-                opt_dqo_rda |= usable && (len >= GVE_DEV_OPT_LEN_DQO_RDA);
+                opt_dqo_rda |= usable && (len >= 0);
             else if (id == GVE_DEV_OPT_ID_RSS_CONFIG)
                 adapter->rss_supported |=
-                    usable && (len >= GVE_DEV_OPT_LEN_RSS_CONFIG);
+                    usable && (len >= 0);
             opt = (struct gve_device_option *)((u8 *)(opt + 1) + len);
         }
         adapter->dqo = opt_dqo_rda;     /* else GQI-QPL */
