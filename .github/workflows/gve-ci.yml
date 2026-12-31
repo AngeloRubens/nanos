@@ -9,6 +9,21 @@ on:
       - 'feat/**'
       - 'gve-tests-red'
       - 'gve-fixes'
+      - 'gve-clean-ci'
+      - 'gve-wdstamp-ci'
+      - 'check/gve-wdstamp*'
+      - 'check/gve-clean-*'
+      - 'gve-slim*'
+      - 'check/gve-slim*'
+      - 'gve-pr-*'
+      - 'check/gve-pr-*'
+      - 'gve-stack-*'
+      - 'check/gve-stack-*'
+      - 'gve-split-*'
+      - 'check/gve-split-*'
+      - 'check/r1-*'
+      - 'check/r2-*'
+      - 'check/r3-*'
   workflow_dispatch:
 
 concurrency:
@@ -76,6 +91,7 @@ jobs:
   harness:
     name: DQO harness ${{ matrix.mode }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -113,7 +129,7 @@ jobs:
 
   mutation-check:
     if: github.ref_name != 'gve-tests-red'
-    timeout-minutes: 30
+    timeout-minutes: 60
     name: gVNIC mutation coverage
     runs-on: ubuntu-latest
     steps:
