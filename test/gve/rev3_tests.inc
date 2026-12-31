@@ -396,17 +396,44 @@ static void scenario_rev3_stress(void)
         pthread_create(&d, 0, r3s_device, 0);
         for (int i = 0; i < R3_NS; i++)
             pthread_create(&s[i], 0, r3s_sender, 0);
-        int lost = 0;
+        int lost = 0, slow = 0;
         for (int r = 1; r <= R3_ROUNDS; r++) {
             __atomic_store_n(&r3s_round, r, __ATOMIC_RELEASE);
             while (__atomic_load_n(&r3s_sent, __ATOMIC_ACQUIRE) < r * R3_NS)
                 kern_pause();
+            /* A late thread resolves by itself, a lost wakeup never does. */
             timestamp t0 = now(CLOCK_ID_MONOTONIC);
-            while (!queue_empty(h_br(a)) &&
-                   now(CLOCK_ID_MONOTONIC) - t0 < milliseconds(100))
-                kern_pause();
+            timestamp limit = lost < 5 ? seconds(3) : 0;
+            while (!queue_empty(h_br(a)) && now(CLOCK_ID_MONOTONIC) - t0 < limit)
+                sleep_ms(1);
+            if (now(CLOCK_ID_MONOTONIC) - t0 > milliseconds(100))
+                slow++;
+            if (!queue_empty(h_br(a)) && lost >= 5) {
+                while (!queue_empty(h_br(a)))
+                    apply(h_enqueue_task(a));
+                continue;
+            }
             if (!queue_empty(h_br(a))) {
                 lost++;
+                boolean running;
+                u32 pend;
+#ifdef R3_DQO
+                if (a->dqo) {
+                    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+                    running = tx->running;
+                    pend = !!(tx->compl[tx->compl_head & tx->mask].id_type_gen &
+                              GVE_DQO_COMPL_GEN_BIT) == tx->expected_gen;
+                } else
+#endif
+                {
+                    running = a->tx[0].running;
+                    pend = be32toh(a->event_counters[
+                        a->tx[0].event_counter_idx]) - a->tx[0].tail;
+                }
+                rprintf("  LOST format %d burst %d: %d waiting, running %d, "
+                        "completions pending %d, armed %d\n", f, r,
+                        (int)queue_length(h_br(a)), running, pend,
+                        g_irq_armed[0]);
                 while (!queue_empty(h_br(a)))
                     apply(h_enqueue_task(a));
             }
@@ -417,10 +444,10 @@ static void scenario_rev3_stress(void)
         pthread_join(d, 0);
         g_db_hook = 0;
         rprintf("  format %d: %d bursts of %d, %d irq doorbell writes, %d "
-                "bursts stalled\n", f, R3_ROUNDS, R3_NS * R3_PER,
-                g_irq_writes[0], lost);
-        CHECK(lost == 0, "format %d: lost wakeup: %d of %d bursts waited 100 ms "
-              "until the test ran the drain", f, lost, R3_ROUNDS);
+                "bursts over 100 ms, %d lost (at most 5 counted)\n", f,
+                R3_ROUNDS, R3_NS * R3_PER, g_irq_writes[0], slow, lost);
+        CHECK(lost == 0, "format %d: lost wakeup: %d bursts waited 3 s until "
+              "the test ran the drain", f, lost);
     }
     total_processors = saved_tp;
 }
