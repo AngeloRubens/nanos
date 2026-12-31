@@ -1,7 +1,7 @@
 name: review scenarios
 on:
   push:
-    branches: [big100, big140, oom, oom-notlsfix, stackfew]
+    branches: [big100, big140, oom, oom-notlsfix, stackfew, big140-kfix]
 jobs:
   scen:
     runs-on: ubuntu-22.04
@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        s: [big100, big140, oom, oom-notlsfix, stackfew]
+        s: [big100, big140, oom, oom-notlsfix, stackfew, big140-kfix]
     steps:
     - uses: actions/checkout@v4
       with:
@@ -20,12 +20,15 @@ jobs:
       run: |
         git config user.name ci; git config user.email ci@localhost
         git revert --no-edit "$(git log --no-merges --format=%H --grep='tls: copy the outgoing data' -1)"
+    - name: Kernel fix
+      if: endsWith(matrix.s, 'kfix')
+      run: sed -i 's/BSS_RO_AFTER_INIT static u64 bootstrap_limit/static u64 bootstrap_limit/' src/kernel/init.c && git diff --stat
     - name: Build
       run: |
         sed -i 's#/lib/aarch64-linux-gnu/#/usr/aarch64-linux-gnu/lib/#g; s#/lib/ld-linux-aarch64.so.1#/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1#g' platform/virt/test-libs
         make -j`nproc` image PLATFORM=virt TARGET=webg ENABLE_UEFI=1
     - name: Run
-      run: s=${{ matrix.s }}; .github/oci-e2e/e2e.sh ${s%-notlsfix}
+      run: s=${{ matrix.s }}; .github/oci-e2e/e2e.sh ${s%-*}
     - uses: actions/upload-artifact@v4
       if: always()
       with:
