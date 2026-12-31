@@ -526,7 +526,7 @@ static void gve_watchdog_gqi_kick(gve adapter, u32 kicked)
     }
     for (u32 i = 0; i < adapter->num_queues; i++) {
         gve_rx_queue rx = &adapter->rx[i];
-        if (rx->empty_rx_queue > 2) {
+        if (0) {
             rx->empty_rx_queue = 0;
             async_apply((thunk)&rx->service);
         }
