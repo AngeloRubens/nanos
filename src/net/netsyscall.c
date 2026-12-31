@@ -87,6 +87,7 @@ typedef struct netsock {
     queue incoming;
     int napi_id;
     err_t lwip_error;             /* lwIP error code; ERR_OK if normal */
+    u32 dbg_enq_ms;               /* benchmark only: when it entered the accept queue */
     u8 ipv6only:1;
     union {
 	struct {
@@ -427,12 +428,15 @@ static void netsock_tcp_put(struct tcp_pcb * tcp_lw)
     tcp_unref(tcp_lw);
 }
 
+/* benchmark only: time spent in the accept queue */
+static u32 tcp_dbg_queue[6];
+
 /* benchmark only: print the lwIP counters when they changed, at most once per second */
 static void tcp_dbg_report(void)
 {
     static u64 last_ns;
     static u32 last_sum;
-    u32 sum = tcp_dbg_cookie_prev + tcp_dbg_cookie_sent + tcp_dbg_cookie_ok + tcp_dbg_normal_ok + tcp_dbg_syn_drop_backlog + tcp_dbg_ack_drop_backlog + tcp_dbg_max_pending;
+    u32 sum = tcp_dbg_full_drop + tcp_dbg_synrcvd_expired + tcp_dbg_synack_rexmit + tcp_dbg_cookie_prev + tcp_dbg_cookie_sent + tcp_dbg_cookie_ok + tcp_dbg_normal_ok + tcp_dbg_syn_drop_backlog + tcp_dbg_ack_drop_backlog + tcp_dbg_max_pending;
     for (int i = 0; i < 8; i++)
         sum += tcp_dbg_rst[i];
     u64 tn = nsec_from_timestamp(now(CLOCK_ID_MONOTONIC_RAW));
@@ -442,6 +446,13 @@ static void tcp_dbg_report(void)
     last_sum = sum;
     rprintf("TCPDBG cookiesent %d cookieok %d accepted %d cookieprev %d\n",
             tcp_dbg_cookie_sent, tcp_dbg_cookie_ok, tcp_dbg_normal_ok, tcp_dbg_cookie_prev);
+    rprintf("TCPDBG fulldrop %d expired %d synackrexmit %d\n",
+            tcp_dbg_full_drop, tcp_dbg_synrcvd_expired, tcp_dbg_synack_rexmit);
+    rprintf("TCPDBG promote %d %d %d %d %d %d queue %d %d %d %d %d %d\n",
+            tcp_dbg_promote[0], tcp_dbg_promote[1], tcp_dbg_promote[2],
+            tcp_dbg_promote[3], tcp_dbg_promote[4], tcp_dbg_promote[5],
+            tcp_dbg_queue[0], tcp_dbg_queue[1], tcp_dbg_queue[2],
+            tcp_dbg_queue[3], tcp_dbg_queue[4], tcp_dbg_queue[5]);
     rprintf("TCPDBG syndrop %d ackdrop %d maxpend %d rst %d %d %d %d %d %d %d %d\n",
             tcp_dbg_syn_drop_backlog, tcp_dbg_ack_drop_backlog, tcp_dbg_max_pending,
             tcp_dbg_rst[0], tcp_dbg_rst[1], tcp_dbg_rst[2], tcp_dbg_rst[3],
@@ -2187,6 +2198,7 @@ static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
     tcp_recv(lw, tcp_input_lower);
     tcp_err(lw, lwip_tcp_conn_err);
     tcp_sent(lw, lwip_tcp_sent);
+    sn->dbg_enq_ms = sys_now();
     if (!enqueue(s->incoming, sn)) {
         msg_err("%s queue overrun", func_ss);
         err = ERR_BUF;      /* lwIP will do tcp_abort */
@@ -2325,6 +2337,8 @@ closure_function(5, 1, sysreturn, accept_bh,
     if (tcp_lw)
         tcp_ref(tcp_lw);
     netsock_unlock(child);
+
+    fetch_and_add_32(&tcp_dbg_queue[tcp_dbg_bucket(sys_now() - child->dbg_enq_ms)], 1);
 
     /* release slot in lwIP listen backlog */
     if (tcp_lw) {

@@ -2,7 +2,7 @@ name: build OCI kernel (arm64)
 
 on:
   push:
-    branches: [ci/d-fix]
+    branches: [ci/d-diag]
   workflow_dispatch:
 
 jobs:
