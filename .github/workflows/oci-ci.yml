@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
     - name: Install tools
       run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc gcc-aarch64-linux-gnu ent
     - name: x86 build
@@ -46,7 +48,6 @@ jobs:
         check klib/ocifs_util.c ocifs_util_test 'c < 0x20' 'c < 0x10'
         check klib/oci_log_body.c oci_log_body_test 'len < n ||' ''
         check klib/oci_md.c oci_md_test 'len > OCI_FIELD_MAX' '0'
-        git checkout -q HEAD~0 -- src/http/http.c
         python3 -I .github/oci-e2e/revert.py httpcase
         if make -C test/unit test Q= > mutated.log 2>&1; then echo SURVIVED http_test; exit 1; fi
         grep -q http_test mutated.log
