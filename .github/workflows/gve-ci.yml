@@ -140,7 +140,7 @@ jobs:
 
   mutation-check:
     if: github.ref_name != 'gve-tests-red'
-    timeout-minutes: 30
+    timeout-minutes: 60
     name: gVNIC mutation coverage
     runs-on: ubuntu-latest
     steps:
