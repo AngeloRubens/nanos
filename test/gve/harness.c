@@ -9929,6 +9929,8 @@ static void scenario_tx_itr_dqo(void)
 }
 #endif
 
+#include "rev4_tests.inc"
+
 int main(int argc, char **argv)
 {
     /* All scenarios; "gve_harness <name>" runs one (used by mutate-check.sh). */
@@ -10008,6 +10010,19 @@ int main(int argc, char **argv)
         S(scenario_watchdog_rotation),
         S(scenario_msix_layout),
         S(scenario_tx_irq_drains),
+        S(scenario_rev4_fuzz),
+        S(scenario_rev4_fuzz_reset),
+        S(scenario_rev4_qpl_overflow),
+        S(scenario_rev4_qpl_overlap),
+#ifdef GVE_DEV_OPT_ID_DQO_QPL
+        S(scenario_rev4_dqo_qpl_long_chain),
+#endif
+        S(scenario_rev4_hang_detected),
+        S(scenario_rev4_completed_ref),
+#ifdef GVE_HARNESS_SMP
+        S(scenario_rev4_stress),
+        S(scenario_rev4_stress_wd),
+#endif
         S(scenario_tx_irq_race),
         S(scenario_tx_irq_turnup_mask),
         S(scenario_tx_order),
