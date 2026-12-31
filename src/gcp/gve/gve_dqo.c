@@ -91,8 +91,8 @@ static void gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
             oversize = true;
     }
 
-    /* Too long for a bounce slot: drop. */
-    if (qpl && oversize) {
+    /* Unpostable (too many descriptors, or too long for a bounce slot): drop. */
+    if (seg_count > GVE_TX_MAX_DATA_DESCS || (qpl && oversize)) {
         pbuf_free(p);
         return;
     }
@@ -265,11 +265,9 @@ err_t gve_linkoutput_dqo(struct netif *netif, struct pbuf *p)
     boolean is_empty = queue_empty(tx->br);
     /* Take the reference before publishing p: a drain on another CPU may free
      * it right after the dequeue (QPL copy). */
-    p = gve_tx_hold(p);
-    if (!p)
-        return ERR_MEM;
+    pbuf_ref(p);
     if (!enqueue(tx->br, p)) {
-        pbuf_free(p);   /* drop ours; lwIP still owns its own */
+        pbuf_free(p);   /* drop our ref; lwIP still owns p */
         return ERR_MEM;
     }
     if (is_empty && spin_try(&tx->ring_mtx)) {
