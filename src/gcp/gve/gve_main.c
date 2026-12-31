@@ -215,7 +215,6 @@ closure_func_basic(thunk, void, gve_reset)
     gve_dma_deferred_done(adapter, gve_adminq_release(adapter));
   done:
     adapter->dma_defer = false;
-    netif_set_link_down(net_if);
     /* RESETTING and ONGOING_RESET stay set, so that nothing touches the freed
      * resources until the image restarts; the task does nothing while
      * ONGOING_RESET is set. */
