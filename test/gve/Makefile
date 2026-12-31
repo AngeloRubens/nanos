@@ -64,7 +64,7 @@ closure_templates.h: $(CONTGEN)
 lwip_chain: lwip_chain.c
 	sed -n '/^static inline boolean gve_rx_unchain/,/^}/p' $(ROOT)/src/gcp/gve/gve_priv.h > unchain.inc
 	test -s unchain.inc
-	gcc -g -O1 -fsanitize=address -ffunction-sections -fdata-sections -w -Ishim -I. -I$(LWIP)/src/include -I$(ROOT)/src/net -I$(ROOT)/src/$(ARCH) -I$(ROOT)/src -I$(ROOT)/src/runtime -I$(ROOT)/src/unix_process -Dg_rb_hook=rb_none lwip_chain.c $(LWIP)/src/core/pbuf.c -Wl,--gc-sections -o $@
+	gcc -g -O1 -fsanitize=address -ffunction-sections -fdata-sections -w -Ishim -I. -I$(LWIP)/src/include -I$(ROOT)/src/net -I$(ROOT)/src/$(ARCH) -I$(ROOT)/src -I$(ROOT)/src/runtime -I$(ROOT)/src/unix_process lwip_chain.c $(LWIP)/src/core/pbuf.c -Wl,--gc-sections -o $@
 
 $(CONTGEN):
 	$(MAKE) -C $(ROOT)/tools contgen
