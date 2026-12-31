@@ -301,7 +301,6 @@ closure_func_basic(thunk, void, gve_rx_service)
                 struct pbuf *p;
                 if (qpl_offset == (u64)qpl_index * PAGESIZE) {
                     p = &rx->pbufs[qpl_index];
-                    gve_rx_unchain(p);
                     p->payload = payload;
                     p->len = p->tot_len = frag_len;
                     pbuf_ref(p);
