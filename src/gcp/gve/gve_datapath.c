@@ -248,7 +248,7 @@ closure_func_basic(thunk, void, gve_rx_service)
     spin_lock(&rx->service_lock);
     /* The netif flag is not enough: it is set from probe on, while setup
      * destroys and recreates queues when it retries with smaller rings. */
-    if (!gve_running(adapter) || !gve_netif_up(net_if))
+    if (!gve_netif_up(net_if))
         goto out;
     boolean irq_acked = false;
   begin:
