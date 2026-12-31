@@ -141,14 +141,6 @@ static void gve_turnup_irqs(gve adapter)
                          GVE_DQO_ITR_INTERVAL_SHIFT));
         memory_barrier();
         async_apply((thunk)&rx->service);
-
-        gve_tx_dqo_queue tx = &adapter->tx_dqo[i];
-        __atomic_store_n(&tx->irq_armed, true, __ATOMIC_RELAXED);
-        write_barrier();
-        pci_bar_write_4(&adapter->db_bar, tx->irq_db_idx * sizeof(u32),
-                        GVE_DQO_ITR_ENABLE |
-                        ((GVE_DQO_TX_IRQ_THROTTLE_US / 2) <<
-                         GVE_DQO_ITR_INTERVAL_SHIFT));
     }
 }
 
