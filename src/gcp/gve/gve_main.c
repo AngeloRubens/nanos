@@ -70,8 +70,10 @@ closure_func_basic(thunk, void, gve_tx_irq)
 {
     gve_tx_queue tx = struct_from_field(closure_self(),
                                         gve_tx_queue, irq_handler);
-    pci_bar_write_4(&tx->adapter->db_bar, tx->irq_db_idx * sizeof(u32),
-                    GVE_IRQ_MASK);
+    /* An interrupt nobody asked for may find no queue. */
+    if (!tx->adapter || !gve_running(tx->adapter))
+        return;
+    gve_tx_irq_mask_gqi(tx);
     async_apply_bh((thunk)&tx->enqueue_task);
 }
 
@@ -80,6 +82,8 @@ closure_func_basic(thunk, void, gve_rx_irq)
     gve_debug("GQI RX irq");
     gve_rx_queue rx = struct_from_field(closure_self(),
                                         gve_rx_queue, irq_handler);
+    if (!rx->adapter)
+        return;
     rx->first_interrupt = true;
     async_apply_bh((thunk)&rx->service);
 }
@@ -88,15 +92,13 @@ closure_func_basic(thunk, void, gve_rx_irq)
  * Arm the queue interrupts once the netif is up (end of setup and of reset),
  * never at queue creation: an earlier interrupt would be serviced and lost.
  * Each RX service is then run once for completions that arrived before.
- * GQI TX interrupts start masked; a drain arms them.
+ * GQI TX interrupts are masked here (before that the device's default holds)
+ * and armed by a drain.
  */
 static void gve_turnup_irqs(gve adapter)
 {
     for (u32 i = 0; i < adapter->num_queues; i++)
-        pci_bar_write_4(&adapter->db_bar,
-                        be32toh(adapter->irq_db_indices[
-                            GVE_IRQ_DB_TX(adapter->num_queues, i)].index) *
-                        sizeof(u32), GVE_IRQ_MASK);
+        gve_tx_irq_mask_gqi(&adapter->tx[i]);
     /* GQI RX is live from queue creation.  An interrupt taken before the
      * netif was up was not acked, and no further one would follow. */
     for (u32 i = 0; i < adapter->num_queues; i++) {
@@ -392,6 +394,12 @@ static boolean gve_watchdog_scan(gve adapter)
     timestamp deadline = milliseconds(GVE_TX_WATCHDOG_MS);
     timestamp now_ts   = now(CLOCK_ID_MONOTONIC);
     boolean   any_stuck = false;
+
+    /* A TX interrupt may have been lost: let the drains arm again. */
+    for (u32 i = 0; i < adapter->num_queues; i++) {
+        boolean *armed = &adapter->tx[i].irq_armed;
+        __atomic_store_n(armed, false, __ATOMIC_RELAXED);
+    }
 
     boolean complete = gve_watchdog_scan_gqi(adapter, now_ts, deadline, &fire,
                                              &any_stuck);
