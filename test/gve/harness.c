@@ -8410,6 +8410,7 @@ static boolean same_scenario(const char *a, const char *b)
     return *a == *b;
 }
 
+#include "rev_tests.inc"
 int main(int argc, char **argv)
 {
     /* All scenarios; "gve_harness <name>" runs one (used by mutate-check.sh). */
@@ -8548,6 +8549,11 @@ int main(int argc, char **argv)
         S(scenario_dqo_rx_stall_steady),
         S(scenario_dqo_rx_stall_sustained),
         S(scenario_probe_gqi_full_drain),
+        S(scenario_rev_rx_chain),
+        S(scenario_rev_setup_retry_service),
+        S(scenario_rev_destroy_refused),
+        S(scenario_rev_tx_residue),
+        S(scenario_rev_gqi_seg_desc),
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),
         S(scenario_conc_rx),
