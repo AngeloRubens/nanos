@@ -308,7 +308,7 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
     struct netif *net_if = &adapter->ndev.n;
     /* Runs queued by IRQ, watchdog and turnup may overlap on two CPUs. */
     spin_lock(&rx->service_lock);
-    if (!gve_running(adapter) || !gve_netif_up(net_if))
+    if (!gve_netif_up(net_if))
         /* No queues yet or being torn down: do not re-arm. */
         goto out;
     boolean irq_acked = false;
