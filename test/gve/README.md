@@ -104,8 +104,8 @@ finishes the rest; the TX cleaning budget (<= GVE_TX_CLEAN_BUDGET per call);
 the watchdog queue rotation (8 queues, GVE_TX_MONITORED_QUEUES=4 per tick, the
 cursor advancing 0->4->0 over a full sweep); the buf_ring backpressure cycle
 (ring full -> queue_stop -> completion -> queue_wakeup); and the per-queue
-MSI-X layout (mgmt IRQ at slot 2N, one RX IRQ per queue at N..2N-1, the polled
-TX notify slots 0..N-1 left without a handler).
+MSI-X layout (mgmt IRQ at slot 2N, one TX interrupt per queue at 0..N-1, armed
+only while packets wait for room, and one RX IRQ per queue at N..2N-1).
 
 A block of `_Static_assert`s at the top of `harness.c` pins the descriptor
 struct sizes and the offsets of every field the driver/device read or write

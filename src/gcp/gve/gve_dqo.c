@@ -177,6 +177,19 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
     return true;
 }
 
+/* Ask for an interrupt on the next completion.  Returns true if one arrived
+ * before the interrupt was armed. */
+static boolean gve_tx_irq_arm_dqo(gve_tx_dqo_queue tx)
+{
+    pci_bar_write_4(&tx->adapter->db_bar, tx->irq_db_idx * sizeof(u32),
+                    GVE_DQO_ITR_ENABLE |
+                    ((GVE_DQO_TX_IRQ_THROTTLE_US / 2) <<
+                     GVE_DQO_ITR_INTERVAL_SHIFT));
+    memory_barrier();
+    u16 itg = tx->compl[tx->compl_head & tx->mask].id_type_gen;
+    return !!(itg & GVE_DQO_COMPL_GEN_BIT) == tx->expected_gen;
+}
+
 /* Called with ring_mtx held.  Returns true if the caller, after unlocking,
  * must queue the enqueue task for the completions left. */
 static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
@@ -190,15 +203,15 @@ static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
 
     if (!tx->running) {
         u32 free = (tx->mask + 1) - (tx->head - tx->desc_tail);
-        if (free < GVE_TX_RESUME_THRESH)
-            return more;
-        tx->running = true;
-        memory_barrier();
+        if (free >= GVE_TX_RESUME_THRESH) {
+            tx->running = true;
+            memory_barrier();
+        }
     }
 
     u32 pkts = 0;
     struct pbuf *p;
-    while ((p = dequeue(tx->br)) != INVALID_ADDRESS) {
+    while (tx->running && (p = dequeue(tx->br)) != INVALID_ADDRESS) {
         if (!gve_tx_write_dqo(tx, p)) {
             /* Re-queue.  Other producers may have filled the ring: then the
              * queue's reference is dropped here. */
@@ -224,6 +237,9 @@ static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
                         tx->db_idx * sizeof(u32),
                         tx->head & tx->mask);
     }
+    /* A stopped queue has packets waiting for completions. */
+    if (!tx->running && !more)
+        more = gve_tx_irq_arm_dqo(tx);
     return more;
 }
 
