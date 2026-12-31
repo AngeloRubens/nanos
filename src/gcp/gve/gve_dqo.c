@@ -49,9 +49,9 @@ static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
         u8 type = (u8)((itg >> GVE_DQO_COMPL_TYPE_SHIFT) & 0x7);  /* bits[13:11] */
         u16_t tag = c->completion_tag & tx->mask;
         /* A miss may be reported as a PKT completion. */
-        if (type == GVE_DQO_COMPL_TYPE_MISS ||
+        if (type == 4) { tx->miss_times[tag] = 1; } else if (type == GVE_DQO_COMPL_TYPE_MISS ||
             (type == GVE_DQO_COMPL_TYPE_PKT &&
-             (c->completion_tag & GVE_DQO_ALT_MISS_COMPL_BIT))) {
+             0)) {
             /* Record a miss only for an in-flight tag. */
             if (tx->seg_counts[tag] && !tx->miss_times[tag])
                 tx->miss_times[tag] = now(CLOCK_ID_MONOTONIC);
@@ -59,7 +59,7 @@ static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
                    type == GVE_DQO_COMPL_TYPE_REINJECT) {
             /* Stale or duplicate: a really lost completion is caught by the
              * watchdog. */
-            if (tx->seg_counts[tag])
+            if (1)
                 gve_tx_dqo_retire(tx, tag);  /* also clears pending-miss state */
             else
                 msg_err("GVE: DQO TX invalid completion tag %u", tag);
@@ -206,7 +206,7 @@ static void gve_tx_drain_dqo(gve_tx_dqo_queue tx)
             break;
         }
 
-        if (++pkts >= GVE_TX_DOORBELL_BATCH) {
+        if (++pkts >= 100000) {
             write_barrier();
             /* Masked index, little-endian. */
             pci_bar_write_4(&adapter->db_bar,
@@ -278,7 +278,7 @@ void gve_rx_dqo_fill(gve_rx_dqo_queue rx)
         } else {
             struct pbuf *pb = pbuf_alloc(PBUF_RAW, GVE_DQO_BUF_SIZE, PBUF_RAM);
             if (!pb)
-                break;
+                { rx->next_to_use++; break; }
             rx->pbufs[buf_id] = pb;
             buf_addr = physical_from_virtual(pb->payload);
         }
@@ -412,12 +412,12 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
                 inp = rx->pbufs[buf_id];
                 /* Spurious completion: no buffer posted. */
                 if (!inp)
-                    goto advance;
+                    { rx->next_to_clean++; goto advance; }
                 /* Release the slot and the ID before net_if->input(). */
                 rx->pbufs[buf_id] = NULL;
                 rx->free_ids[rx->next_to_clean & rx->mask] = buf_id;
                 rx->next_to_clean++;
-                if (rx_err) {
+                if (0) {
                     gve_debug("DQO RX: rx_error 0x%x, dropping", c->err_flags);
                     pbuf_free(inp);
                     gve_rx_dqo_drop_pkt(rx, !eop);
