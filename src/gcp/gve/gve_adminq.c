@@ -127,6 +127,23 @@ boolean gve_verify_driver_compatibility(gve adapter)
     return success;
 }
 
+/* One GVE_DQO_BUF_SIZE slot per TX descriptor, one buffer per RX ring
+ * entry. */
+static u16 gve_dqo_tx_qpl_pages(u32 tx_desc_cnt)
+{
+    return (u16)((tx_desc_cnt * GVE_DQO_BUF_SIZE + PAGESIZE - 1) >> PAGELOG);
+}
+
+static u32 gve_dqo_rx_qpl_pages(u32 rx_desc_cnt)
+{
+    return (rx_desc_cnt * GVE_DQO_BUF_SIZE + PAGESIZE - 1) >> PAGELOG;
+}
+
+static u32 gve_dqo_pair_pages(u32 tx_desc_cnt, u32 rx_desc_cnt)
+{
+    return gve_dqo_tx_qpl_pages(tx_desc_cnt) + gve_dqo_rx_qpl_pages(rx_desc_cnt);
+}
+
 /* Pages one GQI-QPL queue pair registers. */
 static u32 gve_gqi_pair_pages(gve adapter)
 {
@@ -148,23 +165,42 @@ static u32 gve_gqi_min_pair_pages(gve adapter)
  * max_registered_pages fits (0 = no limit). */
 static boolean gve_fit_page_budget(gve adapter)
 {
-    if (adapter->dqo)
-        return true;
-    if (!adapter->max_registered_pages)
-        return true;
-    u64 budget = adapter->max_registered_pages / adapter->num_queues;
-    while (gve_gqi_pair_pages(adapter) > budget) {
-        if (adapter->tx_desc_cnt <= GVE_MIN_RING_SIZE ||
-            adapter->rx_desc_cnt <= GVE_MIN_RING_SIZE) {
-            msg_err("GVE: registered-page limit cannot fit minimum GQI "
-                    "rings");
-            return false;
+    if (!adapter->dqo) {
+        if (!adapter->max_registered_pages)
+            return true;
+        u64 budget = adapter->max_registered_pages / adapter->num_queues;
+        while (gve_gqi_pair_pages(adapter) > budget) {
+            if (adapter->tx_desc_cnt <= GVE_MIN_RING_SIZE ||
+                adapter->rx_desc_cnt <= GVE_MIN_RING_SIZE) {
+                msg_err("GVE: registered-page limit cannot fit minimum GQI "
+                        "rings");
+                return false;
+            }
+            adapter->tx_desc_cnt      /= 2;
+            adapter->rx_desc_cnt      /= 2;
+            adapter->tx_pages_per_qpl /= 2;
+            adapter->rx_data_slot_cnt /= 2;
         }
-        adapter->tx_desc_cnt      /= 2;
-        adapter->rx_desc_cnt      /= 2;
-        adapter->tx_pages_per_qpl /= 2;
-        adapter->rx_data_slot_cnt /= 2;
+        return true;
     }
+    if (!adapter->dqo_qpl)
+        return true;
+    if (adapter->max_registered_pages) {
+        u64 budget = adapter->max_registered_pages / adapter->num_queues;
+        while (gve_dqo_pair_pages(adapter->tx_desc_cnt, adapter->rx_desc_cnt) >
+               budget) {
+            if (adapter->tx_desc_cnt <= GVE_MIN_RING_SIZE &&
+                adapter->rx_desc_cnt <= GVE_MIN_RING_SIZE) {
+                msg_err("GVE: registered-page limit cannot fit minimum DQO rings");
+                return false;
+            }
+            if (adapter->tx_desc_cnt > GVE_MIN_RING_SIZE)
+                adapter->tx_desc_cnt /= 2;
+            if (adapter->rx_desc_cnt > GVE_MIN_RING_SIZE)
+                adapter->rx_desc_cnt /= 2;
+        }
+    }
+    adapter->tx_pages_per_qpl = gve_dqo_tx_qpl_pages(adapter->tx_desc_cnt);
     return true;
 }
 
@@ -198,8 +234,8 @@ boolean gve_describe_device(gve adapter)
         adapter->tx_pages_per_qpl_dev = adapter->tx_pages_per_qpl;
         adapter->rx_data_slot_cnt_dev = adapter->rx_data_slot_cnt;
 
-        /* Format priority: DQO-RDA > GQI-QPL. */
-        boolean opt_dqo_rda = false;
+        /* Format priority: DQO-RDA > DQO-QPL > GQI-QPL. */
+        boolean opt_dqo_rda = false, opt_dqo_qpl = false;
         u16 num_opts   = be16toh(desc->num_device_options);
         /* Never walk past the descriptor page. */
         u16 total_len  = MIN(be16toh(desc->total_length), (u16)PAGESIZE);
@@ -218,12 +254,25 @@ boolean gve_describe_device(gve adapter)
             boolean usable = !opt->required_features_mask;
             if (id == GVE_DEV_OPT_ID_DQO_RDA)
                 opt_dqo_rda |= usable && (len >= GVE_DEV_OPT_LEN_DQO_RDA);
+            else if (id == GVE_DEV_OPT_ID_DQO_QPL)
+                opt_dqo_qpl |= usable && (len >= GVE_DEV_OPT_LEN_DQO_QPL);
             else if (id == GVE_DEV_OPT_ID_RSS_CONFIG)
                 adapter->rss_supported |=
                     usable && (len >= GVE_DEV_OPT_LEN_RSS_CONFIG);
             opt = (struct gve_device_option *)((u8 *)(opt + 1) + len);
         }
-        adapter->dqo = opt_dqo_rda;     /* else GQI-QPL */
+        if (opt_dqo_rda) {
+            adapter->dqo = true;
+        } else if (opt_dqo_qpl) {
+            adapter->dqo = true;
+            adapter->dqo_qpl = true;
+        }   /* else: GQI-QPL fallback (all flags false) */
+
+        /* tx_pages_per_qpl may be 0 here: one slot per TX descriptor. */
+        if (adapter->dqo_qpl) {
+            adapter->tx_pages_per_qpl = gve_dqo_tx_qpl_pages(adapter->tx_desc_cnt);
+            adapter->tx_pages_per_qpl_dev = adapter->tx_pages_per_qpl;
+        }
 
         /* GQI: descriptor and data ring share one mask, so the ring cannot
          * exceed the number of data slots. */
@@ -234,7 +283,8 @@ boolean gve_describe_device(gve adapter)
         }
 
         sstring fmt =
-            adapter->dqo ? ss("DQO-RDA") : ss("GQI-QPL");
+            adapter->dqo ? (adapter->dqo_qpl ? ss("DQO-QPL") : ss("DQO-RDA")) :
+            ss("GQI-QPL");
         rprintf("GVE: MAC %02x:%02x:%02x:%02x:%02x:%02x MTU %d "
                 "TX-desc %d RX-desc %d format %s\n",
                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
@@ -277,7 +327,8 @@ boolean gve_cfg_device_resources(gve adapter)
         htobe32(sizeof(*adapter->irq_db_indices));
     cmd->cfg_dev_resources.ntfy_blk_msix_base_idx = htobe32(0);
     cmd->cfg_dev_resources.queue_format =
-        adapter->dqo ? GVE_DQO_RDA_FORMAT : GVE_GQI_QPL_FORMAT;
+        adapter->dqo ? (adapter->dqo_qpl ? GVE_DQO_QPL_FORMAT : GVE_DQO_RDA_FORMAT) :
+        GVE_GQI_QPL_FORMAT;
 
     boolean success = gve_adminq_execute_cmd(adapter, cmd);
     if (success)
@@ -888,7 +939,8 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
     spin_unlock(&rx->service_lock);
 }
 
-static void gve_release_tx_queue_dqo(gve adapter, gve_tx_dqo_queue tx)
+static void gve_release_tx_queue_dqo(gve adapter, gve_tx_dqo_queue tx,
+                                     u32 index)
 {
     u32 desc_cnt = adapter->tx_desc_cnt;
     gve_dma_free(adapter, tx->q_res, sizeof(*tx->q_res));
@@ -908,6 +960,20 @@ static void gve_release_tx_queue_dqo(gve adapter, gve_tx_dqo_queue tx)
     tx->desc = NULL;
     gve_free(adapter, tx->free_tags, desc_cnt * sizeof(*tx->free_tags));
     tx->free_tags = NULL;
+    gve_free(adapter, tx->tag_qpl_n, desc_cnt * sizeof(*tx->tag_qpl_n));
+    tx->tag_qpl_n = NULL;
+    gve_free(adapter, tx->tag_qpl_slots,
+             desc_cnt * sizeof(*tx->tag_qpl_slots));
+    tx->tag_qpl_slots = NULL;
+    gve_free(adapter, tx->qpl_slot_list,
+             tx->qpl_num_slots * sizeof(*tx->qpl_slot_list));
+    tx->qpl_slot_list = NULL;
+    if (tx->qpl_base) {
+        gve_qpl_unregister_later(adapter, index, tx->qpl_base,
+                                 (u64)adapter->tx_pages_per_qpl * PAGESIZE,
+                                 NULL, 0);
+        tx->qpl_base = NULL;
+    }
 }
 
 static boolean gve_create_tx_queue_dqo(gve adapter,
@@ -933,8 +999,27 @@ static boolean gve_create_tx_queue_dqo(gve adapter,
         !tx->free_tags || !gve_alloc_br(adapter, &tx->br))
         goto fail;
 
+    /* DQO-QPL: registered bounce slots, managed as a free list. */
+    if (adapter->dqo_qpl) {
+        tx->qpl_base = gve_create_qpl(adapter, adapter->tx_pages_per_qpl, index);
+        if (!tx->qpl_base)
+            goto fail;
+        tx->qpl_num_slots = (u32)adapter->tx_pages_per_qpl *
+                            (PAGESIZE / GVE_DQO_BUF_SIZE);
+        tx->qpl_slot_list = gve_alloc(adapter->general,
+                                      tx->qpl_num_slots *
+                                      sizeof(*tx->qpl_slot_list));
+        tx->tag_qpl_slots = gve_alloc(adapter->general,
+                                      desc_cnt * sizeof(*tx->tag_qpl_slots));
+        tx->tag_qpl_n = gve_alloc(adapter->general,
+                                  desc_cnt * sizeof(*tx->tag_qpl_n));
+        if (!tx->qpl_slot_list || !tx->tag_qpl_slots || !tx->tag_qpl_n)
+            goto fail;
+    }
+
     struct gve_adminq_command *cmd = gve_create_tx_cmd(adapter, index,
-        tx->q_res, tx->desc, GVE_RAW_ADDRESSING_QPL_ID);
+        tx->q_res, tx->desc,
+        adapter->dqo_qpl ? index : GVE_RAW_ADDRESSING_QPL_ID);
     cmd->create_tx_queue.tx_comp_ring_addr    =
         htobe64(physical_from_virtual(tx->compl));
     cmd->create_tx_queue.tx_comp_ring_size    = htobe16(desc_cnt);
@@ -956,11 +1041,19 @@ static boolean gve_create_tx_queue_dqo(gve adapter,
         tx->free_tags[i] = i;
     tx->tags_ntu = 0;
     tx->tags_ntc = desc_cnt;   /* tag pool starts full */
+    if (adapter->dqo_qpl) {
+        tx->qpl_base_phys = physical_from_virtual(tx->qpl_base);
+        for (u32 i = 0; i < tx->qpl_num_slots; i++)
+            tx->qpl_slot_list[i] = (u16)i;
+        tx->qpl_slot_head  = 0;
+        tx->qpl_slot_tail  = 0;
+        tx->qpl_free_slots = tx->qpl_num_slots;
+    }
     gve_tx_init_dqo(tx);
     return true;
 
   fail:
-    gve_release_tx_queue_dqo(adapter, tx);
+    gve_release_tx_queue_dqo(adapter, tx, index);
     return false;
 }
 
@@ -972,13 +1065,14 @@ static void gve_destroy_tx_queue_dqo(gve adapter,
     /* Exclude a drain running on another CPU. */
     spin_lock(&tx->ring_mtx);
     gve_drop_br(tx->br);
-    /* In-flight pbufs. */
+    /* In-flight pbufs (QPL formats have none). */
     gve_free_pbufs(adapter, tx->pending, tx->mask + 1);
-    gve_release_tx_queue_dqo(adapter, tx);
+    gve_release_tx_queue_dqo(adapter, tx, index);
     spin_unlock(&tx->ring_mtx);
 }
 
-static void gve_release_rx_queue_dqo(gve adapter, gve_rx_dqo_queue rx)
+static void gve_release_rx_queue_dqo(gve adapter, gve_rx_dqo_queue rx,
+                                     u32 index)
 {
     u32 num_bufs = rx->num_bufs;
     gve_dma_free(adapter, rx->q_res, sizeof(*rx->q_res));
@@ -992,6 +1086,13 @@ static void gve_release_rx_queue_dqo(gve adapter, gve_rx_dqo_queue rx)
     rx->free_ids = NULL;
     gve_free(adapter, rx->pbufs, num_bufs * sizeof(*rx->pbufs));
     rx->pbufs = NULL;
+    if (rx->qpl_base) {
+        gve_qpl_unregister_later(adapter, adapter->num_queues + index,
+                                 rx->qpl_base,
+                                 (u64)gve_dqo_rx_qpl_pages(num_bufs) * PAGESIZE,
+                                 NULL, 0);
+        rx->qpl_base = NULL;
+    }
 }
 
 static boolean gve_create_rx_queue_dqo(gve adapter,
@@ -1017,11 +1118,19 @@ static boolean gve_create_rx_queue_dqo(gve adapter,
     for (u32 i = 0; i < num_bufs; i++)
         rx->free_ids[i] = (u16)i;
 
+    if (adapter->dqo_qpl) {
+        rx->qpl_base = gve_create_qpl(adapter, gve_dqo_rx_qpl_pages(num_bufs),
+                                      nq + index);
+        if (!rx->qpl_base)
+            goto fail;
+        rx->qpl_base_phys = physical_from_virtual(rx->qpl_base);
+    }
+
     /* The descriptor ring is the completion ring, the data ring the buffer
      * ring. */
     struct gve_adminq_command *cmd = gve_create_rx_cmd(adapter, index,
         rx->q_res, rx->compl_ring, rx->buf_ring,
-        GVE_RAW_ADDRESSING_QPL_ID,
+        adapter->dqo_qpl ? (nq + index) : GVE_RAW_ADDRESSING_QPL_ID,
         GVE_DQO_BUF_SIZE);
     cmd->create_rx_queue.rx_buff_ring_size   = htobe16(num_bufs);
 
@@ -1052,7 +1161,7 @@ static boolean gve_create_rx_queue_dqo(gve adapter,
     return true;
 
   fail:
-    gve_release_rx_queue_dqo(adapter, rx);
+    gve_release_rx_queue_dqo(adapter, rx, index);
     return false;
 }
 
@@ -1072,7 +1181,7 @@ static void gve_destroy_rx_queue_dqo(gve adapter,
 
     /* Posted RX buffers. */
     gve_free_pbufs(adapter, rx->pbufs, rx->num_bufs);
-    gve_release_rx_queue_dqo(adapter, rx);
+    gve_release_rx_queue_dqo(adapter, rx, index);
     spin_unlock(&rx->service_lock);
 }
 
@@ -1093,7 +1202,13 @@ u32 gve_calc_num_queues(gve adapter, tuple config)
     if (msix_avail > 1)
         nq = MIN(nq, (u32)((msix_avail - 1) / 2));
 
-    if (!adapter->dqo && adapter->max_registered_pages) {
+    /* Fewer queues if minimum-size DQO-QPL rings would not fit the limit. */
+    if (adapter->dqo_qpl && adapter->max_registered_pages) {
+        u32 min_pair = gve_dqo_pair_pages(GVE_MIN_RING_SIZE, GVE_MIN_RING_SIZE);
+        nq = (u32)MIN((u64)nq, MAX(adapter->max_registered_pages / min_pair, 1));
+    }
+    if (!adapter->dqo &&
+        adapter->max_registered_pages) {
         u32 min_pair = MAX(gve_gqi_min_pair_pages(adapter), 1);
         u64 fits = MAX(adapter->max_registered_pages / min_pair, 1);
         nq = (u32)MIN((u64)nq, fits);
@@ -1192,7 +1307,7 @@ boolean gve_setup_queues(gve adapter)
         adapter->rx_desc_cnt      /= 2;
         adapter->tx_pages_per_qpl /= 2;
         adapter->rx_data_slot_cnt /= 2;
-        if (!gve_fit_page_budget(adapter))
+        if (!gve_fit_page_budget(adapter))   /* DQO-QPL pages follow the rings */
             return false;
         rprintf("GVE: ring alloc failed, retrying with "
                 "TX %u / RX %u slots\n",
