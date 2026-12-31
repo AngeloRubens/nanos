@@ -189,10 +189,6 @@ static boolean gve_tx_irq_arm_dqo(gve_tx_dqo_queue tx)
     u16 itg = tx->compl[tx->compl_head & tx->mask].id_type_gen;
     if (!!(itg & GVE_DQO_COMPL_GEN_BIT) != tx->expected_gen)
         return false;
-    /* Mask again, as Linux does. */
-    pci_bar_write_4(&tx->adapter->db_bar, db, GVE_DQO_ITR_NO_UPDATE);
-    memory_barrier();
-    __atomic_store_n(&tx->irq_armed, false, __ATOMIC_RELEASE);
     return true;
 }
 
