@@ -255,7 +255,7 @@ closure_function(1, 1, status, http_recv,
             
         case STATE_HEADER:
             switch(x) {
-            case ' ':
+            case ':':
                 p->state = STATE_VALUE;
                 p->s = intern(p->word);
                 buffer_clear(p->word);
@@ -275,7 +275,6 @@ closure_function(1, 1, status, http_recv,
                 }
                 break;
             case '\r':
-            case ':':
                 break;
             default:
                 push_u8(p->word, x);
@@ -284,13 +283,14 @@ closure_function(1, 1, status, http_recv,
             
         case STATE_VALUE:
             if (x == '\r') {
-                if (p->s == sym(Content-Length)) {
+                string name = symbol_string(p->s);
+                if (!buffer_compare_with_sstring_ci(name, ss("Content-Length"))) {
                     if (!parse_int(p->word, 10, &p->content_length))
                         msg_err("%s: failed to parse content length", func_ss);
 
                     /* unconsume the bytes consumed by parse_int() */
                     p->word->start = 0;
-                } else if (p->s == sym(Transfer-Encoding)) {
+                } else if (!buffer_compare_with_sstring_ci(name, ss("Transfer-Encoding"))) {
                     if (!buffer_compare_with_sstring_ci(p->word, ss("chunked")))
                         p->chunked = true;
                 }
@@ -298,7 +298,7 @@ closure_function(1, 1, status, http_recv,
                 p->word = allocate_buffer(p->h, 0);                
             } else if (x == '\n') {
                 p->state = STATE_HEADER;
-            } else {
+            } else if (buffer_length(p->word) || ((x != ' ') && (x != '\t'))) {
                 push_u8(p->word, x);
             }
             break;

@@ -10,6 +10,7 @@ PROGRAMS= \
 	bitmap_test \
 	buffer_test \
 	closure_test \
+	http_test \
 	id_heap_test \
 	memops_test \
 	network_test \
@@ -45,6 +46,12 @@ SRCS-buffer_test= \
 
 SRCS-closure_test= \
 	$(CURDIR)/closure_test.c \
+	$(RUNTIME)\
+	$(SRCDIR)/unix_process/unix_process_runtime.c
+
+SRCS-http_test= \
+	$(CURDIR)/http_test.c \
+	$(SRCDIR)/http/http.c \
 	$(RUNTIME)\
 	$(SRCDIR)/unix_process/unix_process_runtime.c
 
