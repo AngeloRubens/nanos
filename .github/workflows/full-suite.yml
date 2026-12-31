@@ -1,0 +1,177 @@
+name: Full test suite
+on:
+  push:
+    branches:
+      - full-suite-ci
+      - full-suite-ci-base
+
+# Mirrors the jobs of .circleci/config.yml, running every suite separately and
+# without stopping at the first failure.
+
+jobs:
+  x86:
+    name: x86 (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: release
+            flags: ""
+          - variant: debug
+            flags: "MEMDEBUG=all UBSAN=1"
+    container:
+      image: cimg/go:1.25.0
+      options: --user root
+    env:
+      PLATFORM_ARG: PLATFORM=pc
+      FLAGS: ${{ matrix.flags }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y nasm qemu-system-x86 ent ruby rustc fuse libfuse-dev python3
+          git config --global --add safe.directory '*'
+      - name: Build
+        run: |
+          make $FLAGS
+          if [ "${{ matrix.variant }}" = release ]; then make tools && make tfs-fuse; fi
+          curl https://ops.city/get.sh -sSfL | sh
+          echo "$HOME/.ops/bin" >> $GITHUB_PATH
+          echo "OPS_DIR=$HOME/.ops" >> $GITHUB_ENV
+          make $FLAGS image
+      - name: Unit tests
+        if: success() || failure()
+        run: .github/suite.sh unit
+      - name: Go tests
+        if: success() || failure()
+        run: .github/suite.sh gotest go
+      - name: E2E tests
+        if: success() || failure()
+        run: .github/suite.sh gotest e2e
+      - name: Runtime tests
+        if: success() || failure()
+        run: .github/suite.sh runtime
+      - name: Extended tests
+        if: (success() || failure()) && matrix.variant == 'release'
+        run: .github/suite.sh extended
+      - name: Summary
+        if: always()
+        run: .github/suite.sh summary
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-x86-${{ matrix.variant }}
+          path: ci-logs/
+
+  virt:
+    name: ARM runtime (virt)
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    container:
+      image: cimg/go:1.25.0
+      options: --user root
+    env:
+      PLATFORM_ARG: PLATFORM=virt
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y gcc-aarch64-linux-gnu qemu-system-arm ent xxd
+          git config --global --add safe.directory '*'
+          mkdir target-root
+          wget -q https://storage.googleapis.com/testmisc/arm64-target-root.tar.gz
+          tar --exclude='dev/*' -xzf arm64-target-root.tar.gz -C target-root
+          echo "NANOS_TARGET_ROOT=$GITHUB_WORKSPACE/target-root" >> $GITHUB_ENV
+      - name: Build
+        run: make PLATFORM=virt image
+      - name: Runtime tests
+        run: .github/suite.sh runtime
+      - name: Summary
+        if: always()
+        run: .github/suite.sh summary
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-virt
+          path: ci-logs/
+
+  unit-arm64:
+    name: Unit tests (native arm64, not part of upstream CI)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    container:
+      image: cimg/go:1.25.0
+      options: --user root
+    env:
+      PLATFORM_ARG: PLATFORM=virt
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y ent ruby
+          git config --global --add safe.directory '*'
+      - name: Unit tests
+        run: |
+          make contgen
+          .github/suite.sh unit
+      - name: Summary
+        if: always()
+        run: .github/suite.sh summary
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-unit-arm64
+          path: ci-logs/
+
+  riscv:
+    name: RISC-V runtime (riscv-virt)
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    container:
+      image: cimg/go:1.20.0
+      options: --user root
+    env:
+      PLATFORM_ARG: PLATFORM=riscv-virt
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y gcc-riscv64-linux-gnu qemu-system-riscv64 ent xxd
+          git config --global --add safe.directory '*'
+          mkdir qemu target-root
+          wget -q https://storage.googleapis.com/testmisc/qemu-riscv64-6.2.tar.gz
+          tar -xzf qemu-riscv64-6.2.tar.gz -C qemu
+          wget -q https://storage.googleapis.com/testmisc/riscv64-target-root.tar.gz
+          tar --exclude='dev/*' -xzf riscv64-target-root.tar.gz -C target-root
+          echo "NANOS_TARGET_ROOT=$GITHUB_WORKSPACE/target-root" >> $GITHUB_ENV
+          echo "QEMU_PATH=$GITHUB_WORKSPACE/qemu/" >> $GITHUB_ENV
+      - name: Build
+        run: make PLATFORM=riscv-virt image
+      - name: Runtime tests
+        run: .github/suite.sh runtime
+      - name: Summary
+        if: always()
+        run: .github/suite.sh summary
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-riscv
+          path: ci-logs/
