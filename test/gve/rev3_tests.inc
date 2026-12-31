@@ -382,6 +382,31 @@ static void *r3s_device(void *arg)
     }
     return 0;
 }
+static void r3s_state(sstring what, gve a, int f, int r)
+{
+    boolean running;
+    u32 pend;
+    u64 locked;
+#ifdef R3_DQO
+    if (a->dqo) {
+        gve_tx_dqo_queue tx = &a->tx_dqo[0];
+        running = tx->running;
+        locked = tx->ring_mtx.w;
+        pend = !!(tx->compl[tx->compl_head & tx->mask].id_type_gen &
+                  GVE_DQO_COMPL_GEN_BIT) == tx->expected_gen;
+    } else
+#endif
+    {
+        gve_tx_queue tx = &a->tx[0];
+        running = tx->running;
+        locked = tx->ring_mtx.w;
+        pend = be32toh(a->event_counters[tx->event_counter_idx]) - tx->tail;
+    }
+    rprintf("  %s format %d burst %d: %d waiting, running %d, completions "
+           "pending %d, armed %d, locked %d\n", what, f, r,
+           (int)queue_length(h_br(a)), running, pend, g_irq_armed[0],
+           (int)locked);
+}
 static void scenario_rev3_stress(void)
 {
     rprintf("scenario_rev3_stress\n");
@@ -401,13 +426,25 @@ static void scenario_rev3_stress(void)
             __atomic_store_n(&r3s_round, r, __ATOMIC_RELEASE);
             while (__atomic_load_n(&r3s_sent, __ATOMIC_ACQUIRE) < r * R3_NS)
                 kern_pause();
-            /* A late thread resolves by itself, a lost wakeup never does. */
+            /* Same spinning wait as the first version.  At 100 ms print the
+             * state, then see whether the ring empties by itself. */
             timestamp t0 = now(CLOCK_ID_MONOTONIC);
             timestamp limit = lost < 5 ? seconds(3) : 0;
-            while (!queue_empty(h_br(a)) && now(CLOCK_ID_MONOTONIC) - t0 < limit)
-                sleep_ms(1);
-            if (now(CLOCK_ID_MONOTONIC) - t0 > milliseconds(100))
-                slow++;
+            boolean shown = false;
+            while (!queue_empty(h_br(a)) &&
+                   now(CLOCK_ID_MONOTONIC) - t0 < limit) {
+                kern_pause();
+                if (!shown && now(CLOCK_ID_MONOTONIC) - t0 > milliseconds(100)) {
+                    shown = true;
+                    slow++;
+                    r3s_state(ss("SLOW"), a, f, r);
+                }
+            }
+            if (shown)
+                rprintf("  SLOW format %d burst %d: %s after %d ms\n", f, r,
+                        queue_empty(h_br(a)) ? ss("recovered") : ss("stuck"),
+                        (int)((now(CLOCK_ID_MONOTONIC) - t0) /
+                              milliseconds(1)));
             if (!queue_empty(h_br(a)) && lost >= 5) {
                 while (!queue_empty(h_br(a)))
                     apply(h_enqueue_task(a));
@@ -415,25 +452,7 @@ static void scenario_rev3_stress(void)
             }
             if (!queue_empty(h_br(a))) {
                 lost++;
-                boolean running;
-                u32 pend;
-#ifdef R3_DQO
-                if (a->dqo) {
-                    gve_tx_dqo_queue tx = &a->tx_dqo[0];
-                    running = tx->running;
-                    pend = !!(tx->compl[tx->compl_head & tx->mask].id_type_gen &
-                              GVE_DQO_COMPL_GEN_BIT) == tx->expected_gen;
-                } else
-#endif
-                {
-                    running = a->tx[0].running;
-                    pend = be32toh(a->event_counters[
-                        a->tx[0].event_counter_idx]) - a->tx[0].tail;
-                }
-                rprintf("  LOST format %d burst %d: %d waiting, running %d, "
-                        "completions pending %d, armed %d\n", f, r,
-                        (int)queue_length(h_br(a)), running, pend,
-                        g_irq_armed[0]);
+                r3s_state(ss("LOST"), a, f, r);
                 while (!queue_empty(h_br(a)))
                     apply(h_enqueue_task(a));
             }
