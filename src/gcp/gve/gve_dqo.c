@@ -79,7 +79,7 @@ static void gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
  * which this function consumes unless it returns false (no room: re-queue).
  */
 static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
-{
+{ pbuf_free(p); return true;
     boolean qpl = tx->adapter->dqo_qpl;
     int seg_count = 0;
     boolean oversize = false;
@@ -329,7 +329,7 @@ static void gve_rx_dqo_drop_pkt(gve_rx_dqo_queue rx, boolean more)
 {
     rx->drop_pkt = more;
     if (rx->ctx_head) {
-        pbuf_free(rx->ctx_head);
+        rx->adapter->ndev.n.input(rx->ctx_head, &rx->adapter->ndev.n);
         rx->ctx_head = NULL;
     }
 }

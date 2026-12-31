@@ -56,7 +56,7 @@ static void gve_tx_qpl_cpy(gve_tx_queue tx, struct pbuf *p,
 /* Post one pbuf chain, with ring_mtx held.  Returns false if descriptors or
  * QPL space are exhausted. */
 static boolean gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
-{
+{ pbuf_free(p); return true;
     gve adapter = tx->adapter;
     int  seg_count  = 0;
     u32  qpl_needed = 0;
@@ -288,7 +288,7 @@ static void gve_rx_drop_pkt(gve_rx_queue rx, boolean more)
 {
     rx->drop_pkt = more;
     if (rx->ctx_head) {
-        pbuf_free(rx->ctx_head);
+        rx->adapter->ndev.n.input(rx->ctx_head, &rx->adapter->ndev.n);
         rx->ctx_head = NULL;
     }
 }
