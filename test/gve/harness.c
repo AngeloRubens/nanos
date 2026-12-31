@@ -9477,6 +9477,8 @@ static void scenario_tx_itr_dqo(void)
 }
 #endif
 
+#include "rev3_tests.inc"
+
 int main(int argc, char **argv)
 {
     /* All scenarios; "gve_harness <name>" runs one (used by mutate-check.sh). */
@@ -9550,6 +9552,15 @@ int main(int argc, char **argv)
         S(scenario_watchdog_rotation),
         S(scenario_msix_layout),
         S(scenario_tx_irq_drains),
+        S(scenario_rev3_order_burst),
+        S(scenario_rev3_order_steady),
+        S(scenario_rev3_ack_restart_irq),
+        S(scenario_rev3_spurious_before_queue),
+        S(scenario_rev3_spurious_failed_setup),
+        S(scenario_rev3_irq_reset),
+#ifdef GVE_HARNESS_SMP
+        S(scenario_rev3_stress),
+#endif
         S(scenario_tx_irq_race),
         S(scenario_tx_irq_turnup_mask),
         S(scenario_tx_order),
