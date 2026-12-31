@@ -2,17 +2,18 @@ name: OCI klib CI
 on:
   push:
     branches:
-      - 'oci-ci-**'
+      - 'review-hang'
   workflow_dispatch:
 jobs:
   e2e:
     name: QEMU with a fake OCI
     runs-on: ubuntu-22.04
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
         variant: [fixed]
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
     - uses: actions/checkout@v4
       with:
@@ -55,6 +56,7 @@ jobs:
           output/e2e/console.log
           output/e2e/server.log
           output/e2e/regs.txt
+          output/e2e/mem.bin.gz
           output/e2e/tap.pcap
           output/e2e/reg
           output/platform/virt/bin/kernel.elf

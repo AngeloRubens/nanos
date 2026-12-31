@@ -23,7 +23,7 @@ M
 rm -f reject
 case $1 in *reject*) touch reject ;; esac
 sudo unshare -nm $D/run.sh $R $W
-sudo chmod a+r *.log; [ ! -e regs.txt ]; exit
+sudo chmod a+r *.log mem.bin tap.pcap 2>/dev/null; if [ -e mem.bin ]; then gzip -1c mem.bin > mem.bin.gz; fi; [ ! -e regs.txt ]; exit
 sudo chmod a+r console.log server.log
 grep -a 'REG_\|ocifs:\|frame trace' console.log || true
 grep METRIC_DEVICE server.log | awk '{print $3}' | sort -u | tee devices

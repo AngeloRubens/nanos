@@ -18,7 +18,7 @@ while [ $i -lt 60 ]; do
   : > $W/console.log
   tcpdump -Z root -i tap0 -U -w $W/tap.pcap 2>/dev/null &
   T=$!
-  qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 1 -m 2G -display none \
+  qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 1 -m 512M -display none \
     -serial file:$W/console.log -monitor unix:$W/mon.sock,server,nowait \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
     -drive if=pflash,format=raw,file=$W/vars.fd \
@@ -33,7 +33,7 @@ while [ $i -lt 60 ]; do
   done
   if ! grep -aq 'step=patched_server_read' $W/console.log; then
     echo HUNG iteration $i
-    python3 -I $D/regs.py $W/mon.sock > $W/regs.txt 2>&1
+    python3 -I $D/regs.py $W/mon.sock $W/mem.bin > $W/regs.txt 2>&1
     kill $Q $S $T
     break
   fi
