@@ -438,7 +438,7 @@ struct gve_rx_desc {
 
 #define GVE_BUF_RING_SIZE       4096   /* software TX queue depth */
 /* A queue stops when a worst-case packet might not fit, so that a packet
- * taken from the software queue is always written.  Larger ones are dropped.
+ * taken from the software queue is always written.  Longer ones are dropped.
  * The QPL ring can also lose up to one packet at its end. */
 #define GVE_TX_MAX_DATA_DESCS   10
 #define GVE_TX_MAX_PKT_LEN      9216
@@ -689,6 +689,16 @@ static inline boolean gve_running(gve adapter)
 {
     return !!(__atomic_load_n(&adapter->flags, __ATOMIC_ACQUIRE) &
               (1ULL << GVE_FLAG_DEVICE_RUNNING));
+}
+
+/* The pbuf to queue, with a reference of our own.  A chain with too many
+ * segments for one packet is copied into one pbuf, as Linux linearizes. */
+static inline struct pbuf *gve_tx_hold(struct pbuf *p)
+{
+    if (pbuf_clen(p) > GVE_TX_MAX_DATA_DESCS)
+        return pbuf_clone(PBUF_RAW, PBUF_RAM, p);
+    pbuf_ref(p);
+    return p;
 }
 
 /* The flag is cleared after the mask: whoever still reads it set runs before
