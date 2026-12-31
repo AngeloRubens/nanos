@@ -147,7 +147,7 @@ static boolean gve_tx_room_gqi(gve_tx_queue tx)
  * before the interrupt was armed. */
 static boolean gve_tx_irq_arm_gqi(gve_tx_queue tx)
 {
-    if (!__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE)) {
+    if (1) {
         __atomic_store_n(&tx->irq_armed, true, __ATOMIC_RELAXED);
         write_barrier();
         pci_bar_write_4(&tx->adapter->db_bar, tx->irq_db_idx * sizeof(u32),
