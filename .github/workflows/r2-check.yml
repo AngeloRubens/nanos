@@ -1,0 +1,38 @@
+name: gve review 2 reverts
+on:
+  push:
+    branches: ['check/r2-revert-*']
+jobs:
+  revert:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        variant: [none, noarm, norecheck, nomask, armalways, noturnupdrain, nomsix, nodeconfigure, nolaterelease, noflags, norunning]
+    name: ${{ matrix.variant }} (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 test/gve/r2-revert.py ${{ matrix.variant }}
+      - run: make -C test/gve gve_harness
+      - run: |
+          set +e; cd test/gve; rc=0
+          for s in tx_irq_drains tx_irq_race tx_irq_turnup_mask msix_layout setup_failpaths reset_refused_teardown rx_late_release rx_stale_flags setup_failed_reset; do
+            timeout 60 ./gve_harness scenario_$s > out.txt 2>&1; r=$?
+            echo "RESULT $s rc=$r"; grep FAIL out.txt | head -4; [ $r = 0 ] || rc=1
+          done
+          exit $rc
+  retry-service:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [none, m2, m2-oldtest]
+    name: tsan setup_retry_service ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 test/gve/r2-revert.py ${{ matrix.variant }}
+      - run: make -C test/gve gve_harness_tsan
+      - run: cd test/gve && timeout 60 setarch $(uname -m) -R env TSAN_OPTIONS=suppressions=tsan.supp ./gve_harness_tsan scenario_setup_retry_service
