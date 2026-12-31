@@ -68,38 +68,22 @@ static boolean gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
 }
 
 /*
- * Post one pbuf chain.  Called with ring_mtx held and with a reference on p,
- * which this function consumes unless it returns false (no room: re-queue).
+ * Post one pbuf chain.  Called with ring_mtx held, room for it and a reference
+ * on p, which this function consumes.
  */
-static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
+static void gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
 {
     int seg_count = 0;
     for (struct pbuf *q = p; q != NULL; q = q->next)
         seg_count++;
 
-    /* Too many descriptors: drop, as re-queueing it would wedge the queue. */
+    /* Too many descriptors: no room is reserved for it, drop. */
     if (seg_count > GVE_TX_MAX_DATA_DESCS) {
         pbuf_free(p);
-        return true;   /* consumed (dropped) */
+        return;
     }
 
-    /* One context descriptor plus one per segment, keeping
-     * GVE_TX_DQO_MIN_DESC_GAP slots free. */
-    u32 total_descs = 1 + seg_count;
-    if (tx->head - tx->desc_tail + total_descs + GVE_TX_DQO_MIN_DESC_GAP >
-            (u32)(tx->mask + 1))
-        return false;
-
-    /* Tags are held by in-flight and missed packets. */
-    if (tx->tags_ntc == tx->tags_ntu)
-        return false;
-
-    /* Each packet yields a PKT completion, plus sparse DESC ones: bound the
-     * packets in flight so the completion ring cannot overflow. */
-    u32 complq   = (u32)tx->mask + 1;
-    u32 inflight = complq - (u32)(tx->tags_ntc - tx->tags_ntu);
-    if (inflight >= (complq - complq / GVE_TX_MIN_RE_INTERVAL) / 2)
-        return false;
+    u32 total_descs = 1 + seg_count;    /* a context descriptor first */
 
     u16_t tag = tx->free_tags[tx->tags_ntu & tx->mask];
     tx->tags_ntu++;
@@ -138,6 +122,22 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
     tx->pending[tag]       = p;              /* ref from br-enqueue */
     tx->seg_counts[tag]    = (u16_t)total_descs;
     tx->tx_timestamps[tag] = now(CLOCK_ID_MONOTONIC);
+}
+
+/* Room for one context and GVE_TX_MAX_DATA_DESCS data descriptors, keeping
+ * GVE_TX_DQO_MIN_DESC_GAP slots free, and a completion tag. */
+static boolean gve_tx_room_dqo(gve_tx_dqo_queue tx)
+{
+    u32 complq = (u32)tx->mask + 1;
+    if (tx->head - tx->desc_tail + 1 + GVE_TX_MAX_DATA_DESCS +
+            GVE_TX_DQO_MIN_DESC_GAP > complq)
+        return false;
+
+    /* Each packet yields a PKT completion, plus sparse DESC ones: bound the
+     * packets in flight so the completion ring cannot overflow. */
+    u32 inflight = complq - (u32)(tx->tags_ntc - tx->tags_ntu);
+    if (inflight >= (complq - complq / GVE_TX_MIN_RE_INTERVAL) / 2)
+        return false;
     return true;
 }
 
@@ -145,13 +145,22 @@ static boolean gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
  * before the interrupt was armed. */
 static boolean gve_tx_irq_arm_dqo(gve_tx_dqo_queue tx)
 {
-    pci_bar_write_4(&tx->adapter->db_bar, tx->irq_db_idx * sizeof(u32),
-                    GVE_DQO_ITR_ENABLE |
-                    ((GVE_DQO_TX_IRQ_THROTTLE_US / 2) <<
-                     GVE_DQO_ITR_INTERVAL_SHIFT));
+    u32 db = tx->irq_db_idx * sizeof(u32);
+    if (!__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&tx->irq_armed, true, __ATOMIC_RELAXED);
+        write_barrier();
+        pci_bar_write_4(&tx->adapter->db_bar, db,
+                        GVE_DQO_ITR_ENABLE | GVE_DQO_ITR_NO_UPDATE);
+    }
     memory_barrier();
     u16 itg = tx->compl[tx->compl_head & tx->mask].id_type_gen;
-    return !!(itg & GVE_DQO_COMPL_GEN_BIT) == tx->expected_gen;
+    if (!!(itg & GVE_DQO_COMPL_GEN_BIT) != tx->expected_gen)
+        return false;
+    /* Mask again, as Linux does. */
+    pci_bar_write_4(&tx->adapter->db_bar, db, GVE_DQO_ITR_NO_UPDATE);
+    memory_barrier();
+    __atomic_store_n(&tx->irq_armed, false, __ATOMIC_RELEASE);
+    return true;
 }
 
 /* Called with ring_mtx held.  Returns true if the caller, after unlocking,
@@ -165,25 +174,18 @@ static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
 
     boolean more = gve_tx_dqo_cleanup(tx);
 
-    if (!tx->running) {
-        u32 free = (tx->mask + 1) - (tx->head - tx->desc_tail);
-        if (free >= GVE_TX_RESUME_THRESH) {
-            tx->running = true;
-            memory_barrier();
-        }
+    if (!tx->running && gve_tx_room_dqo(tx)) {
+        tx->running = true;
+        memory_barrier();
     }
 
     u32 pkts = 0;
     struct pbuf *p;
     while (tx->running && (p = dequeue(tx->br)) != INVALID_ADDRESS) {
-        if (!gve_tx_write_dqo(tx, p)) {
-            /* Re-queue.  Other producers may have filled the ring: then the
-             * queue's reference is dropped here. */
-            if (!enqueue(tx->br, p))
-                pbuf_free(p);
+        gve_tx_write_dqo(tx, p);
+        if (!gve_tx_room_dqo(tx)) {
             tx->running = false;
             memory_barrier();
-            break;
         }
 
         if (++pkts >= GVE_TX_DOORBELL_BATCH) {
@@ -201,8 +203,8 @@ static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
                         tx->db_idx * sizeof(u32),
                         tx->head & tx->mask);
     }
-    /* A stopped queue has packets waiting for completions. */
-    if (!tx->running && !more)
+    /* Packets wait for completions. */
+    if (!tx->running && !more && !queue_empty(tx->br))
         more = gve_tx_irq_arm_dqo(tx);
     return more;
 }
