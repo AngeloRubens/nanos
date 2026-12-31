@@ -1,0 +1,30 @@
+name: review sg
+on:
+  push:
+    branches: ['review-sg-related*']
+jobs:
+  t:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [pc, virt]
+        case: [1, 2, 3, 4]
+        base: [no, yes]
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update && sudo apt-get install -y nasm ruby rustc gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-system-x86 qemu-system-arm
+    - name: Build
+      run: |
+        sed -i '1s/0/${{ matrix.case }}/' test/runtime/write.c
+        if [ ${{ matrix.base }} = yes ]; then
+          sed -i '/len += u64_from_pointer(bp) & PAGEMASK;/d; /bp -= u64_from_pointer(bp) & PAGEMASK;/d' src/runtime/sg.c
+        fi
+        git diff --stat
+        make -j`nproc` PLATFORM=${{ matrix.platform }} TARGET=write image
+    - name: Run
+      shell: bash
+      run: |
+        timeout 120 make PLATFORM=${{ matrix.platform }} TARGET=write VCPUS=1 run-noaccel < /dev/null 2>&1 | tee run.log | tail -60
+        grep -q "write test passed" run.log

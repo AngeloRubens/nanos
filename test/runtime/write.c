@@ -1,3 +1,4 @@
+#define REVIEW_CASE 0
 #define _GNU_SOURCE
 #define __USE_GNU
 #include <fcntl.h>
@@ -887,8 +888,47 @@ static void fs_stress_test()
     exit(EXIT_FAILURE);
 }
 
+
+/* review: read() with a destination that is mapped read-only at first */
+static void review_read_dest(int prot, int flags, int touch)
+{
+    unsigned char wbuf[8192];
+    int fd = open("rsrc", O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
+    int fd2 = open("rmap", O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
+    for (int i = 0; i < sizeof(wbuf); i++)
+        wbuf[i] = i;
+    test_assert(write(fd, wbuf, sizeof(wbuf)) == sizeof(wbuf));
+    test_assert(write(fd2, wbuf, sizeof(wbuf)) == sizeof(wbuf));
+    unsigned char *map = mmap(NULL, sizeof(wbuf), prot, flags, (flags & MAP_ANONYMOUS) ? -1 : fd2, 0);
+    test_assert(map != MAP_FAILED);
+    if (touch)
+        printf("touch %d\n", *(volatile unsigned char *)map);
+    printf("review: reading\n");
+    fflush(stdout);
+    ssize_t n = pread(fd, map, 4096, 1024);
+    printf("review: read returned %ld errno %d\n", (long)n, n < 0 ? errno : 0);
+    if (prot & PROT_WRITE)
+        test_assert(n == 4096 && !memcmp(map, wbuf, 4096));
+    else
+        test_assert(n < 0 && errno == EFAULT);
+}
+
 int main(int argc, char **argv)
 {
+#if REVIEW_CASE == 1
+    review_read_dest(PROT_READ | PROT_WRITE, MAP_PRIVATE, 0);
+#elif REVIEW_CASE == 2
+    review_read_dest(PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, 0);
+#elif REVIEW_CASE == 3
+    review_read_dest(PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
+#elif REVIEW_CASE == 4
+    write_straddle_test();
+#endif
+#if REVIEW_CASE
+    printf("write test passed\n");
+    return 0;
+#endif
+
     int c, op = WRITE_OP_ALL;
     long long size = DEFAULT_BULK_SIZE;
     char *endptr;
