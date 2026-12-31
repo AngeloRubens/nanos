@@ -41,23 +41,14 @@ static void gve_tx_qpl_cpy(gve_tx_queue tx, struct pbuf *p,
         tx->qpl_head = 0;
 }
 
-/* Post one pbuf chain, with ring_mtx held.  Returns false if descriptors or
- * QPL space are exhausted. */
-static boolean gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
+/* Post one pbuf chain, with ring_mtx held and room for it. */
+static void gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
 {
-    gve adapter = tx->adapter;
-    int  seg_count  = 0;
-    u32  qpl_needed = 0;
-    for (struct pbuf *q = p; q != NULL; q = q->next) {
-        u32 padded   = pad(q->len, GVE_TX_PAD);
-        u32 sim_head = (tx->qpl_head + qpl_needed) % tx->qpl_size;
-        u32 remain   = tx->qpl_size - sim_head;
-        qpl_needed  += (padded > remain) ? padded + remain : padded;
+    int seg_count = 0;
+    for (struct pbuf *q = p; q != NULL; q = q->next)
         seg_count++;
-    }
-    if ((tx->head - tx->tail + seg_count > adapter->tx_desc_cnt) ||
-            (tx->qpl_used + qpl_needed > tx->qpl_size))
-        return false;
+    if (seg_count > GVE_TX_MAX_DATA_DESCS || p->tot_len > GVE_TX_MAX_PKT_LEN)
+        return;     /* drop: no room is reserved for it */
 
     u32 slot = tx->head & tx->mask;
     struct gve_tx_pkt_desc *pkt = &tx->desc[slot].pkt;
@@ -88,18 +79,32 @@ static boolean gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
         seg->seg_addr   = htobe64(seg_off);
         tx->head++;
     }
-    return true;
+}
+
+static boolean gve_tx_room_gqi(gve_tx_queue tx)
+{
+    return tx->head - tx->tail + GVE_TX_MAX_DATA_DESCS <=
+               tx->adapter->tx_desc_cnt &&
+           tx->qpl_used + MIN(GVE_TX_MAX_QPL_BYTES, tx->qpl_size) <=
+                   tx->qpl_size;
 }
 
 /* Ask for an interrupt on the next completion.  Returns true if one arrived
  * before the interrupt was armed. */
 static boolean gve_tx_irq_arm_gqi(gve_tx_queue tx)
 {
-    pci_bar_write_4(&tx->adapter->db_bar, tx->irq_db_idx * sizeof(u32),
-                    GVE_IRQ_ACK | GVE_IRQ_EVENT);
+    if (!__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&tx->irq_armed, true, __ATOMIC_RELAXED);
+        write_barrier();
+        pci_bar_write_4(&tx->adapter->db_bar, tx->irq_db_idx * sizeof(u32),
+                        GVE_IRQ_ACK | GVE_IRQ_EVENT);
+    }
     memory_barrier();
-    return be32toh(tx->adapter->event_counters[tx->event_counter_idx]) !=
-           tx->tail;
+    if (be32toh(tx->adapter->event_counters[tx->event_counter_idx]) ==
+            tx->tail)
+        return false;
+    gve_tx_irq_mask_gqi(tx);
+    return true;
 }
 
 /* Called with ring_mtx held.  Returns true if the caller, after unlocking,
@@ -113,27 +118,20 @@ static boolean gve_tx_drain_gqi(gve_tx_queue tx)
 
     boolean more = gve_tx_cleanup_qpl(tx);
 
-    if (!tx->running) {
-        u32 free = adapter->tx_desc_cnt - (tx->head - tx->tail);
-        if (free >= GVE_TX_RESUME_THRESH) {
-            tx->running = true;
-            memory_barrier();
-        }
+    if (!tx->running && gve_tx_room_gqi(tx)) {
+        tx->running = true;
+        memory_barrier();
     }
 
     u32 pkts = 0;
     struct pbuf *p;
     while (tx->running && (p = dequeue(tx->br)) != INVALID_ADDRESS) {
-        if (!gve_tx_write_qpl(tx, p)) {
-            /* Re-queue.  Other producers may have filled the ring: then the
-             * queue's reference is dropped here. */
-            if (!enqueue(tx->br, p))
-                pbuf_free(p);
+        gve_tx_write_qpl(tx, p);
+        pbuf_free(p);
+        if (!gve_tx_room_gqi(tx)) {
             tx->running = false;
             memory_barrier();
-            break;
         }
-        pbuf_free(p);
 
         if (++pkts >= GVE_TX_DOORBELL_BATCH) {
             write_barrier();
@@ -149,8 +147,8 @@ static boolean gve_tx_drain_gqi(gve_tx_queue tx)
                         tx->db_idx * sizeof(u32),
                         htobe32(tx->head));
     }
-    /* A stopped queue has packets waiting for completions. */
-    if (!tx->running && !more)
+    /* Packets wait for completions. */
+    if (!tx->running && !more && !queue_empty(tx->br))
         more = gve_tx_irq_arm_gqi(tx);
     return more;
 }
