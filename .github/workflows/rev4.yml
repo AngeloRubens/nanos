@@ -21,3 +21,6 @@ jobs:
             timeout 300 ./${{ matrix.mode }} scenario_rev4_$s > out 2>&1; r=$?
             grep -v 'GVE:' out | head -60; echo "RESULT $s rc=$r"
           done
+      - run: |
+          cd test/gve; set +e
+          sed -i '/S(scenario_rev4_/d' harness.c; make ${{ matrix.mode }} && ./${{ matrix.mode }} > out 2>&1; grep 'FAIL\|checks' out; true
