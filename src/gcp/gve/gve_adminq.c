@@ -745,6 +745,7 @@ static boolean gve_create_tx_queue(gve adapter, gve_tx_queue tx,
     tx->adapter           = adapter;
     tx->stuck             = false;
     tx->running           = true;
+    tx->irq_armed         = false;
     tx->event_counter_idx = be32toh(tx->q_res->counter_index);
     tx->db_idx            = be32toh(tx->q_res->db_index);
     tx->irq_db_idx        = be32toh(adapter->irq_db_indices[
@@ -968,6 +969,7 @@ static boolean gve_create_tx_queue_dqo(gve adapter,
     tx->adapter          = adapter;
     tx->stuck            = false;
     tx->running          = true;
+    tx->irq_armed         = false;
     tx->last_re_idx      = 0;
     tx->db_idx           = be32toh(tx->q_res->db_index);
     tx->irq_db_idx       = be32toh(adapter->irq_db_indices[
