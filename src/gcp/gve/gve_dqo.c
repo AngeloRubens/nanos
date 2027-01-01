@@ -83,32 +83,34 @@ static boolean gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
 static void gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
 {
     boolean qpl = tx->adapter->dqo_qpl;
+    int seg_count = 0;
+    boolean oversize = false;
+    for (struct pbuf *q = p; q != NULL; q = q->next) {
+        seg_count++;
+        if (q->len > GVE_DQO_BUF_SIZE)
+            oversize = true;
+    }
 
-    /* QPL: no room is reserved for a longer packet: drop. */
-    if (qpl && p->tot_len > GVE_TX_MAX_PKT_LEN) {
+    /* Too long for a bounce slot: drop. */
+    if (qpl && oversize) {
         pbuf_free(p);
         return;
     }
 
+    u32 total_descs = 1 + seg_count;    /* a context descriptor first */
+
     u16_t tag = tx->free_tags[tx->tags_ntu & tx->mask];
     tx->tags_ntu++;
 
-    u32 first = tx->head;
     struct gve_tx_ctx_desc_dqo *ctx =
         (struct gve_tx_ctx_desc_dqo *)&tx->desc[tx->head & tx->mask];
     zero(ctx, sizeof(*ctx));
     ctx->cmd_dtype = GVE_DQO_TX_DTYPE_CTX;
     tx->head++;
 
-    /* RDA: a descriptor per pbuf.  QPL: the packet is copied into as many
-     * bounce slots as it needs, whatever its pbufs, as Linux does. */
-    struct pbuf *q = p;
-    u16 copied = 0;
-    boolean eop;
-    do {
+    for (struct pbuf *q = p; q != NULL; q = q->next) {
         u32 slot = tx->head & tx->mask;
         struct gve_tx_pkt_desc_dqo *desc = &tx->desc[slot];
-        u16 len;
 
         if (qpl) {
             /* Slots are recorded per tag and returned on retire. */
@@ -118,28 +120,22 @@ static void gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
             tx->qpl_free_slots--;
             tx->tag_qpl_slots[tag][tx->tag_qpl_n[tag]++] = sid;
             u64 offset = (u64)sid * GVE_DQO_BUF_SIZE;
-            len = pbuf_copy_partial(p, (u8 *)tx->qpl_base + offset,
-                                    GVE_DQO_BUF_SIZE, copied);
-            copied += len;
-            eop = copied == p->tot_len;
+            runtime_memcpy((u8 *)tx->qpl_base + offset, q->payload, q->len);
             desc->buf_addr = tx->qpl_base_phys + offset;
         } else {
             desc->buf_addr = physical_from_virtual(q->payload);
-            len = q->len;
-            q = q->next;
-            eop = !q;
         }
         desc->dtype_flags = GVE_DQO_TX_DTYPE_PKT;
         desc->reserved0   = 0;
         desc->reserved1   = 0;
         desc->compl_tag   = tag;
-        desc->buf_size    = len;
+        desc->buf_size    = (u16_t)(q->len);
 
-        if (eop)
+        if (q->next == NULL)
             desc->dtype_flags |= GVE_DQO_TX_EOP;
 
         tx->head++;
-    } while (!eop);
+    }
 
     /* Keep DESC completions sparse. */
     u32 last_desc_idx = (tx->head - 1) & tx->mask;
@@ -156,7 +152,7 @@ static void gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
     } else {
         tx->pending[tag] = p;                /* ref from br-enqueue */
     }
-    tx->seg_counts[tag]    = (u16_t)(tx->head - first);
+    tx->seg_counts[tag]    = (u16_t)total_descs;
     tx->tx_timestamps[tag] = now(CLOCK_ID_MONOTONIC);
 }
 
@@ -169,8 +165,10 @@ static boolean gve_tx_room_dqo(gve_tx_dqo_queue tx)
             GVE_TX_DQO_MIN_DESC_GAP > complq)
         return false;
 
+    /* Each packet yields a PKT completion, plus sparse DESC ones: bound the
+     * packets in flight so the completion ring cannot overflow. */
     u32 inflight = complq - (u32)(tx->tags_ntc - tx->tags_ntu);
-    if (inflight >= gve_tx_dqo_max_inflight(tx->mask))
+    if (inflight >= (complq - complq / GVE_TX_MIN_RE_INTERVAL) / 2)
         return false;
     return !tx->adapter->dqo_qpl ||
            tx->qpl_free_slots >= GVE_TX_MAX_DATA_DESCS;
