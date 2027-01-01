@@ -1,0 +1,51 @@
+# Temporary hardware-test build of the gVNIC driver (fork only, never merged).
+name: gcp hw build
+on:
+  push:
+    branches:
+      - 'gcp/**'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04, platform: pc, goarch: amd64}
+          - {arch: aarch64, runner: ubuntu-24.04-arm, platform: virt, goarch: arm64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin lwIP (the branch head no longer builds with this base)
+        run: |
+          git clone -q https://github.com/nanovms/lwip.git vendor/lwip
+          git -C vendor/lwip checkout -q --detach ff737168a9baa08ae6df9ec41ea3fc2dbc62e297
+          touch vendor/lwip/.vendored
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - name: Build kernel
+        run: make -j$(nproc) kernel PLATFORM=${{ matrix.platform }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Build static HTTP server
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          GOOS: linux
+          CGO_ENABLED: '0'
+        run: go build -trimpath -o httpd ./hwtest/http/server.go
+      - name: Collect
+        run: |
+          set -e
+          d=out
+          mkdir -p $d
+          cp output/platform/${{ matrix.platform }}/bin/kernel.img httpd $d/
+          if [ ${{ matrix.platform }} = pc ]; then cp output/platform/pc/boot/boot.img $d/
+          else cp output/platform/virt/boot/bootaa64.efi $d/; fi
+          git rev-parse HEAD > $d/COMMIT
+          (cd $d && sha256sum $(ls) > /tmp/SHA && cp /tmp/SHA SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hw-${{ matrix.arch }}
+          path: out
+          if-no-files-found: error
