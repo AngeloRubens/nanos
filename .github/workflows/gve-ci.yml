@@ -1,0 +1,12 @@
+name: r4 review tests
+on:
+  push:
+    branches: ['check/r4-rev*']
+jobs:
+  mutate:
+    name: mutants
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: cd test/gve && sh ./rev4-mutate.sh; echo "RESULT mutate rc=$?"
