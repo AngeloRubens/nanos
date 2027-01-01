@@ -1,8 +1,6 @@
 #ifndef OCI_H_
 #define OCI_H_
 
-#include <http.h>
-
 #define OCI_FIELD_MAX   256
 #define OCI_CODE_WORDS  16
 
