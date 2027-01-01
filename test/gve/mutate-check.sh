@@ -157,6 +157,7 @@ R5 a refused queue destroy leaves the admin queue alive|gve_adminq.c|/^static vo
 R6 GQI segment address written to the packet descriptor|gve_datapath.c|s/seg->seg_addr   = htobe64(seg_off);/pkt->seg_addr = htobe64(seg_off);/|scenario_gqi_seg_desc
 R7 GQI segment descriptor of type STD|gve_datapath.c|s/seg->type_flags = GVE_TXD_SEG;/seg->type_flags = GVE_TXD_STD;/|scenario_gqi_seg_desc
 R8 GQI segment length of the first pbuf|gve_datapath.c|s/seg->seg_len    = htobe16(q->len);/seg->seg_len    = htobe16(p->len);/|scenario_gqi_seg_desc
+U1 a GQI drain queued by a failed setup runs|gve_datapath.c|s/gve_running(tx->adapter) \&\& gve_tx_drain_gqi(tx)/gve_tx_drain_gqi(tx)/|scenario_tx_setup_fail_drain
 L1 GQI arms only while packets wait|gve_datapath.c|s/^    if (!more)$/    if (!tx->running \&\& !more \&\& !queue_empty(tx->br))/|scenario_tx_irq_always
 F1 short page list takes any packet|gve_datapath.c|s/> tx->qpl_size)$/> tx->qpl_size \&\& 0)/|scenario_tx_short_qpl
 F2 QPL reserve without the ring end|gve_priv.h|s/(2 \* (GVE_TX_MAX_PKT_LEN/(1 * (GVE_TX_MAX_PKT_LEN/|scenario_tx_qpl_wrap_room

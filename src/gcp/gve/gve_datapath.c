@@ -163,7 +163,7 @@ closure_func_basic(thunk, void, gve_tx_enqueue_gqi)
     gve_tx_queue tx = struct_from_field(closure_self(),
                                         gve_tx_queue, enqueue_task);
     spin_lock(&tx->ring_mtx);
-    boolean more = gve_tx_drain_gqi(tx);
+    boolean more = gve_running(tx->adapter) && gve_tx_drain_gqi(tx);
     spin_unlock(&tx->ring_mtx);
     if (more)
         async_apply((thunk)&tx->enqueue_task);
