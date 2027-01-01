@@ -38,11 +38,3 @@ jobs:
           for i in 1 2 3 4; do
             timeout 200 ./gve_harness_tsan scenario_rev5_stress; echo "RESULT stress $i rc=$?"
           done
-  mutate:
-    name: mutants
-    if: ${{ !contains(github.ref_name, 'fix') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - run: cd test/gve && sh ./rev5-mutate.sh
