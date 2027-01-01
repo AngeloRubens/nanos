@@ -803,12 +803,21 @@ closure_function(1, 0, void, ocifs_drain_wake,
     context_schedule_return(bound(ctx));
 }
 
-/* Called with the filesystem locked, which prevents further writes from being queued. */
-static void ocifs_drain(ocifs_file fsf)
+/* Called with the filesystem locked, which prevents further writes from being queued; if held is
+ * not null, the writes not yet started are moved to it instead of being waited for. */
+static void ocifs_drain(ocifs_file fsf, struct list *held)
 {
     context ctx = current_context();
     spin_lock(&fsf->lock);
     if (!list_empty(&fsf->writes)) {
+        if (held) {
+            list l = list_begin(&fsf->writes);
+            while (l->next != list_end(&fsf->writes)) {
+                list next = l->next;
+                list_delete(next);
+                list_push_back(held, next);
+            }
+        }
         fsf->drained = stack_closure(ocifs_drain_wake, ctx);
         context_pre_suspend(ctx);
         spin_unlock(&fsf->lock);
@@ -816,6 +825,32 @@ static void ocifs_drain(ocifs_file fsf)
         return;
     }
     spin_unlock(&fsf->lock);
+}
+
+/* The held writes are discarded if the object they would modify has been replaced, and queued again
+ * otherwise. */
+static void ocifs_drain_end(ocifs_file fsf, struct list *held, boolean discard)
+{
+    if (list_empty(held))
+        return;
+    if (discard) {
+        list_foreach(held, l) {
+            ocifs_io io = struct_from_list(l, ocifs_io, l);
+            list_delete(l);
+            async_apply_1(io->completion, STATUS_OK);
+            ocifs_io_free(io);
+            fsfile_release(&fsf->f);
+        }
+        return;
+    }
+    ocifs_io first = struct_from_list(list_begin(held), ocifs_io, l);
+    spin_lock(&fsf->lock);
+    list_foreach(held, l) {
+        list_delete(l);
+        list_push_back(&fsf->writes, l);
+    }
+    spin_unlock(&fsf->lock);
+    async_apply((thunk)&first->start);
 }
 
 static void ocifs_write_put(ocifs_io io);
@@ -1470,10 +1505,15 @@ static int ocifs_unlink(filesystem fs, tuple parent, string name, tuple md, bool
     if (!obj)
         return -ENOENT;
     obj->pins++;
-    if (obj->f)
-        ocifs_drain(obj->f);
+    struct list held;
+    list_init(&held);
+    ocifs_file fsf = obj->f;
+    if (fsf)
+        ocifs_drain(fsf, &held);
     int ret = ocifs_delete_key(vol, obj->key);
     obj->pins--;
+    if (fsf)
+        ocifs_drain_end(fsf, &held, ret == 0);
     if (ret < 0)
         return ret;
     obj->md = 0;
@@ -1511,13 +1551,18 @@ static int ocifs_rename(filesystem fs, tuple old_parent, string old_name, tuple 
         new_obj->pins++;
     /* A write in progress would recreate the object under its previous name. */
     if (old_obj->f)
-        ocifs_drain(old_obj->f);
-    if (new_obj && new_obj->f)
-        ocifs_drain(new_obj->f);
+        ocifs_drain(old_obj->f, 0);
+    struct list held;
+    list_init(&held);
+    ocifs_file new_fsf = new_obj ? new_obj->f : 0;
+    if (new_fsf)
+        ocifs_drain(new_fsf, &held);
     int ret = ocifs_rename_key(vol, ocifs_name_of(old_obj->key), ocifs_name_of(new_key));
     old_obj->pins--;
     if (new_obj)
         new_obj->pins--;
+    if (new_fsf)
+        ocifs_drain_end(new_fsf, &held, ret == 0);
     if (ret < 0) {
         sstring_deallocate(vol->fs.h, new_key);
         return ret;
@@ -1556,8 +1601,11 @@ static int ocifs_truncate(filesystem fs, fsfile f, u64 len)
     ocifs_file fsf = (ocifs_file)f;
     if (!fsf->obj)
         return -ENOENT;
-    ocifs_drain(fsf);
+    struct list held;
+    list_init(&held);
+    ocifs_drain(fsf, &held);
     int ret = ocifs_put_empty(vol, fsf->obj->key, false);
+    ocifs_drain_end(fsf, &held, ret == 0);
     if (ret == 0) {
         fsf->size = 0;
         fsfile_set_length(f, 0);
