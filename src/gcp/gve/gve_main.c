@@ -378,7 +378,7 @@ static boolean gve_watchdog_dqo_tx(gve adapter, gve_tx_dqo_queue tx, u32 ri,
     }
     /* A small ring never has that many in flight. */
     u32 threshold = MIN(GVE_TX_STUCK_THRESHOLD,
-                        gve_tx_dqo_max_inflight(mask) / 2);
+                        ~0u);
     if (missed_tx > threshold) {
         msg_err("GVE: DQO TX queue %d: %u stuck completions "
                 "(threshold %u), scheduling reset",
