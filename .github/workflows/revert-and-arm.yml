@@ -19,6 +19,7 @@ jobs:
           - {r: msync, t: mmap}
           - {r: mremap-old, t: mmap}
           - {r: mremap-grow, t: mmap}
+          - {r: munmap, t: mmap}
     steps:
     - uses: actions/checkout@v4
       with:
