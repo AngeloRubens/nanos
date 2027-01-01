@@ -1,5 +1,5 @@
 #include <errno.h>
-#include <kernel.h>
+#include <unix_internal.h>
 #include <pagecache.h>
 #include <fs.h>
 #include <storage.h>
@@ -425,13 +425,33 @@ static ocifs_object ocifs_obj_find(ocifs_volume vol, tuple md)
     return 0;
 }
 
+/* True if the directory is open, or is the working directory. */
+static boolean ocifs_dir_in_use(ocifs_volume vol, ocifs_object obj)
+{
+    thread t = current;
+    if (!t)
+        return false;
+    process p = t->p;
+    /* The lock may already be held by chdir, which can cause an eviction. */
+    if (!spin_try(&p->lock))
+        return true;
+    boolean used = (p->cwd_fs == &vol->fs) && (p->cwd == obj->ino);
+    file f;
+    vector_foreach(p->files, f) {
+        if (f && (f->f.type == FDESC_TYPE_DIRECTORY) && (f->fs == &vol->fs) && (f->n == obj->ino))
+            used = true;
+    }
+    spin_unlock(&p->lock);
+    return used;
+}
+
 static boolean ocifs_evict(ocifs_volume vol)
 {
     list_foreach_reverse(&vol->objs, e) {
         ocifs_object obj = struct_from_list(e, ocifs_object, l);
         if (obj->pins || obj->md == vol->fs.root)
             continue;
-        if (is_dir(obj->md) ? tuple_count(children(obj->md)) != 0 :
+        if (is_dir(obj->md) ? tuple_count(children(obj->md)) || ocifs_dir_in_use(vol, obj) :
                               ocifs_obj_open(obj) || ocifs_obj_dirty(obj))
             continue;
         ocifs_object parent = ocifs_obj_find(vol, get(obj->md, sym(..)));
