@@ -62,8 +62,10 @@ static void gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
     int seg_count = 0;
     for (struct pbuf *q = p; q != NULL; q = q->next)
         seg_count++;
-    if (p->tot_len > GVE_TX_MAX_PKT_LEN)
-        return;     /* drop: no room is reserved for it */
+    /* Drop what may not fit, wherever the write position is. */
+    if (p->tot_len > GVE_TX_MAX_PKT_LEN ||
+        2 * (p->tot_len + GVE_TX_MAX_DATA_DESCS * GVE_TX_PAD) > tx->qpl_size)
+        return;     /* drop */
 
     u32 slot = tx->head & tx->mask;
     struct gve_tx_pkt_desc *pkt = &tx->desc[slot].pkt;
@@ -202,8 +204,10 @@ static boolean gve_tx_drain_gqi(gve_tx_queue tx)
                         tx->db_idx * sizeof(u32),
                         htobe32(tx->head));
     }
-    /* Packets wait for completions. */
-    if (!tx->running && !more && !queue_empty(tx->br))
+    /* Completions are wanted while packets wait and, with raw addressing,
+     * while any is in flight: lwIP does not retransmit a pbuf we still hold. */
+    if (!more && (qpl ? !tx->running && !queue_empty(tx->br) :
+                  tx->head != tx->tail))
         more = gve_tx_irq_arm_gqi(tx);
     return more;
 }
