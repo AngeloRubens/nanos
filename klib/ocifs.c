@@ -1,7 +1,5 @@
 #include <errno.h>
 #include <unix_internal.h>
-#include <pagecache.h>
-#include <fs.h>
 #include <storage.h>
 #include <net_utils.h>
 
