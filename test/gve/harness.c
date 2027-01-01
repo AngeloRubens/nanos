@@ -8780,8 +8780,24 @@ static int h_irq_loop(gve a, int f)
     return irqs;
 }
 
+/* Raw addressing: the device reads the stack's pbufs. */
+static boolean o_rda(gve a)
+{
+    if (a->dqo)
+        return true;
+    return false;
+}
+
+static boolean o_inflight(gve a)
+{
+    if (a->dqo)
+        return a->tx_dqo[0].head != a->tx_dqo[0].desc_tail;
+    return a->tx[0].head != a->tx[0].tail;
+}
+
 /* More packets than the ring holds, then silence: completion interrupts alone
- * send the rest, and the interrupt is used only while packets wait. */
+ * send the rest.  The interrupt is armed only while packets wait or, with
+ * raw addressing, are in flight. */
 static void scenario_tx_irq_drains(void)
 {
     rprintf("scenario_tx_irq_drains\n");
@@ -8794,16 +8810,20 @@ static void scenario_tx_irq_drains(void)
         a->ndev.n.linkoutput(&a->ndev.n, one);
         h_complete(a, 0);
         apply(h_enqueue_task(a));
-        CHECK(g_irq_writes[0] == 0, "format %d: the interrupt of a queue with "
-              "room was touched", f);
+        CHECK(g_irq_writes[0] == o_rda(a), "format %d: %u interrupt writes for "
+              "one packet and room", f, g_irq_writes[0]);
         h_send(a);
         CHECK(!queue_empty(h_br(a)), "format %d: the ring overflowed", f);
         CHECK(g_irq_armed[0], "format %d: not armed with packets waiting", f);
         int irqs = h_irq_loop(a, f);
         CHECK(queue_empty(h_br(a)), "format %d: %d packets wait after %d "
               "interrupts", f, (int)queue_length(h_br(a)), irqs);
+        for (int i = 0; i < 100 && o_rda(a) && o_inflight(a); i++) {
+            h_complete(a, 0);
+            h_tx_irq(a);
+        }
         CHECK(irqs > 0 && !g_irq_armed[0], "format %d: %d interrupts, armed "
-              "%d with nothing waiting", f, irqs, g_irq_armed[0]);
+              "%d with nothing to do", f, irqs, g_irq_armed[0]);
         h_tx_finish(a);
         pbuf_free(one);
         CHECK(pbufs_live == live0, "format %d: pbufs leaked (%d)", f,
@@ -9299,7 +9319,8 @@ static void scenario_tx_stop_after_write(void)
             o_send(a);
         CHECK(!o_running(a) && queue_empty(h_br(a)), "format %d: stopped with "
               "%d waiting", f, (int)queue_length(h_br(a)));
-        CHECK(g_irq_writes[0] == 0, "format %d: armed with nothing waiting", f);
+        CHECK(g_irq_writes[0] == o_rda(a), "format %d: %u arming writes with "
+              "nothing waiting", f, g_irq_writes[0]);
         struct pbuf *p = make_pkt(64);
         u32 head = o_head(a);
         o_dequeues = 0;
@@ -9313,6 +9334,157 @@ static void scenario_tx_stop_after_write(void)
         gve_teardown_queues(a);
         CHECK(p->ref == 1, "format %d: freed by the teardown", f);
         pbuf_free(p);
+    }
+    total_processors = saved_tp;
+}
+
+/* GQI-QPL with a short page list: what may not fit is dropped. */
+static void scenario_tx_short_qpl(void)
+{
+    rprintf("scenario_tx_short_qpl\n");
+    int saved_tp = total_processors;
+    gve a = h_tx_bring_up(0);
+    gve_tx_queue tx = &a->tx[0];
+    tx->qpl_size = 8192;
+    u16 limit = 8192 / 2 - GVE_TX_MAX_DATA_DESCS * GVE_TX_PAD;
+    struct pbuf *p = make_pkt(limit + 1);
+    a->ndev.n.linkoutput(&a->ndev.n, p);
+    CHECK(tx->head == 0 && tx->running && queue_empty(tx->br) && p->ref == 1,
+          "a packet that may not fit is dropped (head %u)", tx->head);
+    pbuf_free(p);
+    p = make_pkt(limit);
+    a->ndev.n.linkoutput(&a->ndev.n, p);
+    CHECK(tx->head == 1, "a packet at the limit is sent");
+    pbuf_free(p);
+    total_processors = saved_tp;
+}
+
+/* A queue resumes only when a largest packet fits, wherever the ring wraps:
+ * every packet is intact when the device reads it. */
+static void scenario_tx_qpl_wrap_room(void)
+{
+    rprintf("scenario_tx_qpl_wrap_room\n");
+    int saved_tp = total_processors;
+    gve a = h_tx_bring_up(0);
+    gve_tx_queue tx = &a->tx[0];
+    CHECK(tx->qpl_size >= 32 * 1024, "page list of the model");
+    tx->qpl_size = 32 * 1024;
+    static const u16 len[] = { 704, 9216, 9216, 4480, 9216 };
+    for (int i = 0; i < 5; i++) {
+        struct pbuf *p = make_pkt(len[i]);
+        runtime_memset(p->payload, 'a' + i, len[i]);
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        pbuf_free(p);
+    }
+    u32 fetch = 0;
+    for (int i = 0; i < 5 && fetch != tx->head; i++) {
+        struct gve_tx_pkt_desc *d = &tx->desc[fetch & tx->mask].pkt;
+        u8 *data = (u8 *)tx->qpl_base + be64toh(d->seg_addr);
+        int bad = 0;
+        for (int j = 0; j < len[i]; j++)
+            bad += data[j] != 'a' + i;
+        CHECK(be16toh(d->len) == len[i] && !bad,
+              "packet %d: %d bytes overwritten in flight", i, bad);
+        fetch += d->desc_cnt;
+        a->event_counters[tx->event_counter_idx] = htobe32(fetch);
+        apply(h_enqueue_task(a));
+    }
+    CHECK(fetch == 5, "%u of 5 packets sent", fetch);
+    total_processors = saved_tp;
+}
+
+/* A packet dropped as too long does not stop the queue: with others waiting
+ * behind it and nothing in flight, no completion would restart it. */
+static void scenario_tx_too_long_waiting(void)
+{
+    rprintf("scenario_tx_too_long_waiting\n");
+    int saved_tp = total_processors;
+    gve a = h_tx_bring_up(0);
+    o_fetch = o_cq = o_next = o_top = 0;
+    o_sent = o_late = 0;
+    for (int i = 0; i < 1000 && o_running(a); i++) {
+        struct pbuf *p = o_pkt(1, GVE_TX_MAX_PKT_LEN);
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        pbuf_free(p);
+    }
+    struct pbuf *p = o_pkt(2, 10000);
+    a->ndev.n.linkoutput(&a->ndev.n, p);
+    pbuf_free(p);
+    o_send(a);
+    u32 head = o_head(a);
+    CHECK(queue_length(h_br(a)) == 2, "two packets wait");
+    while (o_fetch != a->tx[0].head)
+        o_step(a);              /* all complete before the drain runs */
+    apply(h_enqueue_task(a));
+    CHECK(o_head(a) == head + 1 && queue_empty(h_br(a)),
+          "the packet behind the dropped one is sent (%d waiting)",
+          (int)queue_length(h_br(a)));
+    total_processors = saved_tp;
+}
+
+/* A hung device is detected on a ring whose in-flight limit is under the
+ * flat threshold. */
+static void scenario_watchdog_small_ring(void)
+{
+    rprintf("scenario_watchdog_small_ring\n");
+    int saved_tp = total_processors;
+    gve a = h_tx_bring_up(GVE_DEV_OPT_ID_DQO_RDA);
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    for (int i = 0; i < 1000 && tx->running; i++)
+        o_send(a);
+    u32 inflight = tx->mask + 1 - (tx->tags_ntc - tx->tags_ntu);
+    CHECK(!tx->running && inflight <= GVE_TX_STUCK_THRESHOLD,
+          "in-flight limit under the flat threshold (%u)", inflight);
+    timestamp old = now(CLOCK_ID_MONOTONIC) -
+        milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+    for (u32 i = 0; i <= tx->mask; i++)
+        if (tx->tx_timestamps[i])
+            tx->tx_timestamps[i] = old;
+    wd_tick_deferred(a);
+    CHECK(tx->stuck, "the hung queue is detected");
+    sched_reset();
+    total_processors = saved_tp;
+}
+
+/* Raw addressing: the interrupt is armed while any packet is in flight, so a
+ * completion releases the pbuf with no further send and no watchdog tick, also
+ * when it comes between the cleanup and the arming. */
+static void o_arm_hook(u32 n)
+{
+    if (n == 0)
+        o_step(g_race_a);
+}
+
+static void scenario_tx_irq_inflight(void)
+{
+    rprintf("scenario_tx_irq_inflight\n");
+    int saved_tp = total_processors;
+    for (int f = 0; f < O_NFMT; f++) {
+        gve a = h_tx_bring_up(o_fmts[f]);
+        if (!o_rda(a))
+            continue;
+        struct pbuf *p = make_pkt(64), *q = make_pkt(64);
+        o_fetch = o_cq = 0;
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        a->ndev.n.linkoutput(&a->ndev.n, q);
+        CHECK(g_irq_armed[0], "format %d: not armed with packets in flight", f);
+        o_step(a);                  /* p only */
+        g_race_a = a;
+        g_irq_arm_hook = o_arm_hook;    /* q completes at the next arming */
+        g_defer_bh = g_defer_async = 1;
+        sched_reset();
+        boolean irq = h_tx_irq(a);
+        drain_deferred();
+        g_defer_bh = g_defer_async = 0;
+        g_irq_arm_hook = 0;
+        CHECK(irq && p->ref == 1, "format %d: completed, still held (ref %d)",
+              f, p->ref);
+        CHECK(q->ref == 1, "format %d: a completion that came before the "
+              "arming was missed (ref %d)", f, q->ref);
+        CHECK(!o_inflight(a) && !g_irq_armed[0], "format %d: armed with "
+              "nothing in flight", f);
+        pbuf_free(p);
+        pbuf_free(q);
     }
     total_processors = saved_tp;
 }
@@ -9568,6 +9740,11 @@ int main(int argc, char **argv)
         S(scenario_tx_irq_race),
         S(scenario_tx_irq_turnup_mask),
         S(scenario_tx_order),
+        S(scenario_tx_irq_inflight),
+        S(scenario_tx_short_qpl),
+        S(scenario_tx_qpl_wrap_room),
+        S(scenario_tx_too_long_waiting),
+        S(scenario_watchdog_small_ring),
         S(scenario_tx_worst_case),
         S(scenario_tx_too_large),
         S(scenario_tx_stop_after_write),
