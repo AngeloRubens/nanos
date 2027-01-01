@@ -136,14 +136,10 @@ static buffer oci_auth_pem_body(heap h, buffer pem)
 
 static status oci_auth_http_error(value v, int http_code)
 {
-    buffer content = get(v, sym_this("content"));
-    tuple obj = 0;
-    /* error responses may not be JSON */
-    if (content && buffer_length(content) && *(char *)buffer_ref(content, 0) == '{')
-        obj = oci_json_parse(oci_auth.h, content);
-    string code = (obj && is_tuple(obj)) ? get_string(obj, sym_this("code")) : 0;
+    tuple obj;
+    string code = oci_err_parse(oci_auth.h, get(v, sym_this("content")), &obj);
     status s;
-    if (code && oci_err_code_valid(code))
+    if (code)
         s = timm("result", "OCI auth: endpoint returned an unexpected status (%d %b)",
                  http_code, code);
     else
@@ -240,7 +236,7 @@ static status oci_auth_leaf(oci_auth_req r)
 static status oci_auth_session(oci_auth_req r)
 {
     u8 der[512];
-    /* The session key is generated once, and no request is signed before a token is obtained. */
+    /* generated once; no request is signed with it before a token is obtained */
     if ((mbedtls_pk_get_type(&oci_auth.session) == MBEDTLS_PK_NONE) &&
         (mbedtls_pk_setup(&oci_auth.session, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA)) ||
          mbedtls_rsa_gen_key(mbedtls_pk_rsa(oci_auth.session), mbedtls_ctr_drbg_random,
@@ -317,9 +313,6 @@ static status oci_auth_sign_federation(oci_auth_req r)
     return s;
 }
 
-static void oci_auth_vh(struct _closure_value_handler *__self, value v);
-static value_handler _fill_oci_auth_vh(u64 ctx, struct _closure_value_handler *p, bytes s);
-
 static status oci_auth_send(oci_auth_req r)
 {
     struct net_http_req_params params;
@@ -339,7 +332,7 @@ static status oci_auth_send(oci_auth_req r)
     set(r->req, sym_this("Authorization"), r->auth);
     set(r->req, sym_this("Content-Type"), &oci_auth_json_type);
     set(r->req, sym_this("x-content-sha256"), r->digest);
-    /* On success net_http_req() owns the body, which the response handler may free at once. */
+    /* on success net_http_req() owns the body, which may be freed at once */
     buffer body = r->body;
     r->body = 0;
     params.host = oci_auth_str(r->host);
@@ -349,7 +342,7 @@ static status oci_auth_send(oci_auth_req r)
     params.method = HTTP_REQUEST_METHOD_POST;
     params.req = r->req;
     params.body = body;
-    params.resp_handler = init_closure_func(&r->vh, value_handler, oci_auth_vh);
+    params.resp_handler = (value_handler)&r->vh;
     status s = net_http_req(&params);
     if (is_ok(s))
         return s;
@@ -389,7 +382,7 @@ static status oci_auth_imds(oci_auth_req r)
     params.method = HTTP_REQUEST_METHOD_GET;
     params.req = r->req;
     params.body = 0;
-    params.resp_handler = init_closure_func(&r->vh, value_handler, oci_auth_vh);
+    params.resp_handler = (value_handler)&r->vh;
     status s = net_http_req(&params);
     if (!is_ok(s)) {
         deallocate_value(r->req);
@@ -405,7 +398,6 @@ static status oci_auth_advance(oci_auth_req r)
     return oci_auth_federate(r);
 }
 
-/* Caller has released oci_auth.refresh. */
 static void oci_auth_refresh_free(oci_auth_req r)
 {
     for (int i = 0; i < OCI_AUTH_PEM_COUNT; i++)
@@ -423,7 +415,7 @@ static void oci_auth_refresh_free(oci_auth_req r)
     deallocate(oci_auth.h, r, sizeof(*r));
 }
 
-/* Caller holds oci_auth.lock, which the timer_disabled call of remove_timer() does not take. */
+/* Called with the lock held, which the timer_disabled call of remove_timer() does not take. */
 static void oci_auth_arm(timestamp delay)
 {
     remove_timer(kernel_timers, &oci_auth.timer, 0);
@@ -431,46 +423,29 @@ static void oci_auth_arm(timestamp delay)
                    (timer_handler)&oci_auth.timer_th);
 }
 
-/* Caller holds oci_auth.lock. */
 static timestamp oci_auth_backoff_next(void)
 {
     timestamp delay = oci_auth.backoff;
-    /* Nothing works until the first token is obtained, so retry sooner. */
+    /* nothing works until the first token is obtained, so retry sooner */
     oci_auth.backoff = MIN(oci_auth.backoff * 2,
                            oci_auth.token ? OCI_AUTH_RETRY_CAP : OCI_AUTH_FIRST_CAP);
     return delay;
 }
 
-static void oci_auth_schedule(timestamp delay)
-{
-    spin_lock(&oci_auth.lock);
-    oci_auth_arm(delay);
-    spin_unlock(&oci_auth.lock);
-}
-
-static void oci_auth_retry(status s)
-{
-    spin_lock(&oci_auth.lock);
-    timestamp delay = oci_auth_backoff_next();
-    spin_unlock(&oci_auth.lock);
-    if (delay > seconds(2))
-        msg_err("%s: %v, retrying", func_ss, s);
-    timm_dealloc(s);
-    oci_auth_schedule(delay);
-}
-
-/* Releases the refresh and arms the retry in one critical section, so no timer is lost. */
+/* The refresh (if any) is released and the timer armed atomically, so that no timer is lost. */
 static void oci_auth_fail(oci_auth_req r, status s)
 {
     spin_lock(&oci_auth.lock);
     timestamp delay = oci_auth_backoff_next();
-    oci_auth.refresh = 0;
+    if (r)
+        oci_auth.refresh = 0;
     oci_auth_arm(delay);
     spin_unlock(&oci_auth.lock);
     if (delay > seconds(2))
         msg_err("%s: %v, retrying", func_ss, s);
     timm_dealloc(s);
-    oci_auth_refresh_free(r);
+    if (r)
+        oci_auth_refresh_free(r);
 }
 
 static void oci_auth_commit(oci_auth_req r)
@@ -511,8 +486,7 @@ static status oci_auth_token_store(oci_auth_req r, value v)
     oci_auth_zero(content);
     if (!obj)
         return timm("result", "OCI auth: failed to parse federation response");
-    /* parser only yields objects; kept as a guard */
-    string t = is_tuple(obj) ? get_string(obj, sym_this("token")) : 0;
+    string t = get_string(obj, sym_this("token"));
     status s = STATUS_OK;
     if (!t || !oci_jwt_exp(h, oci_auth_str(t), &r->exp)) {
         s = timm("result", "OCI auth: no valid token in federation response");
@@ -578,7 +552,7 @@ static void oci_auth_refresh_start(void)
         return;
     oci_auth_req r = allocate(oci_auth.h, sizeof(*r));
     if (r == INVALID_ADDRESS) {
-        oci_auth_retry(timm("result", "OCI auth: out of memory"));
+        oci_auth_fail(0, timm("result", "OCI auth: out of memory"));
         return;
     }
     zero(r, sizeof(*r));
@@ -627,7 +601,7 @@ void oci_auth_start(void)
     mbedtls_ctr_drbg_init(&oci_auth.drbg);
     mbedtls_ctr_drbg_init(&oci_auth.refresh_drbg);
     mbedtls_pk_init(&oci_auth.session);
-    /* Each DRBG has its own entropy context: they are used under different locks. */
+    /* each DRBG has its own entropy context, as they are used under different locks */
     if (mbedtls_ctr_drbg_seed(&oci_auth.drbg, mbedtls_entropy_func, &oci_auth.entropy, 0, 0) ||
         mbedtls_ctr_drbg_seed(&oci_auth.refresh_drbg, mbedtls_entropy_func,
                               &oci_auth.refresh_entropy, 0, 0)) {
@@ -643,7 +617,7 @@ void oci_auth_start(void)
     oci_auth_refresh_start();
 }
 
-/* Calls within OCI_AUTH_MIN_REFRESH of the last refresh are ignored. */
+/* Ignored within OCI_AUTH_MIN_REFRESH of the last refresh. */
 void oci_auth_refresh(void)
 {
     spin_lock(&oci_auth.lock);
@@ -716,7 +690,7 @@ status oci_auth_sign(tuple req, sstring method, sstring host, sstring path, buff
         sr.content_length = oci_auth_str(clen);
     }
     buffer auth = oci_auth_sign_value(h, &sr);
-    /* http_request() sets Content-Length itself, so the tuple never holds clen. */
+    /* http_request() sets Content-Length itself */
     oci_auth_buf_free(clen);
     clen = 0;
     if (!auth)

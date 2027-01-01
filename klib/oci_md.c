@@ -1,6 +1,7 @@
 #include <runtime.h>
 
 #include "oci.h"
+#include "oci_sign.h"
 
 static boolean oci_md_copy(string src, struct oci_str *dst, sstring field)
 {
@@ -44,37 +45,12 @@ static boolean oci_md_extract(tuple obj, struct oci_md *md)
            oci_md_region_valid(&md->region) && oci_md_region_valid(&md->canonical_region);
 }
 
-closure_function(1, 1, void, oci_md_parsed,
-                 tuple *, result,
-                 void *v)
-{
-    if (*bound(result))
-        destruct_value(*bound(result), true);
-    *bound(result) = v;
-}
-
-closure_func_basic(parse_error, void, oci_md_parse_err,
-                   string data)
-{
-    msg_err("%s: failed to parse JSON: %b", func_ss, data);
-}
-
 boolean oci_instance_md_parse(heap h, buffer content, struct oci_md *md)
 {
-    tuple obj = 0;
-    parser p = json_parser(h, stack_closure(oci_md_parsed, &obj),
-                           stack_closure_func(parse_error, oci_md_parse_err));
-    if (p == INVALID_ADDRESS) {
-        msg_err("%s: out of memory", func_ss);
-        return false;
-    }
-    p = parser_feed(p, content);
-    p = apply(p, CHARACTER_INVALID);
-    json_parser_free(p);
+    tuple obj = oci_json_parse(h, content);
     if (!obj)
         return false;
-    /* parser only yields objects; kept as a guard */
-    boolean ok = is_tuple(obj) && oci_md_extract(obj, md);
+    boolean ok = oci_md_extract(obj, md);
     destruct_value(obj, true);
     return ok;
 }

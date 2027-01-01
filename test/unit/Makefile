@@ -85,18 +85,21 @@ SRCS-oci_log_body_test= \
 	$(CURDIR)/oci_log_body_test.c \
 	$(ROOTDIR)/klib/oci_log_body.c \
 	$(ROOTDIR)/klib/oci_mon_body.c \
+	$(ROOTDIR)/klib/oci_sign.c \
 	$(RUNTIME)\
 	$(SRCDIR)/unix_process/unix_process_runtime.c
 
 SRCS-oci_md_test= \
 	$(CURDIR)/oci_md_test.c \
 	$(ROOTDIR)/klib/oci_md.c \
+	$(ROOTDIR)/klib/oci_sign.c \
 	$(RUNTIME)\
 	$(SRCDIR)/unix_process/unix_process_runtime.c
 
 SRCS-oci_mon_body_test= \
 	$(CURDIR)/oci_mon_body_test.c \
 	$(ROOTDIR)/klib/oci_mon_body.c \
+	$(ROOTDIR)/klib/oci_sign.c \
 	$(RUNTIME)\
 	$(SRCDIR)/unix_process/unix_process_runtime.c
 
@@ -109,6 +112,7 @@ SRCS-oci_sign_test= \
 SRCS-ocifs_util_test= \
 	$(CURDIR)/ocifs_util_test.c \
 	$(ROOTDIR)/klib/ocifs_util.c \
+	$(ROOTDIR)/klib/oci_sign.c \
 	$(RUNTIME)\
 	$(SRCDIR)/unix_process/unix_process_runtime.c
 

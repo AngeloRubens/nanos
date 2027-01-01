@@ -29,19 +29,26 @@ static boolean oci_sign_method(buffer dest, sstring m)
     return true;
 }
 
-boolean oci_sign_date(buffer dest, u64 secs)
+/* Converts days since the epoch to a proleptic Gregorian date. */
+void oci_civil_date(u64 days, u64 *year, u64 *month, u64 *day)
 {
-    u64 days = secs / 86400;
-    u64 rem = secs % 86400;
     u64 z = days + 719468;
     u64 era = z / 146097;
     u64 doe = z - era * 146097;
     u64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     u64 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     u64 mp = (5 * doy + 2) / 153;
-    u64 d = doy - (153 * mp + 2) / 5 + 1;
-    u64 m = mp < 10 ? mp + 3 : mp - 9;
-    u64 y = yoe + era * 400 + (m <= 2);
+    *day = doy - (153 * mp + 2) / 5 + 1;
+    *month = mp < 10 ? mp + 3 : mp - 9;
+    *year = yoe + era * 400 + (*month <= 2);
+}
+
+boolean oci_sign_date(buffer dest, u64 secs)
+{
+    u64 days = secs / 86400;
+    u64 rem = secs % 86400;
+    u64 y, m, d;
+    oci_civil_date(days, &y, &m, &d);
     bprintf(dest, "%s, %02d %s %d %02d:%02d:%02d GMT",
             isstring((char *)oci_sign_wday + 3 * ((days + 4) % 7), 3), (int)d,
             isstring((char *)oci_sign_mon + 3 * (m - 1), 3), (int)y,
@@ -140,7 +147,7 @@ tuple oci_json_parse(heap h, buffer content)
     return obj;
 }
 
-/* Short and alphanumeric only, so that no OCID, token or PEM data can reach the log. */
+/* Short and alphanumeric only, so that no secret can reach the log. */
 boolean oci_err_code_valid(string code)
 {
     bytes len = buffer_length(code);
@@ -152,6 +159,16 @@ boolean oci_err_code_valid(string code)
             return false;
     }
     return true;
+}
+
+/* Returns the code of an error response, if any; obj is to be destructed by the caller. */
+string oci_err_parse(heap h, buffer body, tuple *obj)
+{
+    /* error responses may not be JSON */
+    *obj = (body && buffer_length(body) && *(char *)buffer_ref(body, 0) == '{') ?
+           oci_json_parse(h, body) : 0;
+    string code = (*obj && is_tuple(*obj)) ? get_string(*obj, sym_this("code")) : 0;
+    return (code && oci_err_code_valid(code)) ? code : 0;
 }
 
 static int oci_sign_b64_val(char c)
@@ -222,7 +239,7 @@ static bytes oci_jwt_skip_space(const u8 *json, bytes len, bytes i)
     return i;
 }
 
-/* Index of the quote that closes the string opened at i, or len. */
+/* Returns the index of the closing quote, or len. */
 static bytes oci_jwt_str_end(const u8 *json, bytes len, bytes i)
 {
     for (i++; i < len && json[i] != '"'; i++) {
@@ -232,7 +249,7 @@ static bytes oci_jwt_str_end(const u8 *json, bytes len, bytes i)
     return i;
 }
 
-/* Reads the unsigned integer at i. A fraction or an exponent is not accepted. */
+/* Reads the unsigned integer at i; fractions and exponents are rejected. */
 static boolean oci_jwt_num(const u8 *json, bytes len, bytes i, u64 *val)
 {
     u64 v = 0;
@@ -249,7 +266,7 @@ static boolean oci_jwt_num(const u8 *json, bytes len, bytes i, u64 *val)
     return true;
 }
 
-/* Matches only a key of the top level object, not a nested one or a string value. */
+/* Matches only a key of the top level object. */
 boolean oci_json_u64(const u8 *json, bytes len, sstring name, u64 *val)
 {
     int depth = 0;
@@ -286,7 +303,7 @@ static void oci_sign_buf_free(buffer b)
     deallocate_buffer(b);
 }
 
-/* req takes the ownership of the buffers, which are freed by oci_sign_req_free(). */
+/* The buffers are freed by oci_sign_req_free(). */
 void oci_sign_req_set(tuple req, buffer date, buffer auth, buffer digest, buffer ctype)
 {
     set(req, sym_this("Date"), date);

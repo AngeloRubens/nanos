@@ -17,11 +17,8 @@
 #define OCI_LOG_BODY_SIZE       (512 * KB)
 #define OCI_LOG_BATCH_MAX       512
 #define OCI_LOG_BACKOFF_CAP     seconds(600)
+#define OCI_LOG_DROP_MAX        48
 #define OCI_LOG_DEF_TYPE        "nanos"
-#define OCI_LOG_DROP_TEXT       " log messages dropped"
-#define OCI_LOG_DIGITS_MAX      20
-#define OCI_LOG_DROP_MAX        (OCI_LOG_DIGITS_MAX + sizeof(OCI_LOG_DROP_TEXT))
-#define OCI_LOG_CODE_WORDS      16
 
 struct oci_log_rec {
     struct oci_log_rec *next;
@@ -46,7 +43,7 @@ static struct oci_log {
     struct oci_log_entry batch[OCI_LOG_BATCH_MAX];
     char host[OCI_LOG_HOST_MAX];
     char path[OCI_LOG_PATH_MAX];
-    u64 logged[OCI_LOG_CODE_WORDS];
+    u64 logged[OCI_CODE_WORDS];
     struct console_driver driver;
     struct timer timer, kick;
     closure_struct(timer_handler, timer_th);
@@ -60,7 +57,7 @@ static bytes oci_log_rec_size(bytes len)
     return sizeof(struct oci_log_rec) + len;
 }
 
-/* Caller holds oci_log.lock; never frees or sends, so it is safe from the write path. */
+/* Called with the lock held; does not free or send, so it is safe from the write path. */
 static boolean oci_log_push(u64 ms, sstring msg)
 {
     bytes size = oci_log_rec_size(msg.len);
@@ -84,7 +81,6 @@ static boolean oci_log_push(u64 ms, sstring msg)
     return true;
 }
 
-/* Caller holds oci_log.lock. */
 static void oci_log_pop(bytes n)
 {
     for (bytes i = 0; i < n; i++) {
@@ -99,34 +95,22 @@ static void oci_log_pop(bytes n)
         oci_log.tail = 0;
 }
 
-/* Caller holds oci_log.lock. */
 static void oci_log_report(void)
 {
     if (!oci_log.dropped)
         return;
-    char num[OCI_LOG_DIGITS_MAX], msg[OCI_LOG_DROP_MAX];
-    bytes n = sizeof(num), len;
-    u64 v = oci_log.dropped;
-    do {
-        num[--n] = (char)('0' + v % 10);
-        v /= 10;
-    } while (v);
-    len = sizeof(num) - n;
-    runtime_memcpy(msg, num + n, len);
-    runtime_memcpy(msg + len, OCI_LOG_DROP_TEXT, sizeof(OCI_LOG_DROP_TEXT) - 1);
-    len += sizeof(OCI_LOG_DROP_TEXT) - 1;
+    char msg[OCI_LOG_DROP_MAX];
+    int len = rsnprintf(msg, sizeof(msg), "%ld log messages dropped", oci_log.dropped);
     if (oci_log_push(msec_from_timestamp(kern_now(CLOCK_ID_REALTIME)), isstring(msg, len)))
         oci_log.dropped = 0;
 }
 
-/* Caller holds oci_log.lock. */
 static void oci_log_line(u64 ms, char *s, bytes len)
 {
     if (!oci_log_push(ms, isstring(s, MIN(len, OCI_LOG_RECORD_MAX))))
         oci_log.dropped++;
 }
 
-/* Caller holds oci_log.lock. */
 static void oci_log_kick(void)
 {
     if (!oci_log.started || oci_log.busy || oci_log.queued * 2 <= oci_log.max ||
@@ -161,22 +145,7 @@ static timestamp oci_log_backoff_next(void)
     return oci_log.backoff;
 }
 
-/* A result that does not fit is reported as a null string. */
-static sstring oci_log_host(void)
-{
-    sstring region = oci_canonical_region_get();
-    int n = rsnprintf(oci_log.host, sizeof(oci_log.host), OCI_LOG_HOST_FMT, region);
-    return (n > 0 && (bytes)n < sizeof(oci_log.host)) ? isstring(oci_log.host, n) : sstring_null();
-}
-
-static sstring oci_log_path(void)
-{
-    int n = rsnprintf(oci_log.path, sizeof(oci_log.path), OCI_LOG_PATH_FMT, oci_log.log_id);
-    return (n > 0 && (bytes)n < sizeof(oci_log.path)) ? isstring(oci_log.path, n) : sstring_null();
-}
-
-/* Records are freed only by the flush path, serialized by oci_log.busy, so they can be named
- * outside the lock, as the RNG may sleep. */
+/* The RNG may sleep: records are named outside the lock, as only the flush path frees them. */
 static void oci_log_ids(void)
 {
     spin_lock(&oci_log.lock);
@@ -192,7 +161,6 @@ static void oci_log_ids(void)
     }
 }
 
-/* The entries in the body stay queued until the response. */
 static bytes oci_log_build(buffer body)
 {
     struct oci_log_target t;
@@ -217,8 +185,10 @@ static bytes oci_log_build(buffer body)
 
 static status oci_log_post(void)
 {
-    sstring host = oci_log_host();
-    sstring path = oci_log_path();
+    sstring host = oci_format(oci_log.host, sizeof(oci_log.host), ss(OCI_LOG_HOST_FMT),
+                              oci_canonical_region_get());
+    sstring path = oci_format(oci_log.path, sizeof(oci_log.path), ss(OCI_LOG_PATH_FMT),
+                              oci_log.log_id);
     if (sstring_is_null(host) || sstring_is_null(path))
         return timm("result", "OCI logging: region or log_id too long");
     buffer body = allocate_buffer(oci_log.h, OCI_LOG_BODY_SIZE);
@@ -239,7 +209,8 @@ static status oci_log_post(void)
         spin_lock(&oci_log.lock);
         oci_log.req = req;
         spin_unlock(&oci_log.lock);
-        s = oci_http_post(host, path, req, body, (value_handler)&oci_log.vh);
+        s = oci_http_req(HTTP_REQUEST_METHOD_POST, host, path, req, body,
+                         (value_handler)&oci_log.vh);
     }
     if (is_ok(s))
         return s;
@@ -249,15 +220,6 @@ static status oci_log_post(void)
     oci_auth_req_free(req);
     deallocate_buffer(body);
     return s;
-}
-
-static void oci_log_log_rejected(int code)
-{
-    u64 bit = 1ull << (code % 64);
-    if (oci_log.logged[code / 64] & bit)
-        return;
-    oci_log.logged[code / 64] |= bit;
-    msg_err("OCI logging: request rejected with status %d", code);
 }
 
 static void oci_log_tick(void);
@@ -273,7 +235,7 @@ static void oci_log_result(int code)
         more = oci_log.count > 0;
         delay = 0;
     } else if (code == 0 || code == 404 || code == 429 || code >= 500) {
-        /* 404 is returned while the permission to write to the log is being granted. */
+        /* 404 is returned while the permission to write to the log is being granted */
         delay = oci_log_backoff_next();
         rejected = (code == 404);
     } else if (code != 401) {
@@ -287,8 +249,8 @@ static void oci_log_result(int code)
     spin_unlock(&oci_log.lock);
     if (code == 401)
         oci_auth_refresh();
-    if (rejected)
-        oci_log_log_rejected(code);
+    if (rejected && oci_code_first(oci_log.logged, code))
+        msg_err("OCI logging: request rejected with status %d", code);
     if (more)
         oci_log_tick();
 }
@@ -337,15 +299,9 @@ closure_func_basic(timer_handler, void, oci_log_timer,
         oci_log_tick();
 }
 
-boolean oci_log_init(void)
+boolean oci_log_init(tuple config)
 {
-    tuple root = get_root_tuple();
-    if (!root)
-        return true;
-    tuple oci_config = get_tuple(root, sym(oci));
-    if (!oci_config)
-        return true;
-    tuple logging = get_tuple(oci_config, sym(logging));
+    tuple logging = get_tuple(config, sym(logging));
     if (!logging)
         return true;
     buffer log_id = get_string(logging, sym(log_id));
