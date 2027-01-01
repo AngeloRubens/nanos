@@ -101,6 +101,13 @@ jobs:
           - {name: evict-without-dirty, scen: evict, undo: 'dirty', expect: 'dirty_server'}
           - {name: dirs, scen: dirs, undo: '', expect: ''}
           - {name: dirs-without-dirs, scen: dirs, undo: 'dirs', expect: 'dirs_all'}
+          - {name: toobig, scen: toobig, undo: '', expect: ''}
+          - {name: toobig-without-getdents, scen: toobig, undo: 'getdents', expect: 'toobig_error'}
+          - {name: inuse, scen: inuse, undo: '', expect: ''}
+          - {name: inuse-without-cwd, scen: inuse, undo: 'cwd', expect: 'cwd_kept'}
+          - {name: inuse-without-dirfd, scen: inuse, undo: 'dirfd', expect: 'dirfd_kept'}
+          - {name: rekey, scen: rekey, undo: '', expect: ''}
+          - {name: rekey-without-reuse, scen: rekey, undo: 'rekey', expect: 'newkeys'}
           - {name: excl, scen: excl, undo: '', expect: ''}
           - {name: excl-without-exclusive, scen: excl, undo: 'exclusive', expect: 'excl_kept'}
           - {name: samename, scen: samename, undo: '', expect: ''}

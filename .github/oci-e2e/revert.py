@@ -25,10 +25,18 @@ F = 'klib/ocifs.c'
 name = sys.argv[1]
 if name == 'partial':
     sub(F, '            parent->partial = true;\n', '            parent->partial = false;\n')
+elif name == 'getdents':
+    unapply('fail getdents instead of listing', 'src/unix/syscall.c')
+elif name == 'cwd':
+    sub(F, '(p->cwd == obj->ino)', '(p->cwd == obj->ino) && false')
+elif name == 'dirfd':
+    sub(F, '(f->n == obj->ino))', '(f->n == obj->ino) && false)')
+elif name == 'rekey':
+    unapply('reuse the session key', 'klib/oci_auth.c')
 elif name == 'exclusive':
     sub(F, 'ocifs_put_empty(vol, obj->key, true)', 'ocifs_put_empty(vol, obj->key, false)')
 elif name == 'dirs':
-    sub(F, 'is_dir(obj->md) ? tuple_count(children(obj->md)) != 0 :', 'is_dir(obj->md) ? true :')
+    sub(F, 'is_dir(obj->md) ? tuple_count', 'is_dir(obj->md) ? true || tuple_count')
 elif name == 'dirty':
     sub(F, 'ocifs_obj_open(obj) || ocifs_obj_dirty(obj))',
         'ocifs_obj_open(obj) || (ocifs_obj_dirty(obj) && false))')

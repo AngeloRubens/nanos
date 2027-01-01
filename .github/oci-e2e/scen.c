@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysinfo.h>
 
 /* The second mount is read-only, except in the scenarios that need two writers. */
@@ -107,6 +108,53 @@ static void dirs(void)
         ok = has(p, "y");
     }
     check(ok, "dirs_all");
+}
+
+/* True if reading the directory fails because its entries do not fit in the cache. */
+static int too_big(const char *p)
+{
+    DIR *d = opendir(p);
+    if (!d)
+        return 0;
+    errno = 0;
+    int ok = !readdir(d) && errno == ENOMEM;
+    closedir(d);
+    return ok;
+}
+
+static void toobig(void)
+{
+    check(entries(RW "/small") == 5, "small_listed");
+    check(entries(RW "/other") == 12, "other_listed");
+    check(entries(RW "/small") == 5, "small_relisted");
+    check(too_big(RW "/many"), "toobig_error");
+    check(has(RW "/many/f000", "x"), "toobig_lookup");
+    char b[64];
+    int fd = open(RW "/small", O_RDONLY | O_DIRECTORY);
+    check(syscall(SYS_getdents64, fd, b, sizeof(b)) > 0, "first_entries");
+    entries(RW "/other");
+    check(syscall(SYS_getdents64, fd, b, sizeof(b)) < 0 && errno == ENOMEM, "partial_error");
+    close(fd);
+}
+
+/* Listing a large directory evicts everything that can be evicted. */
+static void inuse(void)
+{
+    struct stat st;
+    check(!entries(RW "/cwd") && !entries(RW "/held"), "empty_dirs");
+    int fd = open(RW "/held", O_RDONLY | O_DIRECTORY);
+    check(fd >= 0 && !chdir(RW "/cwd"), "use_dirs");
+    entries(RW "/many");
+    check(!stat(".", &st), "cwd_kept");
+    check(!fstat(fd, &st) && close(openat(fd, "new", O_CREAT | O_WRONLY, 0644)) == 0,
+          "dirfd_kept");
+}
+
+/* The token expires every 70 seconds, and one refresh fails. */
+static void rekey(void)
+{
+    sleep(200);
+    check(put(RW "/late", "ok") && has(RW "/late", "ok"), "write_after_refreshes");
 }
 
 /* A second writer creates an object that the cached listing of the first one does not have. */
@@ -310,6 +358,12 @@ int main(int argc, char **argv)
     mounted(RO);
     if (!strcmp(s, "evict"))
         evict();
+    else if (!strcmp(s, "toobig"))
+        toobig();
+    else if (!strcmp(s, "inuse"))
+        inuse();
+    else if (!strcmp(s, "rekey"))
+        rekey();
     else if (!strcmp(s, "dirs"))
         dirs();
     else if (!strcmp(s, "excl"))

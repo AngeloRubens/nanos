@@ -10,6 +10,14 @@ def nth(what):
     return count[what]
 if SC == 'evict': store.update({'many/f%03d' % i: b'x' * 100 for i in range(40)})
 if SC == 'dirs': store.update({'d%02d/x' % i: b'y' for i in range(30)})
+if SC == 'toobig':
+    store.update({'many/f%03d' % i: b'x' for i in range(40)})
+    store.update({'other/g%02d' % i: b'x' for i in range(12)})
+    store.update({'small/s%d' % i: b'x' for i in range(5)})
+if SC == 'inuse':
+    store.update({'many/f%03d' % i: b'x' for i in range(40)})
+    store.update({'cwd/': b'', 'held/': b''})
+keys = []
 if SC == 'short': store['short'] = b'S' * 65536
 if SC in ('stall', 'lower'): store.update({'fine': b'fine', 'blackhole': b'b'})
 if SC == 'stale': store['kept/f'] = b'y'
@@ -87,8 +95,12 @@ class H(BaseHTTPRequestHandler):
             # Each of the two klibs gets its own token; their first refresh is not answered.
             if SC == 'authstall' and auths in (3, 4):
                 log('x509 request', auths, 'never answered'); time.sleep(100000)
+            if SC == 'rekey':
+                keys.append(json.loads(body)['publicKey'])
+                log('AUTH_KEYS', len(keys), len(set(keys)))
+                if auths == 3: return self.reply(500, b'{}')
             b = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b'=').decode()
-            tok = b({'alg': 'RS256'}) + '.' + b({'exp': int(time.time()) + (70 if SC == 'authstall' and auths <= 2 else 3600)}) + '.c2ln'
+            tok = b({'alg': 'RS256'}) + '.' + b({'exp': int(time.time()) + (70 if SC == 'rekey' or SC == 'authstall' and auths <= 2 else 3600)}) + '.c2ln'
             return self.reply(200, json.dumps({'token': tok}).encode())
         if path == '/n' or path == '/n/': return self.reply(200, b'"fakens"')
         if 'metrics' in path:

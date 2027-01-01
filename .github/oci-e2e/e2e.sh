@@ -19,7 +19,7 @@ xxd -r $R/platform/virt/mbr.hex stub.img
 echo 'local directory' > local-marker
 K=$B/bin
 RO=:ro; [ $S = excl ] && RO=
-MAX=1024; case $S in evict) MAX=16 ;; dirs) MAX=16 ;; biglist) MAX=2000 ;; esac
+MAX=1024; case $S in evict) MAX=16 ;; dirs|toobig|inuse) MAX=16 ;; biglist) MAX=2000 ;; esac
 LOG=; [ $S = logs ] && LOG='logging:(log_id:fakelog interval:5)'
 $R/output/tools/bin/mkfs -b stub.img -u $B/boot/bootaa64.efi -k $B/bin/kernel.img test.img > mkfs.log <<M
 (boot:(children:(klib:(children:(oci:(contents:(host:$K/oci)) ocifs:(contents:(host:$K/ocifs)) tls:(contents:(host:$K/tls)))))) children:(reg:(contents:(host:$W/reg)) mnt:(children:(oci:(children:(.local-marker:(contents:(host:$W/local-marker)))) oci-ro:(children:(.local-marker:(contents:(host:$W/local-marker))))))) klibs:bootfs program:/reg arguments:[$ARGS] environment:(USER:nanos PWD:/)
@@ -36,6 +36,10 @@ failed() { grep -aq "REG_FAIL step=$1 " console.log; }
 if [ $S != reg ]; then
   if [ $S = logs ]; then
     ok() { passed && grep -q MARKER_ACCEPTED server.log; }
+  elif [ $S = rekey ]; then
+    # At least 6 token requests, with one session key for each of the two klibs.
+    keys() { grep AUTH_KEYS server.log | tail -1 | awk '{print ($3 >= 6) ? $4 : 0}'; }
+    ok() { passed && [ $(keys) = 2 ]; }
   else
     ok() { passed; }
   fi
@@ -43,6 +47,7 @@ if [ $S != reg ]; then
   "") ok ;;
   crash) grep -aq 'frame trace\|assertion' console.log ;;
   nomarker) passed && ! grep -q MARKER_ACCEPTED server.log ;;
+  newkeys) passed && [ $(keys) -gt 2 ] ;;
   hang) ! grep -aq 'REG_DONE result=PASS' console.log ;;
   *) failed $E ;;
   esac
