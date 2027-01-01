@@ -1268,7 +1268,7 @@ void pagecache_sync_node(pagecache_node pn, status_handler complete)
     pagecache_node_scan(pn, irange(0, infinity), complete);
 }
 
-/* The result is a snapshot: the node may become dirty right after the lock is released. */
+/* The node may become dirty right after this function returns. */
 boolean pagecache_node_is_dirty(pagecache_node pn)
 {
     pagecache_lock_node(pn);
