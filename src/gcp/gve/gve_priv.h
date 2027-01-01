@@ -509,25 +509,6 @@ typedef struct gve_tx_queue {
     boolean          irq_armed;
 } *gve_tx_queue;
 
-/* GQI RX buffer; its data is in the page list. */
-struct gve_rx_buf {
-    struct pbuf_custom p;
-    struct gve_rx_pool *pool;
-};
-
-/* The buffers and page list of a GQI RX queue.  They outlive the queue while
- * the stack holds a buffer. */
-struct gve_rx_pool {
-    struct gve *adapter;
-    /* One per buffer not yet freed, and one while the device may use the
-     * pages. */
-    u32 refs;
-    boolean keep_pages;     /* the device did not let go of them */
-    void **chunks;
-    u32 count;
-    struct gve_rx_buf bufs[];
-};
-
 typedef struct gve_rx_queue {
     u32 head, tail;
     u32 qpl_head, qpl_available;
@@ -539,7 +520,7 @@ typedef struct gve_rx_queue {
     u32  qpl_count;
     struct gve_rx_desc       *desc;
     u64                      *data;
-    struct gve_rx_buf        *pbufs;     /* pool->bufs */
+    struct pbuf              *pbufs;
     u32                      *irq_db_index;
     closure_struct(thunk, irq_handler);
     closure_struct(thunk, service);
@@ -709,12 +690,14 @@ typedef struct gve {
     struct timer watchdog_timer;
     closure_struct(timer_handler, watchdog_task);
     /* Page lists to unregister once every queue is destroyed, indexed by id.
-     * base/bytes: a contiguous block; pool: a GQI RX pool. */
+     * base/bytes: a contiguous block; chunks/num_pages: a chunked list;
+     * neither: no memory. */
     struct {
         boolean pending;
         void *base;
         u64 bytes;
-        struct gve_rx_pool *pool;
+        void **chunks;
+        u32 num_pages;
     } qpl_unreg[2 * GVE_MAX_IO_QUEUES];
     u32 next_monitored_tx_qid;   /* rotation cursor for watchdog TX/RX checks */
     u64 *wd_seen;                /* watchdog scratch bitmap, one bit per TX tag */
@@ -734,11 +717,6 @@ static inline boolean gve_running(gve adapter)
 {
     return !!(__atomic_load_n(&adapter->flags, __ATOMIC_ACQUIRE) &
               (1ULL << GVE_FLAG_DEVICE_RUNNING));
-}
-
-static inline struct pbuf *gve_rx_pbuf(gve_rx_queue rx, u32 idx)
-{
-    return &rx->pbufs[idx].p.pbuf;
 }
 
 /* The pbuf to queue, with a reference of our own.  A chain with too many
@@ -822,7 +800,6 @@ void    gve_teardown_queues(gve adapter);
 void  gve_setup_linkoutput(gve adapter, struct netif *netif);
 void  gve_rx_fill(gve_rx_queue rx);
 void  gve_rx_init(gve_rx_queue rx);
-struct gve_rx_pool *gve_rx_pool_alloc(gve adapter, u32 count);
 void  gve_tx_init_gqi(gve_tx_queue tx);
 
 err_t gve_linkoutput_dqo(struct netif *netif, struct pbuf *p);
