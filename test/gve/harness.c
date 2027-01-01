@@ -6751,6 +6751,90 @@ static void scenario_tx_stop_after_write(void)
     total_processors = saved_tp;
 }
 
+/* GQI-QPL with a short page list: what may not fit is dropped. */
+static void scenario_tx_short_qpl(void)
+{
+    rprintf("scenario_tx_short_qpl\n");
+    int saved_tp = total_processors;
+    gve a = h_tx_bring_up(0);
+    gve_tx_queue tx = &a->tx[0];
+    tx->qpl_size = 8192;
+    u16 limit = 8192 / 2 - GVE_TX_MAX_DATA_DESCS * GVE_TX_PAD;
+    struct pbuf *p = make_pkt(limit + 1);
+    a->ndev.n.linkoutput(&a->ndev.n, p);
+    CHECK(tx->head == 0 && tx->running && queue_empty(tx->br) && p->ref == 1,
+          "a packet that may not fit is dropped (head %u)", tx->head);
+    pbuf_free(p);
+    p = make_pkt(limit);
+    a->ndev.n.linkoutput(&a->ndev.n, p);
+    CHECK(tx->head == 1, "a packet at the limit is sent");
+    pbuf_free(p);
+    total_processors = saved_tp;
+}
+
+/* A queue resumes only when a largest packet fits, wherever the ring wraps:
+ * every packet is intact when the device reads it. */
+static void scenario_tx_qpl_wrap_room(void)
+{
+    rprintf("scenario_tx_qpl_wrap_room\n");
+    int saved_tp = total_processors;
+    gve a = h_tx_bring_up(0);
+    gve_tx_queue tx = &a->tx[0];
+    CHECK(tx->qpl_size >= 32 * 1024, "page list of the model");
+    tx->qpl_size = 32 * 1024;
+    static const u16 len[] = { 704, 9216, 9216, 4480, 9216 };
+    for (int i = 0; i < 5; i++) {
+        struct pbuf *p = make_pkt(len[i]);
+        runtime_memset(p->payload, 'a' + i, len[i]);
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        pbuf_free(p);
+    }
+    u32 fetch = 0;
+    for (int i = 0; i < 5 && fetch != tx->head; i++) {
+        struct gve_tx_pkt_desc *d = &tx->desc[fetch & tx->mask].pkt;
+        u8 *data = (u8 *)tx->qpl_base + be64toh(d->seg_addr);
+        int bad = 0;
+        for (int j = 0; j < len[i]; j++)
+            bad += data[j] != 'a' + i;
+        CHECK(be16toh(d->len) == len[i] && !bad,
+              "packet %d: %d bytes overwritten in flight", i, bad);
+        fetch += d->desc_cnt;
+        a->event_counters[tx->event_counter_idx] = htobe32(fetch);
+        apply(h_enqueue_task(a));
+    }
+    CHECK(fetch == 5, "%u of 5 packets sent", fetch);
+    total_processors = saved_tp;
+}
+
+/* A packet dropped as too long does not stop the queue: with others waiting
+ * behind it and nothing in flight, no completion would restart it. */
+static void scenario_tx_too_long_waiting(void)
+{
+    rprintf("scenario_tx_too_long_waiting\n");
+    int saved_tp = total_processors;
+    gve a = h_tx_bring_up(0);
+    o_fetch = o_cq = o_next = o_top = 0;
+    o_sent = o_late = 0;
+    for (int i = 0; i < 1000 && o_running(a); i++) {
+        struct pbuf *p = o_pkt(1, GVE_TX_MAX_PKT_LEN);
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        pbuf_free(p);
+    }
+    struct pbuf *p = o_pkt(2, 10000);
+    a->ndev.n.linkoutput(&a->ndev.n, p);
+    pbuf_free(p);
+    o_send(a);
+    u32 head = o_head(a);
+    CHECK(queue_length(h_br(a)) == 2, "two packets wait");
+    while (o_fetch != a->tx[0].head)
+        o_step(a);              /* all complete before the drain runs */
+    apply(h_enqueue_task(a));
+    CHECK(o_head(a) == head + 1 && queue_empty(h_br(a)),
+          "the packet behind the dropped one is sent (%d waiting)",
+          (int)queue_length(h_br(a)));
+    total_processors = saved_tp;
+}
+
 /* Sends to a stopped queue do not arm an armed interrupt again. */
 static void scenario_tx_irq_once(void)
 {
@@ -6974,6 +7058,9 @@ int main(int argc, char **argv)
         S(scenario_tx_irq_race),
         S(scenario_tx_irq_turnup_mask),
         S(scenario_tx_order),
+        S(scenario_tx_short_qpl),
+        S(scenario_tx_qpl_wrap_room),
+        S(scenario_tx_too_long_waiting),
         S(scenario_tx_worst_case),
         S(scenario_tx_too_large),
         S(scenario_tx_stop_after_write),

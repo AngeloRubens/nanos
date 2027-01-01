@@ -47,7 +47,7 @@ RSS indirection table not round-robin|gve_adminq.c|s/htobe32(i % adapter->num_qu
 MSI-X error path tears down unset slots|gve_main.c|s/for (u32 j = 0; j < i; j++)/for (u32 j = 0; j < 2 * nq; j++)/|scenario_setup_failpaths
 RX teardown ignores buffers held by the stack|gve_adminq.c|s/held = true;/held = false;/|scenario_rx_teardown_stack_ref
 N1 GQI watchdog judges descriptors the device already completed|gve_main.c|s/for (u32 s = tail + done; s != head; s++)/for (u32 s = tail; s != head; s++)/|scenario_tx_idle_no_false_reset_gqi,scenario_gqi_stopped_partial
-N5 GQI watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& head != tail) {/if (!tx->stuck \&\& tx->running \&\& head != tail) {/;;/^static void gve_watchdog_gqi_kick/,/^}/s/tx->head != tx->tail)/tx->running \&\& tx->head != tx->tail)/|scenario_gqi_stopped_partial
+N5 GQI watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& head != tail) {/if (!tx->stuck \&\& tx->running \&\& head != tail) {/;;/^static void gve_watchdog_gqi_kick/,/^}/s/gve_load32(\&tx->head) != gve_load32(\&tx->tail))/tx->running \&\& &/|scenario_gqi_stopped_partial
 N131 watchdog reads a stamp newer than the tick as expired|gve_main.c|s/return (ts < now_ts) \&\& (now_ts - ts > deadline);/return now_ts - ts > deadline;/|scenario_watchdog_newer_stamps
 N8 GQI RX service does not re-queue itself on an exhausted budget|gve_datapath.c|s/if (exhausted)/if (false)/|scenario_rx_budget_gqi
 N11 device descriptor page not zeroed|gve_adminq.c|s/allocate_zero(adapter->contiguous, PAGESIZE);/allocate(adapter->contiguous, PAGESIZE);/|scenario_describe_zeroed
@@ -159,6 +159,9 @@ R5 a refused queue destroy leaves the admin queue alive|gve_adminq.c|/^static vo
 R6 GQI segment address written to the packet descriptor|gve_datapath.c|s/seg->seg_addr   = htobe64(seg_off);/pkt->seg_addr = htobe64(seg_off);/|scenario_gqi_seg_desc
 R7 GQI segment descriptor of type STD|gve_datapath.c|s/seg->type_flags = GVE_TXD_SEG;/seg->type_flags = GVE_TXD_STD;/|scenario_gqi_seg_desc
 R8 GQI segment length of the first pbuf|gve_datapath.c|s/seg->seg_len    = htobe16(q->len);/seg->seg_len    = htobe16(p->len);/|scenario_gqi_seg_desc
+F1 short page list takes any packet|gve_datapath.c|s/> tx->qpl_size)$/> tx->qpl_size \&\& 0)/|scenario_tx_short_qpl
+F2 QPL reserve without the ring end|gve_priv.h|s/(2 \* (GVE_TX_MAX_PKT_LEN/(1 * (GVE_TX_MAX_PKT_LEN/|scenario_tx_qpl_wrap_room
+F3 too long packet stops the queue|gve_datapath.c|s/return;     \/\* drop \*\/$/{ tx->running = false; return; }/|scenario_tx_too_long_waiting
 R9 GQI descriptor count always 1|gve_datapath.c|s/pkt->desc_cnt = seg_count;/pkt->desc_cnt = 1;/|scenario_gqi_seg_desc
 R10 GQI packet length is the first segment|gve_datapath.c|s/pkt->len      = htobe16(p->tot_len);/pkt->len      = htobe16(p->len);/|scenario_gqi_seg_desc
 R11 GQI TX payload not copied|gve_datapath.c|s/^    runtime_memcpy(tx->qpl_base + \*offset, p->payload, p->len);/    (void)0;/|scenario_gqi_seg_desc

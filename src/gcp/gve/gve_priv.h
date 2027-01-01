@@ -328,7 +328,8 @@ struct gve_rx_desc {
 
 #define GVE_BUF_RING_SIZE       4096   /* software TX queue depth */
 /* A queue stops when a worst-case packet might not fit, so that a packet
- * taken from the software queue is always written.  Longer ones are dropped.
+ * taken from the software queue is always written.  Longer ones are dropped,
+ * and so is what may not fit a short GQI page list.
  * The QPL ring can also lose up to one packet at its end. */
 #define GVE_TX_MAX_DATA_DESCS   10
 #define GVE_TX_MAX_PKT_LEN      9216

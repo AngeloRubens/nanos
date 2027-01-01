@@ -803,9 +803,10 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     }
     rx->irq_db_index =
         &adapter->irq_db_indices[GVE_IRQ_DB_RX(nq, index)].index;
-    rx->adapter = adapter;
 
     gve_rx_init(rx);
+    write_barrier();    /* the RX handler takes this as ready */
+    rx->adapter = adapter;
     rx->first_interrupt        = false;
     rx->no_interrupt_event_cnt = 0;
     rx->empty_rx_queue         = 0;
