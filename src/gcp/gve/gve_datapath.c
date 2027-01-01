@@ -47,8 +47,10 @@ static void gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
     int seg_count = 0;
     for (struct pbuf *q = p; q != NULL; q = q->next)
         seg_count++;
-    if (p->tot_len > GVE_TX_MAX_PKT_LEN)
-        return;     /* drop: no room is reserved for it */
+    /* Drop what may not fit, wherever the write position is. */
+    if (p->tot_len > GVE_TX_MAX_PKT_LEN ||
+        2 * (p->tot_len + GVE_TX_MAX_DATA_DESCS * GVE_TX_PAD) > tx->qpl_size)
+        return;     /* drop */
 
     u32 slot = tx->head & tx->mask;
     struct gve_tx_pkt_desc *pkt = &tx->desc[slot].pkt;
