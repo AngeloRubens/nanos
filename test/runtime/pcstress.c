@@ -169,10 +169,13 @@ int main(int argc, char **argv)
         check(shared != MAP_FAILED);
         check(pthread_create(&a, 0, scanner, 0) == 0);
     } else {
-        check(!strcmp(mode, "punch"));
+        check(!strncmp(mode, "punch", 5));
         check(pthread_create(&a, 0, puncher, 0) == 0);
     }
-    check(pthread_create(&b, 0, cow, 0) == 0);
+    /* punchonly: control without any copy-on-write fault */
+    int with_cow = strcmp(mode, "punchonly") != 0;
+    if (with_cow)
+        check(pthread_create(&b, 0, cow, 0) == 0);
     double start = now();
     while (now() - start < SECONDS) {
         sleep(2);
@@ -180,7 +183,8 @@ int main(int argc, char **argv)
     }
     stop = 1;
     pthread_join(a, 0);
-    pthread_join(b, 0);
+    if (with_cow)
+        pthread_join(b, 0);
     printf("all tests passed\n");
     return 0;
 }
