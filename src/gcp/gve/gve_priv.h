@@ -345,6 +345,12 @@ struct gve_tx_ctx_desc_dqo {
 /* Minimum descriptor distance between two report_event requests. */
 #define GVE_TX_MIN_RE_INTERVAL  32
 
+/* Each packet yields a PKT completion, plus sparse DESC ones: bounding the
+ * packets in flight keeps the completion ring from overflowing. */
+static inline u32 gve_tx_dqo_max_inflight(u32 mask)
+{
+    return (mask + 1 - (mask + 1) / GVE_TX_MIN_RE_INTERVAL) / 2;
+}
 
 /* Free slots kept between head and tail, so that the device never fetches from
  * the cacheline being written. */
@@ -438,7 +444,8 @@ struct gve_rx_desc {
 
 #define GVE_BUF_RING_SIZE       4096   /* software TX queue depth */
 /* A queue stops when a worst-case packet might not fit, so that a packet
- * taken from the software queue is always written.  Longer ones are dropped.
+ * taken from the software queue is always written.  Longer ones are dropped,
+ * and so is what may not fit a short GQI page list.
  * The QPL ring can also lose up to one packet at its end. */
 #define GVE_TX_MAX_DATA_DESCS   10
 #define GVE_TX_MAX_PKT_LEN      9216
