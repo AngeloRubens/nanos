@@ -1,0 +1,23 @@
+name: r4 review tests
+on:
+  push:
+    branches: ['check/r4-rev*']
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        mode: [gve_harness, gve_harness_san]
+    name: tests ${{ matrix.mode }} (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cd test/gve && make ${{ matrix.mode }} || exit 1
+          export ASAN_OPTIONS=detect_leaks=0; set +e
+          for s in fuzz fuzz_reset qpl_overflow qpl_overlap dqo_qpl_long_chain hang_detected completed_ref stress stress_wd; do
+            timeout 300 ./${{ matrix.mode }} scenario_rev4_$s > out 2>&1; r=$?
+            grep -v 'GVE:' out | head -60; echo "RESULT $s rc=$r"
+          done
