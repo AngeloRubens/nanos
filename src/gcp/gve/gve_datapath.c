@@ -208,7 +208,7 @@ static boolean gve_tx_drain_gqi(gve_tx_queue tx)
     }
     /* As in Linux gve, the interrupt stays enabled, whether or not packets
      * wait: after a handler, the drain cleans and arms it again. */
-    if (!more)
+    if (!more && !tx->running && !queue_empty(tx->br))
         more = gve_tx_irq_arm_gqi(tx);
     return more;
 }
