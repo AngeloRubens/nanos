@@ -1,0 +1,42 @@
+name: Native Linux
+on:
+  push:
+    branches:
+      - 'check/pr2205v2-native'
+jobs:
+  native:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, ubuntu-22.04]
+    steps:
+    - uses: actions/checkout@v4
+    - name: Host
+      run: |
+        uname -a; uname -m; (grep -qw la57 /proc/cpuinfo && echo LA57-HOST) || echo NO-LA57-HOST
+        sudo apt-get update && sudo apt-get install -y nasm ent ruby golang-go gcc make
+    - name: Build the test programs
+      run: |
+        set +e
+        for t in mmap io_uring; do
+          make -j4 TARGET=$t image > build-$t.log 2>&1 || { tail -30 build-$t.log; }
+        done
+        find output -type f \( -name mmap -o -name io_uring \) | head
+    - name: Run the tests natively
+      run: |
+        set +e
+        R=$PWD/test/runtime/read_contents
+        mkdir w && cd w
+        cp $R/hello infile; cp $R/mapfile mapfile; cp $R/mapfile mapfile2; cp $R/mapfile stattest
+        cp $R/unmapme unmapme; cp $R/testpath testpath
+        timeout 900 ../output/test/runtime/bin/mmap exec; echo "=== mmap (full) exit=$?"
+    - name: Run io_uring without the assertion that is specific to nanos
+      run: |
+        set +e
+        sed -i '/IORING_REGISTER_PROBE, NULL,/,+2d' test/runtime/io_uring.c
+        sed -n 505,512p test/runtime/io_uring.c
+        make -j4 TARGET=io_uring image > build2.log 2>&1 || tail -20 build2.log
+        (cd output/test/runtime/bin && timeout 300 ./io_uring; echo "=== io_uring (patched) exit=$?")
