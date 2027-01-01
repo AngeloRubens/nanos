@@ -149,6 +149,7 @@ static void gve_turnup_irqs(gve adapter)
                         GVE_DQO_ITR_ENABLE |
                         ((GVE_DQO_TX_IRQ_THROTTLE_US / 2) <<
                          GVE_DQO_ITR_INTERVAL_SHIFT));
+        /* As in Linux: clean what completed before the doorbell. */
     }
 }
 
