@@ -50,6 +50,8 @@ u8   pbuf_free(struct pbuf *p);
 void pbuf_ref(struct pbuf *p);
 u16 pbuf_clen(const struct pbuf *p);
 struct pbuf *pbuf_clone(int layer, int type, struct pbuf *p);
+u16_t pbuf_copy_partial(const struct pbuf *p, void *data, u16_t len,
+                        u16_t offset);
 void pbuf_cat(struct pbuf *head, struct pbuf *tail);
 err_t pbuf_take(struct pbuf *buf, const void *dataptr, u16 len);
 
