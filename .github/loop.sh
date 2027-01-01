@@ -5,7 +5,7 @@ N=$1; V=$2; G=$3; T=$4
 hang=0; ok=0; other=0
 for i in $(seq 1 $N); do
   L=run$i.log
-  setsid make VCPUS=$V $G TARGET=$T QEMU_FLAGS="-gdb tcp::1234" > $L 2>&1 &
+  setsid make VCPUS=$V $G TARGET=$T > $L 2>&1 &
   mp=$!
   last=$(stat -c %s $L); idle=0; t=0; res=
   while kill -0 $mp 2>/dev/null; do

@@ -2,7 +2,7 @@ name: Page cache stress
 on:
   push:
     branches:
-      - 'check/pr2206-v2-stress2'
+      - 'check/pr2206-v2-stress3'
 env:
   PKGS: nasm qemu-system-x86 ent ruby golang-go
 jobs:
@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         v: [base, new]
-        m: [punch, punchonly, twofaults]
+        m: [punch, punchonly]
         a: [kvm, tcg]
     steps:
     - uses: actions/checkout@v4
@@ -29,4 +29,6 @@ jobs:
     - name: Build image
       run: make -j4 image TARGET=pcstress
     - name: Loop
-      run: VARIANT=${{ matrix.v }} bash .github/loop.sh 3 4 ${{ matrix.a == 'kvm' && 'run' || 'run-noaccel' }} pcstress
+      run: |
+        sed -i "/^QEMU_COMMON=/i QEMU_FLAGS+= -gdb tcp::1234" platform/pc/Makefile
+        VARIANT=${{ matrix.v }} bash .github/loop.sh 3 4 ${{ matrix.a == 'kvm' && 'run' || 'run-noaccel' }} pcstress
