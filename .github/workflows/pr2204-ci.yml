@@ -1,0 +1,78 @@
+name: pr2204 checks
+on:
+  push:
+    branches: [ check/pr2204-v2-ci ]
+env:
+  PKGS: nasm qemu-system-x86 qemu-utils ent ruby golang-go
+jobs:
+  commit:
+    name: build c${{ matrix.c.n }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        c: [{n: 1, sha: bb1654bae1554016e7451e2fc84917f48f8fc1d4}, {n: 2, sha: ce7440cb85408e84cc0336a88882e8b881334ee2}, {n: 3, sha: 59b90153de9c8ee2e2fe74507642c2914f0b768a}, {n: 4, sha: 73d11716fe3dcd8a1ed2023facddf86f5438bf06}]
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ matrix.c.sha }}
+    - run: git log -1 --format='%H %s'
+    - run: sudo apt-get update && sudo apt-get install -y $PKGS
+    - run: make -j4 kernel PLATFORM=pc 2>&1 | tee build.log; exit ${PIPESTATUS[0]}
+    - run: make -j4 image TARGET=futex PLATFORM=pc
+    - name: Futex test of this commit
+      run: |
+        set -o pipefail
+        timeout 300 make VCPUS=2 run-noaccel TARGET=futex PLATFORM=pc 2>&1 | tee run.log
+    - name: Warnings in the changed files
+      run: grep -E 'warning' build.log | grep -E 'futex|blockq' || echo none
+  futex:
+    name: futex test ${{ matrix.vcpus }} vcpu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        vcpus: [1, 2, 4]
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update && sudo apt-get install -y $PKGS
+    - run: make -j4 image TARGET=futex PLATFORM=pc
+    - name: Ten runs without acceleration
+      run: |
+        for i in $(seq 10); do
+          timeout 300 make VCPUS=${{ matrix.vcpus }} run-noaccel TARGET=futex PLATFORM=pc > run.log 2>&1 || { cat run.log; exit 1; }
+          grep -q 'All futex tests passed' run.log || { cat run.log; exit 1; }
+          echo "run $i ok"
+        done
+        grep -a 'requeue' run.log
+  tests:
+    name: list of runtime tests
+    runs-on: ubuntu-24.04
+    outputs:
+      list: ${{ steps.l.outputs.list }}
+    steps:
+    - uses: actions/checkout@v4
+    - id: l
+      working-directory: .
+      run: |
+        t=$(printf 'include Makefile\nprint-rt:\n\t@echo $(RUNTIME_TESTS)\n' | make -s -f - print-rt PLATFORM=pc)
+        echo "$t"
+        echo "list=$(echo $t | jq -cR 'split(" ")')" >> $GITHUB_OUTPUT
+  suite:
+    needs: tests
+    name: runtime ${{ matrix.t }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        t: ${{ fromJSON(needs.tests.outputs.list) }}
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update && sudo apt-get install -y $PKGS
+    - run: make -j4 image TARGET=${{ matrix.t }} PLATFORM=pc
+    - name: Run ${{ matrix.t }}
+      timeout-minutes: 15
+      run: make VCPUS=2 run-noaccel TARGET=${{ matrix.t }} PLATFORM=pc
