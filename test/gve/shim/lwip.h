@@ -13,10 +13,12 @@ typedef s8 err_t;
 
 typedef u16 u16_t;
 typedef u8  u8_t;
+typedef u32 u32_t;
 
 #define PBUF_RAW  0
-#define PBUF_RAM  0
-#define PBUF_REF  1
+/* The values of the lwIP fork; type_internal keeps the low byte. */
+#define PBUF_RAM  0x280
+#define PBUF_REF  0x41
 
 #define NETIF_NO_INDEX 0xff
 
@@ -27,10 +29,23 @@ struct pbuf {
     u16     len;
     u8      type_internal;
     u8      flags;
-    u16     ref;
+    u32_t   ref;               /* LWIP_PBUF_REF_T in the nanos lwipopts.h */
     u8      if_idx;
-    u16     napi_id;
+    int     napi_id;           /* LWIP_PBUF_CUSTOM_DATA */
 };
+
+#define PBUF_FLAG_IS_CUSTOM 0x02U
+
+typedef void (*pbuf_free_custom_fn)(struct pbuf *p);
+
+struct pbuf_custom {
+    struct pbuf pbuf;
+    pbuf_free_custom_fn custom_free_function;
+};
+
+struct pbuf *pbuf_alloced_custom(int layer, u16 length, int type,
+                                 struct pbuf_custom *p, void *payload_mem,
+                                 u16 payload_mem_len);
 
 struct pbuf *pbuf_alloc(int layer, u16 length, int type);
 u8   pbuf_free(struct pbuf *p);

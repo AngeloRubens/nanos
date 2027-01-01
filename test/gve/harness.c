@@ -490,28 +490,55 @@ struct pbuf *pbuf_alloc(int layer, u16 length, int type)
     return p;
 }
 
-void pbuf_ref(struct pbuf *p) { HEAP_LOCK(); p->ref++; HEAP_UNLOCK(); }
+/* As in lwIP: the count is atomic and no lock is held across buffers, and
+ * pbuf_free reads next before it hands a custom pbuf back to its owner. */
+void pbuf_ref(struct pbuf *p)
+{
+    __atomic_add_fetch(&p->ref, 1, __ATOMIC_SEQ_CST);
+}
 
 u8 pbuf_free(struct pbuf *p)
 {
     u8 freed = 0;
     ev_log(EV_PBUF_FREE, u64_from_pointer(p));
-    HEAP_LOCK();
     while (p) {
+        if (!__atomic_load_n(&p->ref, __ATOMIC_RELAXED)) {
+            CHECK(false, "pbuf_free of a pbuf without references");
+            break;
+        }
+        if (__atomic_sub_fetch(&p->ref, 1, __ATOMIC_SEQ_CST))
+            break;             /* still referenced: stop */
         struct pbuf *next = p->next;
-        if (--p->ref == 0) {
+        if (p->flags & PBUF_FLAG_IS_CUSTOM) {
+            ((struct pbuf_custom *)p)->custom_free_function(p);
+        } else {
+            HEAP_LOCK();
             if (p->payload)
                 deallocate(gh, p->payload, p->len ? p->len : 1);
             deallocate(gh, p, sizeof(*p));
             pbufs_live--;
-            freed++;
-            p = next;          /* chain: free the rest too */
-        } else {
-            break;             /* still referenced: stop */
+            HEAP_UNLOCK();
         }
+        freed++;
+        p = next;              /* chain: free the rest too */
     }
-    HEAP_UNLOCK();
     return freed;
+}
+
+struct pbuf *pbuf_alloced_custom(int layer, u16 length, int type,
+                                 struct pbuf_custom *p, void *payload_mem,
+                                 u16 payload_mem_len)
+{
+    if (length > payload_mem_len)
+        return NULL;
+    p->pbuf.next = NULL;
+    p->pbuf.payload = payload_mem;
+    p->pbuf.len = p->pbuf.tot_len = length;
+    p->pbuf.type_internal = type;
+    p->pbuf.flags = PBUF_FLAG_IS_CUSTOM;
+    p->pbuf.ref = 1;
+    p->pbuf.if_idx = NETIF_NO_INDEX;
+    return &p->pbuf;
 }
 
 u16 pbuf_clen(const struct pbuf *p)
@@ -550,21 +577,16 @@ struct pbuf *pbuf_clone(int layer, int type, struct pbuf *p)
     return q;
 }
 
+/* As in lwIP: every pbuf of the head chain adds the length of the tail. */
 void pbuf_cat(struct pbuf *head, struct pbuf *tail)
 {
-    struct pbuf *p = head;
-    while (p->next)
-        p = p->next;
+    struct pbuf *p;
+    for (p = head; p->next; p = p->next)
+        p->tot_len = (u16)(p->tot_len + tail->tot_len);
+    CHECK(p->tot_len == p->len, "pbuf_cat: tot_len %d of the last pbuf is not "
+          "its len %d", p->tot_len, p->len);
+    p->tot_len = (u16)(p->tot_len + tail->tot_len);
     p->next = tail;
-    for (p = head; p; p = p->next)
-        p->tot_len = head->tot_len;   /* approx; tot_len recomputed below */
-    /* recompute tot_len as sum of lens */
-    u16 tot = 0;
-    for (p = head; p; p = p->next)
-        tot += p->len;
-    for (p = head; p; p = p->next)
-        tot -= 0;
-    head->tot_len = tot;
 }
 
 err_t pbuf_take(struct pbuf *buf, const void *dataptr, u16 len)
@@ -1303,6 +1325,7 @@ static void make_tx_dqo(gve adapter, gve_tx_dqo_queue tx, u16 desc_cnt)
 static gve make_adapter_common(void)
 {
     gve adapter = allocate_zero(gh, sizeof(struct gve));
+    adapter->general = gh;
     adapter->num_queues = 1;
     adapter->flags = 1ULL << GVE_FLAG_DEVICE_RUNNING;
     adapter->ndev.n.flags = NETIF_FLAG_UP;
@@ -1986,6 +2009,10 @@ static u8 *h_dev_va(gve_rx_queue rx, u64 entry)
     return NULL;
 }
 
+/* The pbuf of RX buffer i. */
+#define H_RXPB(rx, i) \
+    ((struct pbuf *)((u8 *)(rx)->pbufs + (bytes)(i) * sizeof(*(rx)->pbufs)))
+
 static void make_rx_gqi(gve adapter, gve_rx_queue rx, u16 n)
 {
     boolean rda = adapter->raw_addressing;
@@ -1999,7 +2026,9 @@ static void make_rx_gqi(gve adapter, gve_rx_queue rx, u16 n)
     for (u32 c = 0; c < h_rx_nchunks(rx); c++)
         rx->qpl_chunks[c] = allocate(gh, h_rx_chunk_bytes(rx, c));
     rx->qpl_available = rx->qpl_count = num_pages;
-    rx->pbufs = allocate(gh, rx->qpl_count * sizeof(*rx->pbufs));
+    struct gve_rx_pool *pool = gve_rx_pool_alloc(adapter, num_pages);
+    pool->chunks = rx->qpl_chunks;
+    rx->pbufs = pool->bufs;
     rx->desc  = allocate_zero(gh, n * sizeof(*rx->desc));
     rx->data  = allocate_zero(gh, n * sizeof(*rx->data));
     static u32 irq_db; irq_db = 0;
@@ -2008,11 +2037,6 @@ static void make_rx_gqi(gve adapter, gve_rx_queue rx, u16 n)
     rx->mask = n - 1;
     rx->head = rx->tail = 0;
     rx->qpl_head = 0;
-    for (u32 i = 0; i < rx->qpl_count; i++) {
-        struct pbuf *pb = &rx->pbufs[i];
-        pb->next = NULL; pb->type_internal = PBUF_REF; pb->flags = 0;
-        pb->ref = 1; pb->if_idx = NETIF_NO_INDEX;
-    }
     rx->adapter = adapter;
     rx->event_counter_idx = 1;
     rx->db_idx = 0;
@@ -2062,14 +2086,14 @@ static void scenario_gqi_rx(void)
     int delivered_before = rx_delivered;
 
     CHECK(rx->head == 64, "fill posted all buffers, got %d", rx->head);
-    u32 pool0_ref = rx->pbufs[0].ref;
+    u32 pool0_ref = H_RXPB(rx, 0)->ref;
 
     gqi_dev_rx_complete(rx, 100, 0);    /* normal single-buffer packet */
     apply((thunk)&rx->service);
 
     CHECK(rx_delivered == delivered_before + 1, "one packet delivered");
     CHECK(rx->tail == 1, "tail advanced past the completion");
-    CHECK(rx->pbufs[0].ref == pool0_ref,
+    CHECK(H_RXPB(rx, 0)->ref == pool0_ref,
           "zero-copy pool pbuf recycled (ref back to %d)", pool0_ref);
 }
 
@@ -3614,8 +3638,8 @@ static void scenario_gqi_rx_copy_fallback(void)
     apply((thunk)&rx->service);
     g_input_hold = 0;
 
-    CHECK(g_last_input && (g_last_input < rx->pbufs ||
-                           g_last_input >= rx->pbufs + rx->qpl_count),
+    CHECK(g_last_input && (g_last_input < H_RXPB(rx, 0) ||
+                           g_last_input >= H_RXPB(rx, rx->qpl_count)),
           "fallback took the copy path");
     CHECK(rx_delivered == delivered0 + 1, "the copied packet was delivered");
     CHECK(g_last_input && g_last_input->tot_len == len,
@@ -3710,7 +3734,7 @@ static void scenario_teardown_held(void)
         CHECK(tx->pending[0] == q && tx->pending[1] == p,
               "q and p are in flight before teardown");
         rx->ctx_head = make_pkt(200);                /* partial chain */
-        rx->pbufs[0].ref++;                          /* still-held warning */
+        H_RXPB(rx, 0)->ref++;                          /* still-held warning */
         gve_teardown_queues(adapter);
         /* the software ring outlives the queue, drained */
         CHECK(tx->br != NULL && queue_empty(tx->br) && tx->q_res == NULL,
@@ -3772,7 +3796,7 @@ static void scenario_rx_teardown_stack_ref(void)
 
     /* Exactly what gve_rx_service's zero-copy path publishes to the stack:
      * the pool pbuf, payload into the QPL, one extra reference. */
-    struct pbuf *held = &rx->pbufs[0];
+    struct pbuf *held = H_RXPB(rx, 0);
     void *held_payload = (u8 *)h_rx_page(rx, 0) + GVE_RX_PADDING;
     held->payload = held_payload;
     held->len = held->tot_len = 100;
@@ -3812,7 +3836,7 @@ static void scenario_watchdog_no_free(void)
     CHECK(tag <= tx->mask, "packet is in flight under some tag");
     CHECK(tx->pending[tag] == p, "pending[%d] holds the packet", tag);
     int live_before = pbufs_live;
-    u8 ref_before = p->ref;
+    u32 ref_before = p->ref;
 
     /* A miss recorded long enough ago to be past GVE_TX_WATCHDOG_MS. */
     tx->miss_times[tag] = now(CLOCK_ID_MONOTONIC) -
@@ -8702,7 +8726,7 @@ static void scenario_rx_chain_reuse(void)
         CHECK(g_chain_n == 2 - ram_tail, "packets delivered (%d)", g_chain_n);
         struct pbuf *head = g_chain_got[0];
         struct pbuf *tail = ram_tail ? make_pkt(100) : g_chain_got[1];
-        CHECK(head == &rx->pbufs[0], "the head is in place");
+        CHECK(head == H_RXPB(rx, 0), "the head is in place");
         pbuf_cat(head, tail);
         pbuf_free(head);
         for (int i = 0; i < 3 * 64; i++) {
@@ -8716,8 +8740,8 @@ static void scenario_rx_chain_reuse(void)
             CHECK(pbufs_live == live0, "the chained pbuf was never freed "
                   "(%d live, %d before)", pbufs_live, live0);
         else
-            CHECK(rx->pbufs[1].ref == 1, "the chained pool pbuf never came "
-                  "back (ref %d)", (int)rx->pbufs[1].ref);
+            CHECK(H_RXPB(rx, 1)->ref == 1, "the chained pool pbuf never came "
+                  "back (ref %d)", (int)H_RXPB(rx, 1)->ref);
     }
 }
 
@@ -9315,63 +9339,6 @@ static void scenario_tx_irq_turnup_mask(void)
     total_processors = saved_tp;
 }
 
-/* The stack drops the head of a chain while the queue destroy waits for it. */
-static struct pbuf *g_late_got[2], *g_late_release;
-static int g_late_n, g_late_barriers;
-static void h_late_input(struct pbuf *p)
-{
-    if (g_late_n < 2)
-        g_late_got[g_late_n++] = p;
-}
-static void h_late_barrier(void)
-{
-    /* The first pass over the 256 buffers takes under 300 barriers, the wait
-     * for one held buffer 1000. */
-    if (++g_late_barriers == 300 && g_late_release) {
-        struct pbuf *p = g_late_release;
-        g_late_release = 0;
-        pbuf_free(p);
-    }
-}
-static void scenario_rx_late_release(void)
-{
-    rprintf("scenario_rx_late_release\n");
-    int saved_tp = total_processors;
-    for (int pool_tail = 0; pool_tail < 2; pool_tail++) {
-        gve a = bring_up(0, 1);
-        gve_rx_queue rx = &a->rx[0];
-        void *pool = rx->pbufs;
-        int live0 = pbufs_live;
-        CHECK(rx->qpl_count == 256, "pool of 256 (%d)", rx->qpl_count);
-        g_late_n = 0;
-        g_input_hook = h_late_input;
-        g_input_hold = 1;
-        gqi_rx_cursor = 0;
-        gqi_dev_in_packet = false;
-        for (int i = 0; i < 1 + pool_tail; i++)
-            gqi_dev_rx_complete(rx, 100, 0);
-        apply((thunk)&rx->service);
-        g_input_hold = 0;
-        g_input_hook = 0;
-        CHECK(g_late_n == 1 + pool_tail, "delivered (%d)", g_late_n);
-        pbuf_cat(g_late_got[0], pool_tail ? g_late_got[1] : make_pkt(100));
-        g_late_release = g_late_got[0];
-        g_late_barriers = 0;
-        g_rec_nfrees = 0;
-        a->general = record_heap();
-        g_rb_hook = h_late_barrier;
-        gve_teardown_queues(a);
-        g_rb_hook = 0;
-        a->general = gh;
-        CHECK(!g_late_release, "the head was released during the teardown");
-        CHECK(was_freed(pool), "pool_tail %d: the stack holds nothing, but "
-              "the pool was leaked", pool_tail);
-        CHECK(pbufs_live == live0, "pool_tail %d: a chained pbuf was never "
-              "freed (%d live, %d before)", pool_tail, pbufs_live, live0);
-    }
-    total_processors = saved_tp;
-}
-
 /* A flag the stack sets on an in-place pbuf (0x20 is PBUF_FLAG_TCP_FIN) must
  * not come back with a later packet. */
 static int g_flagged;
@@ -9390,7 +9357,7 @@ static void scenario_rx_stale_flags(void)
     gqi_dev_rx_complete(rx, 100, 0);
     apply((thunk)&rx->service);
     g_input_hold = 0;
-    CHECK(g_last_input == &rx->pbufs[0], "delivered in place");
+    CHECK(g_last_input == H_RXPB(rx, 0), "delivered in place");
     g_last_input->flags |= 0x20;
     pbuf_free(g_last_input);
     g_flagged = 0;
@@ -10230,6 +10197,330 @@ static void scenario_tx_itr_dqo(void)
 }
 #endif
 
+/* RX pool lifetime.  The buffers are taken from input(), as the stack gets
+ * them, and the frees of the driver's heaps are recorded. */
+static const u16 h_pool_opts[] = { 0, GVE_DEV_OPT_ID_GQI_RDA };
+#define H_POOL_OPTS (sizeof(h_pool_opts) / sizeof(h_pool_opts[0]))
+#define H_MAX_HELD  200
+static struct pbuf *g_held[H_MAX_HELD];
+static int g_nheld;
+
+static void h_hold_input(struct pbuf *p)
+{
+    if (g_nheld < H_MAX_HELD)
+        g_held[g_nheld++] = p;
+}
+
+/* Deliver n packets on a new queue 0 and keep their buffers. */
+static void h_hold(gve a, int n)
+{
+    g_nheld = 0;
+    g_input_hook = h_hold_input;
+    g_input_hold = 1;
+    gqi_rx_cursor = 0;
+    gqi_dev_in_packet = false;
+    for (int i = 0; i < n; i++)
+        gqi_dev_rx_complete(&a->rx[0], 100, 0);
+    apply((thunk)&a->rx[0].service);
+    g_input_hold = 0;
+    g_input_hook = NULL;
+    CHECK(g_nheld == n, "%d packets delivered, want %d", g_nheld, n);
+}
+
+/* Recorded frees of the block holding p. */
+static int h_nfreed(void *p)
+{
+    u64 a = u64_from_pointer(p);
+    int n = 0;
+    for (int i = 0; i < g_rec_nfrees; i++)
+        if (a >= g_rec_frees[i].addr &&
+            a < g_rec_frees[i].addr + g_rec_frees[i].len)
+            n++;
+    return n;
+}
+
+static boolean h_intact(struct pbuf *p)
+{
+    for (u16 i = 0; i < p->len; i++)
+        if (((u8 *)p->payload)[i] != (u8)(i + 1))
+            return false;
+    return true;
+}
+
+static void h_record(gve a)
+{
+    g_rec_nofree = true;
+    g_rec_nfrees = 0;
+    a->general = record_heap();
+    a->contiguous = record_heap();
+}
+
+static void h_record_end(gve a)
+{
+    a->general = gh;
+    a->contiguous = contig_heap();
+    g_rec_nofree = false;
+}
+
+/* A buffer held across the teardown keeps the pool; releasing it frees the
+ * pool and its pages once. */
+static void scenario_rx_pool_held(void)
+{
+    rprintf("scenario_rx_pool_held\n");
+    int saved_tp = total_processors;
+    for (unsigned f = 0; f < H_POOL_OPTS; f++) {
+        gve a = bring_up(h_pool_opts[f], 1);
+        h_record(a);
+        h_hold(a, 1);
+        struct pbuf *p = g_held[0];
+        void *pages = a->rx[0].qpl_chunks[0];
+        gve_teardown_queues(a);
+        CHECK(!h_nfreed(p) && !h_nfreed(pages),
+              "the pool was freed while the stack holds a buffer");
+        CHECK(h_intact(p), "the held data changed");
+        pbuf_free(p);
+        CHECK(h_nfreed(p) == 1, "pool freed %d times", h_nfreed(p));
+        CHECK(h_nfreed(pages) == 1, "pages freed %d times", h_nfreed(pages));
+        h_record_end(a);
+    }
+    total_processors = saved_tp;
+}
+
+/* Several held buffers, released in different orders. */
+static void scenario_rx_pool_orders(void)
+{
+    rprintf("scenario_rx_pool_orders\n");
+    static const u8 orders[][4] = {
+        { 0, 1, 2, 3 }, { 3, 2, 1, 0 }, { 2, 0, 3, 1 },
+    };
+    int saved_tp = total_processors;
+    for (unsigned o = 0; o < sizeof(orders) / sizeof(orders[0]); o++) {
+        gve a = bring_up(0, 1);
+        h_record(a);
+        h_hold(a, 4);
+        void *pages = a->rx[0].qpl_chunks[0];
+        gve_teardown_queues(a);
+        for (int i = 0; i < 4; i++) {
+            CHECK(!h_nfreed(g_held[0]) && !h_nfreed(pages),
+                  "order %u: freed with %d buffers still held", o, 4 - i);
+            pbuf_free(g_held[orders[o][i]]);
+        }
+        CHECK(h_nfreed(g_held[0]) == 1 && h_nfreed(pages) == 1,
+              "order %u: pool freed %d times, pages %d", o,
+              h_nfreed(g_held[0]), h_nfreed(pages));
+        h_record_end(a);
+    }
+    total_processors = saved_tp;
+}
+
+/* Pool buffers chained to each other and to a heap pbuf, as TCP and IP
+ * reassembly do; the stack holds only the head. */
+static void scenario_rx_pool_chain(void)
+{
+    rprintf("scenario_rx_pool_chain\n");
+    static const u8 orders[][4] = { { 0, 1, 2, 3 }, { 3, 2, 1, 0 } };
+    int saved_tp = total_processors;
+    for (unsigned o = 0; o < 2; o++) {
+        gve a = bring_up(0, 1);
+        h_record(a);
+        int live0 = pbufs_live;
+        h_hold(a, 4);
+        struct pbuf *head = g_held[orders[o][0]];
+        for (int i = 1; i < 4; i++)
+            pbuf_cat(head, g_held[orders[o][i]]);
+        pbuf_cat(head, make_pkt(100));
+        void *pages = a->rx[0].qpl_chunks[0];
+        gve_teardown_queues(a);
+        CHECK(!h_nfreed(head) && !h_nfreed(pages),
+              "order %u: freed while the stack holds the chain", o);
+        pbuf_free(head);
+        CHECK(h_nfreed(head) == 1 && h_nfreed(pages) == 1,
+              "order %u: pool freed %d times, pages %d", o, h_nfreed(head),
+              h_nfreed(pages));
+        CHECK(pbufs_live == live0, "order %u: the heap pbuf was not freed", o);
+        h_record_end(a);
+    }
+    total_processors = saved_tp;
+}
+
+/* The device refuses to unregister the page list: the pages are never freed,
+ * the buffers are freed with the last reference. */
+static void scenario_rx_pool_unregister_refused(void)
+{
+    rprintf("scenario_rx_pool_unregister_refused\n");
+    int saved_tp = total_processors;
+    for (int held = 0; held < 2; held++) {
+        gve a = bring_up(0, 1);
+        h_record(a);
+        h_hold(a, 1);
+        struct pbuf *p = g_held[0];
+        void *pages = a->rx[0].qpl_chunks[0];
+        void *list = a->rx[0].qpl_chunks;
+        if (!held)
+            pbuf_free(p);
+        g_status_op = GVE_ADMINQ_UNREGISTER_PAGE_LIST;
+        g_status_val = GVE_ADMINQ_COMMAND_ERROR_FAILED_PRECONDITION;
+        gve_teardown_queues(a);
+        reset_knobs_clear();
+        g_rec_nofree = true;
+        if (held) {
+            CHECK(!h_nfreed(p), "the pool was freed under the stack");
+            pbuf_free(p);
+        }
+        CHECK(h_nfreed(p) == 1, "held %d: pool freed %d times", held,
+              h_nfreed(p));
+        CHECK(!h_nfreed(pages), "held %d: registered pages freed", held);
+        CHECK(h_nfreed(list) == 1, "held %d: chunk array freed %d times",
+              held, h_nfreed(list));
+        h_record_end(a);
+    }
+    total_processors = saved_tp;
+}
+
+/* A reset on a dead admin queue: the pages wait for the release of the admin
+ * queue and for the stack, and are leaked if the release fails. */
+static void scenario_rx_pool_dead_adminq(void)
+{
+    rprintf("scenario_rx_pool_dead_adminq\n");
+    int saved_tp = total_processors;
+    for (int stuck = 0; stuck < 2; stuck++) {
+        gve a = bring_up(0, 1);
+        h_record(a);
+        h_hold(a, 1);
+        struct pbuf *p = g_held[0];
+        void *pages = a->rx[0].qpl_chunks[0];
+        void *list = a->rx[0].qpl_chunks;
+        g_adminq_noanswer_op = GVE_ADMINQ_DESTROY_RX_QUEUE;
+        g_pfn_hold = stuck ? -1 : 1;
+        reset_logged(a);
+        reset_knobs_clear();
+        g_adminq_noanswer_op = 0;
+        g_rec_nofree = true;
+        CHECK(!h_nfreed(p) && !h_nfreed(pages),
+              "stuck %d: freed while the stack holds a buffer", stuck);
+        pbuf_free(p);
+        CHECK(h_nfreed(p) == 1, "stuck %d: pool freed %d times", stuck,
+              h_nfreed(p));
+        CHECK(h_nfreed(pages) == !stuck, "stuck %d: pages freed %d times",
+              stuck, h_nfreed(pages));
+        CHECK(h_nfreed(list) == 1, "stuck %d: chunk array freed %d times",
+              stuck, h_nfreed(list));
+        h_record_end(a);
+    }
+    total_processors = saved_tp;
+}
+
+/* A page list that cannot be allocated: the pool allocated for it is freed. */
+static void scenario_rx_pool_no_pages(void)
+{
+    rprintf("scenario_rx_pool_no_pages\n");
+    int saved_tp = total_processors;
+    int seen = 0;
+    for (int n = 0; n < 24; n++) {
+        gve a = bring_up_to_cfg(0, 1);     /* GQI-QPL */
+        bytes size = sizeof(struct gve_rx_pool) +
+            a->rx_data_slot_cnt * sizeof(struct gve_rx_buf);
+        g_rec_nallocs = g_rec_nfrees = 0;
+        a->general = record_heap();
+        a->contiguous = fail_heap();
+        g_alloc_fail_after = n;
+        gve_setup_queues(a);
+        g_alloc_fail_after = -1;
+        a->contiguous = contig_heap();
+        for (u32 i = 0; i < g_rec_nallocs; i++) {
+            if (g_rec_allocs[i].len != size)
+                continue;
+            void *pool = pointer_from_u64(g_rec_allocs[i].addr);
+            /* a pool of a queue that came up is still in use */
+            if (a->rx[0].pbufs && a->rx[0].pbufs->pool == pool)
+                continue;
+            seen++;
+            CHECK(h_nfreed(pool) >= 1, "allocation %d failing: the RX pool "
+                  "was leaked", n);
+        }
+        a->general = gh;
+    }
+    CHECK(seen, "no failure came after a pool was allocated");
+    total_processors = saved_tp;
+}
+
+/* A second reset while the pool of the first is still held. */
+static void scenario_rx_pool_two_resets(void)
+{
+    rprintf("scenario_rx_pool_two_resets\n");
+    int saved_tp = total_processors;
+    gve a = bring_up(0, 1);
+    h_record(a);
+    struct pbuf *p[2];
+    void *pages[2];
+    for (int i = 0; i < 2; i++) {
+        h_hold(a, 1);
+        p[i] = g_held[0];
+        pages[i] = a->rx[0].qpl_chunks[0];
+        gve_trigger_reset(a);
+        CHECK(a->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING),
+              "reset %d completed", i);
+    }
+    CHECK(!h_nfreed(p[0]) && !h_nfreed(pages[0]) && !h_nfreed(p[1]) &&
+          !h_nfreed(pages[1]), "a held pool was freed");
+    pbuf_free(p[1]);
+    CHECK(h_nfreed(p[1]) == 1 && h_nfreed(pages[1]) == 1,
+          "second pool freed %d times, pages %d", h_nfreed(p[1]),
+          h_nfreed(pages[1]));
+    CHECK(!h_nfreed(p[0]) && !h_nfreed(pages[0]) && h_intact(p[0]),
+          "the first pool was touched");
+    pbuf_free(p[0]);
+    CHECK(h_nfreed(p[0]) == 1 && h_nfreed(pages[0]) == 1,
+          "first pool freed %d times, pages %d", h_nfreed(p[0]),
+          h_nfreed(pages[0]));
+    h_record_end(a);
+    total_processors = saved_tp;
+}
+
+#ifdef GVE_HARNESS_SMP
+static pthread_barrier_t g_rel_barrier;
+
+/* Release every other held buffer. */
+static void *h_release_thread(void *arg)
+{
+    pthread_barrier_wait(&g_rel_barrier);
+    for (int i = (long)arg; i < g_nheld; i += 2)
+        pbuf_free(g_held[i]);
+    return NULL;
+}
+
+/* The last references go on two other CPUs, during the teardown or after
+ * it. */
+static void scenario_conc_rx_pool(void)
+{
+    rprintf("scenario_conc_rx_pool\n");
+    int saved_tp = total_processors;
+    for (int run = 0; run < 8; run++) {
+        gve a = bring_up(0, 1);
+        h_record(a);
+        h_hold(a, H_MAX_HELD);
+        void *pages = a->rx[0].qpl_chunks[0];
+        pthread_t t[2];
+        pthread_barrier_init(&g_rel_barrier, NULL, 3);
+        for (long i = 0; i < 2; i++)
+            pthread_create(&t[i], NULL, h_release_thread, (void *)i);
+        if (run & 1)
+            gve_teardown_queues(a);
+        pthread_barrier_wait(&g_rel_barrier);
+        if (!(run & 1))
+            gve_teardown_queues(a);
+        for (int i = 0; i < 2; i++)
+            pthread_join(t[i], NULL);
+        pthread_barrier_destroy(&g_rel_barrier);
+        CHECK(h_nfreed(g_held[0]) == 1 && h_nfreed(pages) == 1,
+              "run %d: pool freed %d times, pages %d", run,
+              h_nfreed(g_held[0]), h_nfreed(pages));
+        h_record_end(a);
+    }
+    total_processors = saved_tp;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     /* All scenarios; "gve_harness <name>" runs one (used by mutate-check.sh). */
@@ -10327,8 +10618,14 @@ int main(int argc, char **argv)
         S(scenario_tx_irq_recheck_masks),
         S(scenario_tx_irq_unasked),
         S(scenario_tx_itr_dqo),
-        S(scenario_rx_late_release),
         S(scenario_rx_stale_flags),
+        S(scenario_rx_pool_held),
+        S(scenario_rx_pool_orders),
+        S(scenario_rx_pool_chain),
+        S(scenario_rx_pool_unregister_refused),
+        S(scenario_rx_pool_no_pages),
+        S(scenario_rx_pool_dead_adminq),
+        S(scenario_rx_pool_two_resets),
         S(scenario_setup_failed_reset),
         S(scenario_rx_teardown_stack_ref),
         S(scenario_watchdog_no_free),
@@ -10406,6 +10703,7 @@ int main(int argc, char **argv)
 #ifdef GVE_HARNESS_SMP
         S(scenario_conc_tx),
         S(scenario_conc_rx),
+        S(scenario_conc_rx_pool),
         S(scenario_conc_multiqueue),
         S(scenario_conc_tx_gqi),
         S(scenario_conc_rx_gqi),
