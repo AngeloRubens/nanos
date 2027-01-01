@@ -437,6 +437,12 @@ static inline void *gve_rx_page(gve_rx_queue rx, u32 idx)
  * comes from the free_tags pool, not from a ring slot: a missed packet keeps
  * tag and QPL slots until REINJECT, so tags never collide.
  */
+/* test only: counters, never reset by an adapter reset */
+struct gve_hwq {
+    u64 tx_pkts, tx_bytes, tx_irq, tx_arm, tx_race, tx_stop, tx_enqfail,
+        tx_drop, rx_pkts, rx_bytes, rx_irq, miss, altmiss, reinject, badtag;
+} __attribute__((aligned(128)));
+
 typedef struct gve {
     struct netif_dev ndev;
     heap general, contiguous;
@@ -489,6 +495,13 @@ typedef struct gve {
     } qpl_unreg[2 * GVE_MAX_IO_QUEUES];
     u32 next_monitored_tx_qid;   /* rotation cursor for watchdog TX/RX checks */
     u16 mtu;
+    struct gve_hwq hwq[GVE_MAX_IO_QUEUES];
+    u64 hw_mgmt_irq, hw_resets;
+    struct timer hw_reset_timer, hw_stats_timer;
+    closure_struct(timer_handler, hw_reset_task);
+    closure_struct(timer_handler, hw_stats_task);
+    u64 hw_reset_left, hw_reset_total;
+    boolean hw_armed;
 } *gve;
 
 /* NETIF_FLAG_UP changes while the RX/TX paths read it without a lock: access

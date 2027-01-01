@@ -51,6 +51,7 @@ closure_func_basic(thunk, void, gve_link_task)
 closure_func_basic(thunk, void, gve_mgmt_irq)
 {
     gve adapter = struct_from_field(closure_self(), gve, mgmt_irq_handler);
+    adapter->hw_mgmt_irq++;
     u32 status = pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS);
     gve_debug("mgmt irq, status 0x%x", status);
     if (status & GVE_DEVICE_STATUS_RESET) {
@@ -71,6 +72,8 @@ closure_func_basic(thunk, void, gve_tx_irq)
 {
     gve_tx_queue tx = struct_from_field(closure_self(),
                                         gve_tx_queue, irq_handler);
+    if (tx->adapter)
+        tx->adapter->hwq[tx - tx->adapter->tx].tx_irq++;
     /* An interrupt nobody asked for may find no queue. */
     if (!tx->adapter || !gve_running(tx->adapter))
         return;
@@ -83,6 +86,8 @@ closure_func_basic(thunk, void, gve_rx_irq)
     gve_debug("GQI RX irq");
     gve_rx_queue rx = struct_from_field(closure_self(),
                                         gve_rx_queue, irq_handler);
+    if (rx->adapter)
+        rx->adapter->hwq[rx->idx].rx_irq++;
     if (!rx->adapter)
         return;
     rx->first_interrupt = true;
@@ -185,6 +190,7 @@ closure_func_basic(thunk, void, gve_reset)
     atomic_set_bit(&adapter->flags, GVE_FLAG_DEVICE_RUNNING);
     gve_netif_set_up(net_if, true);
     gve_turnup_irqs(adapter);
+    adapter->hw_resets++;
     rprintf("GVE: adapter reset complete\n");
     boolean reset_again = false;
     u32 status = pci_bar_read_4(&adapter->reg_bar, GVE_REG_DEVICE_STATUS);
@@ -537,6 +543,88 @@ static void gve_setup_netif_down(gve adapter)
     gve_global_unlock(adapter);
 }
 
+/* test only: counters every 10 s, and forced resets when the root tuple has
+ * gve_debug_reset_after (seconds); _count and _interval as named. */
+closure_func_basic(timer_handler, void, gve_hw_stats_task,
+                   u64 expiry, u64 overruns)
+{
+    if (overruns == timer_disabled)
+        return;
+    gve adapter = struct_from_closure(gve, hw_stats_task);
+    if (!spin_try(&adapter->global_lock))
+        return;
+    u64 ms = msec_from_timestamp(uptime());
+    rprintf("GVE-HW: [%ld ms] G flags=0x%lx mgmtirq=%ld resets=%ld q=%d dqo=%d qpl=%d\n",
+            ms, adapter->flags, adapter->hw_mgmt_irq, adapter->hw_resets,
+            adapter->num_queues, 0, 0);
+    for (u32 i = 0; i < adapter->num_queues &&
+             (adapter->flags & (1ULL << GVE_FLAG_DEVICE_RUNNING)); i++) {
+        struct gve_hwq *h = &adapter->hwq[i];
+        u32 inflight, armed, running, stuck, brne;
+        {
+            gve_tx_queue t = &adapter->tx[i];
+            inflight = t->head - t->tail; armed = t->irq_armed;
+            running = t->running; stuck = t->stuck;
+            brne = t->br && !queue_empty(t->br);
+        }
+        rprintf("GVE-HW: [%ld ms] q%d tx=%ld txB=%ld txirq=%ld arm=%ld race=%ld stop=%ld "
+                "rx=%ld rxB=%ld rxirq=%ld\n", ms, i, h->tx_pkts, h->tx_bytes,
+                h->tx_irq, h->tx_arm, h->tx_race, h->tx_stop, h->rx_pkts,
+                h->rx_bytes, h->rx_irq);
+        rprintf("GVE-HW: [%ld ms] s%d enqfail=%ld drop=%ld miss=%ld altmiss=%ld reinj=%ld "
+                "badtag=%ld inflight=%d armed=%d run=%d stuck=%d br=%d\n", ms, i,
+                h->tx_enqfail, h->tx_drop, h->miss, h->altmiss, h->reinject,
+                h->badtag, inflight, armed, running, stuck, brne);
+    }
+    gve_global_unlock(adapter);
+}
+
+closure_func_basic(timer_handler, void, gve_hw_reset_task,
+                   u64 expiry, u64 overruns)
+{
+    if (overruns == timer_disabled)
+        return;
+    gve adapter = struct_from_closure(gve, hw_reset_task);
+    if (!adapter->hw_reset_left)
+        return;
+    u64 n = adapter->hw_reset_total - adapter->hw_reset_left + 1;
+    adapter->hw_reset_left--;
+    rprintf("GVE-HW: [%ld ms] debug reset %ld of %ld firing\n",
+            msec_from_timestamp(uptime()), n, adapter->hw_reset_total);
+    gve_trigger_reset(adapter);
+}
+
+static void gve_hw_arm(gve adapter)
+{
+    if (adapter->hw_armed)
+        return;
+    adapter->hw_armed = true;
+    init_timer(&adapter->hw_stats_timer);
+    register_timer(kernel_timers, &adapter->hw_stats_timer,
+                   CLOCK_ID_MONOTONIC, seconds(10), false, seconds(10),
+                   init_closure_func(&adapter->hw_stats_task, timer_handler,
+                                     gve_hw_stats_task));
+    tuple root = get_root_tuple();
+    u64 after = 0, count = 1, interval = 30;
+    if (!root || !get_u64(root, sym_this("gve_debug_reset_after"), &after) ||
+        after == 0)
+        return;
+    get_u64(root, sym_this("gve_debug_reset_count"), &count);
+    get_u64(root, sym_this("gve_debug_reset_interval"), &interval);
+    if (count == 0 || interval == 0)
+        return;
+    adapter->hw_reset_left = adapter->hw_reset_total = count;
+    rprintf("GVE-HW: [%ld ms] debug reset armed: first after %ld s, count %ld, "
+            "interval %ld s\n", msec_from_timestamp(uptime()), after, count,
+            interval);
+    init_timer(&adapter->hw_reset_timer);
+    register_timer(kernel_timers, &adapter->hw_reset_timer,
+                   CLOCK_ID_MONOTONIC, seconds(after), false,
+                   seconds(interval),
+                   init_closure_func(&adapter->hw_reset_task, timer_handler,
+                                     gve_hw_reset_task));
+}
+
 closure_func_basic(netif_dev_setup, boolean, gve_setup,
                    tuple config)
 {
@@ -609,6 +697,7 @@ closure_func_basic(netif_dev_setup, boolean, gve_setup,
         msg_err("GVE: device requested reset during setup");
         gve_trigger_reset(adapter);
     }
+    gve_hw_arm(adapter);
     return true;
 
   err_intr:
