@@ -276,7 +276,7 @@ void gve_rx_fill(gve_rx_queue rx)
          (rx->head - rx->tail < adapter->rx_desc_cnt) && rx->qpl_available;
          rx->head++, slot_count++, rx->qpl_available--) {
         u64 half = 0;
-        if (gve_rx_pbuf(rx, rx->qpl_head)->ref > 1) {
+        if (rx->pbufs[rx->qpl_head].ref > 1) {
             /* lwIP still holds the first half: post the second one, whose
              * data gve_rx_service copies.  Stop if under 1/4 of the ring is
              * left. */
@@ -382,10 +382,9 @@ closure_func_basic(thunk, void, gve_rx_service)
             if (first && !cont) {
                 struct pbuf *p;
                 if (qpl_offset == (u64)qpl_index * PAGESIZE) {
-                    p = gve_rx_pbuf(rx, qpl_index);
+                    p = &rx->pbufs[qpl_index];
                     gve_rx_unchain(p);
-                    /* Drop the flags set by the stack. */
-                    p->flags = PBUF_FLAG_IS_CUSTOM;
+                    p->flags = 0;   /* set by the stack */
                     p->payload = payload;
                     p->len = p->tot_len = frag_len;
                     pbuf_ref(p);

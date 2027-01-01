@@ -349,10 +349,6 @@ boolean gve_cfg_device_resources(gve adapter)
     return false;
 }
 
-#define GVE_DEFERRED_POOL   ((bytes)-1)
-
-static void gve_rx_pool_put(struct gve_rx_pool *pool);
-
 /*
  * If an admin command has timed out while dma_defer is set (probe, setup,
  * reset), the device may still use what it was given until the admin queue is
@@ -362,7 +358,7 @@ static void gve_rx_pool_put(struct gve_rx_pool *pool);
 struct gve_dma_deferred {
     struct gve_dma_deferred *next;
     void *p;
-    bytes size;         /* 0: p is a pbuf; GVE_DEFERRED_POOL: an RX pool */
+    bytes size;         /* 0: p is a pbuf */
 };
 
 static void gve_dma_defer(gve adapter, void *p, bytes size)
@@ -408,12 +404,7 @@ void gve_dma_deferred_done(gve adapter, boolean released)
     adapter->dma_deferred = NULL;
     while (n) {
         struct gve_dma_deferred *next = n->next;
-        if (n->size == GVE_DEFERRED_POOL) {
-            struct gve_rx_pool *pool = n->p;
-            if (!released)
-                pool->keep_pages = true;
-            gve_rx_pool_put(pool);
-        } else if (released) {
+        if (released) {
             if (n->size)
                 deallocate(adapter->contiguous, n->p, n->size);
             else
@@ -604,19 +595,11 @@ static bytes gve_qpl_chunk_bytes(u32 num_pages, u32 chunk)
                       (u32)GVE_QPL_CHUNK_PAGES) * PAGESIZE;
 }
 
-/* defer: the device was given the list and may still use it (see
- * gve_dma_free). */
-static void gve_qpl_chunks_free(gve adapter, void **chunks, u32 num_pages,
-                                boolean defer)
+static void gve_qpl_chunks_free(gve adapter, void **chunks, u32 num_pages)
 {
     u32 n = gve_qpl_nchunks(num_pages);
-    for (u32 c = 0; c < n; c++) {
-        bytes size = gve_qpl_chunk_bytes(num_pages, c);
-        if (defer)
-            gve_dma_free(adapter, chunks[c], size);
-        else
-            deallocate(adapter->contiguous, chunks[c], size);
-    }
+    for (u32 c = 0; c < n; c++)
+        gve_dma_free(adapter, chunks[c], gve_qpl_chunk_bytes(num_pages, c));
     deallocate(adapter->general, chunks, n * sizeof(*chunks));
 }
 
@@ -630,7 +613,7 @@ static void **gve_qpl_chunks_alloc(gve adapter, u32 num_pages)
         chunks[c] = gve_alloc(adapter->contiguous,
                               gve_qpl_chunk_bytes(num_pages, c));
         if (!chunks[c]) {
-            gve_qpl_chunks_free(adapter, chunks, num_pages, true);
+            gve_qpl_chunks_free(adapter, chunks, num_pages);
             return NULL;
         }
     }
@@ -642,49 +625,8 @@ static void **gve_create_qpl_chunked(gve adapter, u32 num_pages, u32 id)
     void **chunks = gve_qpl_chunks_alloc(adapter, num_pages);
     if (!chunks || gve_register_qpl(adapter, num_pages, id, NULL, chunks))
         return chunks;
-    gve_qpl_chunks_free(adapter, chunks, num_pages, true);
+    gve_qpl_chunks_free(adapter, chunks, num_pages);
     return NULL;
-}
-
-static bytes gve_rx_pool_size(u32 count)
-{
-    return sizeof(struct gve_rx_pool) + count * sizeof(struct gve_rx_buf);
-}
-
-static void gve_rx_pool_put(struct gve_rx_pool *pool)
-{
-    if (__atomic_sub_fetch(&pool->refs, 1, __ATOMIC_ACQ_REL))
-        return;
-    gve adapter = pool->adapter;
-    if (!pool->keep_pages)
-        gve_qpl_chunks_free(adapter, pool->chunks, pool->count, false);
-    deallocate(adapter->general, pool, gve_rx_pool_size(pool->count));
-}
-
-/* lwIP freed the last reference to a buffer: this runs on any CPU, possibly
- * with service_lock held, so it must take no driver lock. */
-static void gve_rx_buf_free(struct pbuf *p)
-{
-    gve_rx_pool_put(((struct gve_rx_buf *)p)->pool);
-}
-
-/* A pool with the driver's reference on each of count buffers. */
-struct gve_rx_pool *gve_rx_pool_alloc(gve adapter, u32 count)
-{
-    struct gve_rx_pool *pool = gve_alloc(adapter->general,
-                                         gve_rx_pool_size(count));
-    if (!pool)
-        return NULL;
-    pool->adapter = adapter;
-    pool->refs = count + 1;
-    pool->count = count;
-    for (u32 i = 0; i < count; i++) {
-        struct gve_rx_buf *b = &pool->bufs[i];
-        b->pool = pool;
-        b->p.custom_free_function = gve_rx_buf_free;
-        pbuf_alloced_custom(PBUF_RAW, 0, PBUF_REF, &b->p, NULL, 0);
-    }
-    return pool;
 }
 
 /* Returns whether the pages may be given to gve_dma_free, which defers them if
@@ -706,21 +648,13 @@ static boolean gve_unregister_qpl(gve adapter, u32 id)
  * on GCE n4): queues only record their list, and gve_qpl_unregister_all runs
  * after the last queue is destroyed. */
 static void gve_qpl_unregister_later(gve adapter, u32 id, void *base,
-                                     u64 bytes, struct gve_rx_pool *pool)
+                                     u64 bytes, void **chunks, u32 num_pages)
 {
     adapter->qpl_unreg[id].pending = true;
     adapter->qpl_unreg[id].base = base;
     adapter->qpl_unreg[id].bytes = bytes;
-    adapter->qpl_unreg[id].pool = pool;
-}
-
-/* The device is done with the pool's pages, unless the admin queue is dead. */
-static void gve_rx_pool_unmapped(gve adapter, struct gve_rx_pool *pool)
-{
-    if (gve_dma_deferring(adapter))
-        gve_dma_defer(adapter, pool, GVE_DEFERRED_POOL);
-    else
-        gve_rx_pool_put(pool);
+    adapter->qpl_unreg[id].chunks = chunks;
+    adapter->qpl_unreg[id].num_pages = num_pages;
 }
 
 static void gve_qpl_unregister_all(gve adapter)
@@ -730,19 +664,13 @@ static void gve_qpl_unregister_all(gve adapter)
         if (!adapter->qpl_unreg[id].pending)
             continue;
         adapter->qpl_unreg[id].pending = false;
-        struct gve_rx_pool *pool = adapter->qpl_unreg[id].pool;
-        if (!gve_unregister_qpl(adapter, id)) {
-            /* Still registered: its pages are leaked. */
-            if (pool) {
-                pool->keep_pages = true;
-                gve_rx_pool_put(pool);
-            }
-            continue;
-        }
+        if (!gve_unregister_qpl(adapter, id))
+            continue;   /* still registered: its pages are leaked */
         gve_dma_free(adapter, adapter->qpl_unreg[id].base,
                      adapter->qpl_unreg[id].bytes);
-        if (pool)
-            gve_rx_pool_unmapped(adapter, pool);
+        if (adapter->qpl_unreg[id].chunks)
+            gve_qpl_chunks_free(adapter, adapter->qpl_unreg[id].chunks,
+                                adapter->qpl_unreg[id].num_pages);
     }
 }
 
@@ -842,7 +770,7 @@ static void gve_release_tx_queue(gve adapter, gve_tx_queue tx, u32 index)
     if (tx->qpl_base) {
         gve_qpl_unregister_later(adapter, index, tx->qpl_base,
                                  (u64)adapter->tx_pages_per_qpl * PAGESIZE,
-                                 NULL);
+                                 NULL, 0);
         tx->qpl_base = NULL;
     }
 }
@@ -922,18 +850,14 @@ static void gve_release_rx_queue(gve adapter, gve_rx_queue rx, u32 index)
     gve_dma_free(adapter, rx->desc,
                  adapter->rx_desc_cnt * sizeof(*rx->desc));
     rx->desc = NULL;
-    if (rx->pbufs) {
-        struct gve_rx_pool *pool = rx->pbufs->pool;
-        /* Drop the driver's references.  A freed buffer releases its chain,
-         * which may include other buffers, in any order. */
-        for (u32 i = 0; i < rx->qpl_count; i++)
-            pbuf_free(gve_rx_pbuf(rx, i));
+    gve_free(adapter, rx->pbufs, rx->qpl_count * sizeof(*rx->pbufs));
+    rx->pbufs = NULL;
+    if (rx->qpl_chunks) {
         if (adapter->raw_addressing)
-            gve_rx_pool_unmapped(adapter, pool);
+            gve_qpl_chunks_free(adapter, rx->qpl_chunks, rx->qpl_count);
         else
             gve_qpl_unregister_later(adapter, adapter->num_queues + index,
-                                     NULL, 0, pool);
-        rx->pbufs = NULL;
+                                     NULL, 0, rx->qpl_chunks, rx->qpl_count);
         rx->qpl_chunks = NULL;
     }
 }
@@ -946,20 +870,15 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     u32 nq = adapter->num_queues;
     u32 qpl_id = rda ? GVE_RAW_ADDRESSING_QPL_ID : nq + index;
 
-    struct gve_rx_pool *pool = gve_rx_pool_alloc(adapter, num_pages);
-    if (!pool)
+    rx->qpl_chunks = rda ? gve_qpl_chunks_alloc(adapter, num_pages) :
+                     gve_create_qpl_chunked(adapter, num_pages, qpl_id);
+    if (!rx->qpl_chunks)
         return false;
-    pool->chunks = rda ? gve_qpl_chunks_alloc(adapter, num_pages) :
-                   gve_create_qpl_chunked(adapter, num_pages, qpl_id);
-    if (!pool->chunks) {
-        deallocate(adapter->general, pool, gve_rx_pool_size(num_pages));
-        return false;
-    }
-    rx->pbufs = pool->bufs;
-    rx->qpl_chunks = pool->chunks;
     rx->rda = rda;
     rx->qpl_available = rx->qpl_count = num_pages;
 
+    rx->pbufs = gve_alloc(adapter->general,
+                          rx->qpl_count * sizeof(*rx->pbufs));
     rx->desc = gve_alloc(adapter->contiguous,
                          adapter->rx_desc_cnt * sizeof(*rx->desc));
     /* desc and data rings are both indexed with rx->mask: gve_describe_device
@@ -967,7 +886,7 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     rx->data = gve_alloc(adapter->contiguous,
                          adapter->rx_data_slot_cnt * sizeof(*rx->data));
     rx->q_res = gve_alloc(adapter->contiguous, sizeof(*rx->q_res));
-    if (!rx->desc || !rx->data || !rx->q_res)
+    if (!rx->pbufs || !rx->desc || !rx->data || !rx->q_res)
         goto fail;
     /* rx_buff_ring_size stays 0 for GQI. */
     if (!gve_setup_cmd(adapter, gve_create_rx_cmd(adapter, index, rx->q_res,
@@ -977,6 +896,14 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     rx->mask = adapter->rx_desc_cnt - 1;
     rx->head = rx->tail = 0;
     rx->qpl_head = 0;
+    for (u32 i = 0; i < rx->qpl_count; i++) {
+        struct pbuf *pb = &rx->pbufs[i];
+        pb->next          = NULL;
+        pb->type_internal = PBUF_REF;
+        pb->flags         = 0;
+        pb->ref           = 1;
+        pb->if_idx        = NETIF_NO_INDEX;
+    }
     rx->irq_db_index =
         &adapter->irq_db_indices[GVE_IRQ_DB_RX(nq, index)].index;
 
@@ -999,6 +926,19 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     return false;
 }
 
+/* Release the chains behind pool pbufs only the driver holds.  A freed chain
+ * can release another buffer of the pool: repeat. */
+static void gve_rx_unchain_pool(gve_rx_queue rx)
+{
+    boolean unchained;
+    do {
+        unchained = false;
+        for (u32 i = 0; i < rx->qpl_count; i++)
+            if (rx->pbufs[i].ref == 1 && gve_rx_unchain(&rx->pbufs[i]))
+                unchained = true;
+    } while (unchained);
+}
+
 static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
                                   u32 index)
 {
@@ -1013,6 +953,34 @@ static void gve_destroy_rx_queue(gve adapter, gve_rx_queue rx,
         rx->ctx_head = NULL;
     }
 
+    gve_rx_unchain_pool(rx);
+
+    /* Bounded wait for delivered pbufs: lwIP may keep them in a receive
+     * buffer. */
+    for (u32 i = 0; i < rx->qpl_count; i++) {
+        struct pbuf *pb = &rx->pbufs[i];
+        for (int retries = 1000; pb->ref > 1 && retries > 0; retries--)
+            read_barrier();
+    }
+    /* A head dropped during the wait left its chain behind. */
+    gve_rx_unchain_pool(rx);
+    boolean held = false;
+    for (u32 i = 0; i < rx->qpl_count; i++)
+        if (rx->pbufs[i].ref > 1)
+            held = true;
+    if (held) {
+        /* The pbuf structs are in rx->pbufs and their data in the page list:
+         * freeing either would leave the stack a dangling pointer.
+         * Leak both. */
+        msg_err("GVE: RX teardown: queue %d still has buffers held by the "
+                "stack; leaking its pbuf pool, page list and chained buffers",
+                index);
+        if (!adapter->raw_addressing)
+            gve_qpl_unregister_later(adapter, adapter->num_queues + index,
+                                     NULL, 0, NULL, 0);
+        rx->pbufs = NULL;
+        rx->qpl_chunks = NULL;
+    }
     gve_release_rx_queue(adapter, rx, index);
     spin_unlock(&rx->service_lock);
 }
@@ -1049,7 +1017,7 @@ static void gve_release_tx_queue_dqo(gve adapter, gve_tx_dqo_queue tx,
     if (tx->qpl_base) {
         gve_qpl_unregister_later(adapter, index, tx->qpl_base,
                                  (u64)adapter->tx_pages_per_qpl * PAGESIZE,
-                                 NULL);
+                                 NULL, 0);
         tx->qpl_base = NULL;
     }
 }
@@ -1171,7 +1139,7 @@ static void gve_release_rx_queue_dqo(gve adapter, gve_rx_dqo_queue rx,
         gve_qpl_unregister_later(adapter, adapter->num_queues + index,
                                  rx->qpl_base,
                                  (u64)gve_dqo_rx_qpl_pages(num_bufs) * PAGESIZE,
-                                 NULL);
+                                 NULL, 0);
         rx->qpl_base = NULL;
     }
 }
