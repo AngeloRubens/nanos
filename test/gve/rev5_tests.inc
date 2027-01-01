@@ -345,10 +345,11 @@ static void scenario_rev5_turnup(void)
         sched_reset();
         g_status_read_hook = r5_tu_status;
         boolean ok = apply((netif_dev_setup)&a->ndev.setup, (tuple)0);
-        g_irq_arm_hook = 0;
         drain_deferred();
+        g_irq_arm_hook = 0;
         g_defer_bh = g_defer_async = 0;
         CHECK(ok, "format %d: setup", f);
+        CHECK(o_cq == 2 || !r4_dqo(a), "format %d: both completed", f);
         CHECK(!r5_inflight(a), "format %d: %d descriptors completed before the "
               "turnup's arming stay uncleaned (flag %d, device %d)", f,
               r5_inflight(a), r5_flag(a), g_irq_armed[0]);
