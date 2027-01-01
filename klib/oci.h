@@ -26,8 +26,6 @@ void oci_platform_start(void);
 void oci_klib_ready(void);
 
 int oci_http_code(value v);
-status oci_http_req(http_method method, sstring host, sstring path, tuple req, buffer body,
-                    value_handler vh);
 boolean oci_code_first(u64 *logged, int code);
 sstring oci_format(char *dest, bytes size, sstring fmt, sstring arg);
 

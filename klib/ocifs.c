@@ -721,7 +721,6 @@ closure_func_basic(timer_handler, void, ocifs_read_timer,
     value_handler vh = init_closure_func(&io->vh, value_handler, ocifs_read_vh);
     if (!ocifs_sent(ocifs_read_send(io, vh), ss("read")))
         ocifs_read_done(io, ocifs_status(-EIO));
-    }
 }
 
 static void ocifs_fsf_read(fsfile f, sg_list sg, range q, status_handler completion)
