@@ -48,7 +48,7 @@ static void gve_tx_write_qpl(gve_tx_queue tx, struct pbuf *p)
     for (struct pbuf *q = p; q != NULL; q = q->next)
         seg_count++;
     if (p->tot_len > GVE_TX_MAX_PKT_LEN)
-        return;     /* drop: no room is reserved for it */
+        { tx->adapter->hwq[tx - tx->adapter->tx].tx_drop++; return; }     /* drop: no room is reserved for it */
 
     u32 slot = tx->head & tx->mask;
     struct gve_tx_pkt_desc *pkt = &tx->desc[slot].pkt;
@@ -95,6 +95,7 @@ static boolean gve_tx_irq_arm_gqi(gve_tx_queue tx)
 {
     if (!__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&tx->irq_armed, true, __ATOMIC_RELAXED);
+    tx->adapter->hwq[tx - tx->adapter->tx].tx_arm++;
         write_barrier();
         pci_bar_write_4(&tx->adapter->db_bar, tx->irq_db_idx * sizeof(u32),
                         GVE_IRQ_ACK | GVE_IRQ_EVENT);
@@ -104,6 +105,7 @@ static boolean gve_tx_irq_arm_gqi(gve_tx_queue tx)
             tx->tail)
         return false;
     gve_tx_irq_mask_gqi(tx);
+    tx->adapter->hwq[tx - tx->adapter->tx].tx_race++;
     return true;
 }
 
@@ -126,9 +128,12 @@ static boolean gve_tx_drain_gqi(gve_tx_queue tx)
     u32 pkts = 0;
     struct pbuf *p;
     while (tx->running && (p = dequeue(tx->br)) != INVALID_ADDRESS) {
+        tx->adapter->hwq[tx - tx->adapter->tx].tx_pkts++;
+        tx->adapter->hwq[tx - tx->adapter->tx].tx_bytes += p->tot_len;
         gve_tx_write_qpl(tx, p);
         pbuf_free(p);
         if (!gve_tx_room_gqi(tx)) {
+            tx->adapter->hwq[tx - tx->adapter->tx].tx_stop++;
             tx->running = false;
             memory_barrier();
         }
@@ -182,6 +187,7 @@ static err_t gve_linkoutput_gqi(struct netif *netif, struct pbuf *p)
     if (!p)
         return ERR_MEM;
     if (!enqueue(tx->br, p)) {
+        __atomic_fetch_add(&tx->adapter->hwq[tx - tx->adapter->tx].tx_enqfail, 1, __ATOMIC_RELAXED);
         pbuf_free(p);   /* drop ours; lwIP still owns its own */
         return ERR_MEM;
     }
@@ -330,6 +336,8 @@ closure_func_basic(thunk, void, gve_rx_service)
                     pbuf_take(p, payload, frag_len);
                 }
                 p->napi_id = net_get_napi_id(net_if->num, rx->idx);
+                adapter->hwq[rx->idx].rx_pkts++;
+                adapter->hwq[rx->idx].rx_bytes += p->tot_len;
                 err_t err = net_if->input(p, net_if);
                 if (err != ERR_OK)
                     pbuf_free(p);
@@ -350,6 +358,8 @@ closure_func_basic(thunk, void, gve_rx_service)
                     struct pbuf *pkt = rx->ctx_head;
                     rx->ctx_head = NULL;
                     pkt->napi_id = net_get_napi_id(net_if->num, rx->idx);
+                    adapter->hwq[rx->idx].rx_pkts++;
+                    adapter->hwq[rx->idx].rx_bytes += pkt->tot_len;
                     err_t err = net_if->input(pkt, net_if);
                     if (err != ERR_OK)
                         pbuf_free(pkt);

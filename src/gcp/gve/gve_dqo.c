@@ -53,11 +53,19 @@ static boolean gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
         if (type == GVE_DQO_COMPL_TYPE_MISS ||
             (type == GVE_DQO_COMPL_TYPE_PKT &&
              (c->completion_tag & GVE_DQO_ALT_MISS_COMPL_BIT))) {
+            if (type == GVE_DQO_COMPL_TYPE_MISS)
+                tx->adapter->hwq[tx - tx->adapter->tx_dqo].miss++;
+            else
+                tx->adapter->hwq[tx - tx->adapter->tx_dqo].altmiss++;
             /* Record a miss only for an in-flight tag. */
             if (tx->seg_counts[tag] && !tx->miss_times[tag])
                 tx->miss_times[tag] = now(CLOCK_ID_MONOTONIC);
         } else if (type == GVE_DQO_COMPL_TYPE_PKT ||
                    type == GVE_DQO_COMPL_TYPE_REINJECT) {
+            if (type == GVE_DQO_COMPL_TYPE_REINJECT)
+                tx->adapter->hwq[tx - tx->adapter->tx_dqo].reinject++;
+            if (!tx->seg_counts[tag])
+                tx->adapter->hwq[tx - tx->adapter->tx_dqo].badtag++;
             /* Stale or duplicate: a really lost completion is caught by the
              * watchdog. */
             if (tx->seg_counts[tag])
@@ -93,6 +101,7 @@ static void gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
 
     /* Too long for a bounce slot: drop. */
     if (qpl && oversize) {
+        tx->adapter->hwq[tx - tx->adapter->tx_dqo].tx_drop++;
         pbuf_free(p);
         return;
     }
@@ -181,6 +190,7 @@ static boolean gve_tx_irq_arm_dqo(gve_tx_dqo_queue tx)
     u32 db = tx->irq_db_idx * sizeof(u32);
     if (!__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&tx->irq_armed, true, __ATOMIC_RELAXED);
+    tx->adapter->hwq[tx - tx->adapter->tx_dqo].tx_arm++;
         write_barrier();
         pci_bar_write_4(&tx->adapter->db_bar, db,
                         GVE_DQO_ITR_ENABLE | GVE_DQO_ITR_NO_UPDATE);
@@ -193,6 +203,7 @@ static boolean gve_tx_irq_arm_dqo(gve_tx_dqo_queue tx)
     pci_bar_write_4(&tx->adapter->db_bar, db, GVE_DQO_ITR_NO_UPDATE);
     memory_barrier();
     __atomic_store_n(&tx->irq_armed, false, __ATOMIC_RELEASE);
+    tx->adapter->hwq[tx - tx->adapter->tx_dqo].tx_race++;
     return true;
 }
 
@@ -215,8 +226,11 @@ static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
     u32 pkts = 0;
     struct pbuf *p;
     while (tx->running && (p = dequeue(tx->br)) != INVALID_ADDRESS) {
+        tx->adapter->hwq[tx - tx->adapter->tx_dqo].tx_pkts++;
+        tx->adapter->hwq[tx - tx->adapter->tx_dqo].tx_bytes += p->tot_len;
         gve_tx_write_dqo(tx, p);
         if (!gve_tx_room_dqo(tx)) {
+            tx->adapter->hwq[tx - tx->adapter->tx_dqo].tx_stop++;
             tx->running = false;
             memory_barrier();
         }
@@ -269,6 +283,7 @@ err_t gve_linkoutput_dqo(struct netif *netif, struct pbuf *p)
     if (!p)
         return ERR_MEM;
     if (!enqueue(tx->br, p)) {
+        __atomic_fetch_add(&tx->adapter->hwq[tx - tx->adapter->tx_dqo].tx_enqfail, 1, __ATOMIC_RELAXED);
         pbuf_free(p);   /* drop ours; lwIP still owns its own */
         return ERR_MEM;
     }
@@ -463,6 +478,8 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
                     pbuf_free(pkt);
                 } else {
                     pkt->napi_id = net_get_napi_id(net_if->num, rx->idx);
+                    adapter->hwq[rx->idx].rx_pkts++;
+                    adapter->hwq[rx->idx].rx_bytes += pkt->tot_len;
                     err_t err = net_if->input(pkt, net_if);
                     if (err != ERR_OK)
                         pbuf_free(pkt);

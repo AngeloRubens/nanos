@@ -102,6 +102,9 @@ static boolean gve_adminq_execute_cmd(gve adapter,
     read_barrier();
     u32 status = be32toh(cmd->status);
     gve_debug("cmd %d, status %d", be32toh(cmd->opcode), status);
+    if (status != GVE_ADMINQ_COMMAND_PASSED)
+        rprintf("GVE-HW: admin cmd FAILED opcode %d status 0x%x\n",
+                be32toh(cmd->opcode), status);
     return (status == GVE_ADMINQ_COMMAND_PASSED);
 }
 
@@ -247,6 +250,8 @@ boolean gve_describe_device(gve adapter)
                 break;
             u16 id  = be16toh(opt->option_id);
             u16 len = be16toh(opt->option_length);
+            rprintf("GVE-HW: device option id 0x%x len %d mask 0x%x\n",
+                    id, len, be32toh(opt->required_features_mask));
             if ((u8 *)(opt + 1) + len > desc_end)
                 break;
             /* An option that requires a feature, or is shorter than its
