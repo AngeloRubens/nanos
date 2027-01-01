@@ -9101,14 +9101,6 @@ static int h_irq_loop(gve a, int f)
     return irqs;
 }
 
-/* Raw addressing: the device reads the stack's pbufs. */
-static boolean o_rda(gve a)
-{
-    if (a->dqo)
-        return !a->dqo_qpl;
-    return false;
-}
-
 static boolean o_inflight(gve a)
 {
     if (a->dqo)
@@ -9117,8 +9109,7 @@ static boolean o_inflight(gve a)
 }
 
 /* More packets than the ring holds, then silence: completion interrupts alone
- * send the rest.  The interrupt is armed only while packets wait or, with
- * raw addressing, are in flight. */
+ * send the rest. */
 static void scenario_tx_irq_drains(void)
 {
     rprintf("scenario_tx_irq_drains\n");
@@ -9131,20 +9122,16 @@ static void scenario_tx_irq_drains(void)
         a->ndev.n.linkoutput(&a->ndev.n, one);
         h_complete(a, 0);
         apply(h_enqueue_task(a));
-        CHECK(g_irq_writes[0] == o_rda(a), "format %d: %u interrupt writes for "
-              "one packet and room", f, g_irq_writes[0]);
+        CHECK(g_irq_writes[0] == 0 && g_irq_armed[0], "format %d: %u interrupt "
+              "writes for one packet", f, g_irq_writes[0]);
         h_send(a);
         CHECK(!queue_empty(h_br(a)), "format %d: the ring overflowed", f);
         CHECK(g_irq_armed[0], "format %d: not armed with packets waiting", f);
         int irqs = h_irq_loop(a, f);
         CHECK(queue_empty(h_br(a)), "format %d: %d packets wait after %d "
               "interrupts", f, (int)queue_length(h_br(a)), irqs);
-        for (int i = 0; i < 100 && o_rda(a) && o_inflight(a); i++) {
-            h_complete(a, 0);
-            h_tx_irq(a);
-        }
-        CHECK(irqs > 0 && !g_irq_armed[0], "format %d: %d interrupts, armed "
-              "%d with nothing to do", f, irqs, g_irq_armed[0]);
+        CHECK(irqs > 0 && g_irq_armed[0], "format %d: %d interrupts, armed "
+              "%d", f, irqs, g_irq_armed[0]);
         h_tx_finish(a);
         pbuf_free(one);
         CHECK(pbufs_live == live0, "format %d: pbufs leaked (%d)", f,
@@ -9640,8 +9627,8 @@ static void scenario_tx_stop_after_write(void)
             o_send(a);
         CHECK(!o_running(a) && queue_empty(h_br(a)), "format %d: stopped with "
               "%d waiting", f, (int)queue_length(h_br(a)));
-        CHECK(g_irq_writes[0] == o_rda(a), "format %d: %u arming writes with "
-              "nothing waiting", f, g_irq_writes[0]);
+        CHECK(g_irq_writes[0] == 0, "format %d: %u arming writes by sends on "
+              "an armed queue", f, g_irq_writes[0]);
         struct pbuf *p = make_pkt(64);
         u32 head = o_head(a);
         o_dequeues = 0;
@@ -9815,28 +9802,26 @@ static void scenario_tx_qpl_split(void)
     total_processors = saved_tp;
 }
 
-/* Raw addressing: the interrupt is armed while any packet is in flight, so a
- * completion releases the pbuf with no further send and no watchdog tick, also
- * when it comes between the cleanup and the arming. */
+/* The interrupt stays enabled: a completion is cleaned with no further send
+ * and no watchdog tick, also one that comes before the arming, and the queue
+ * is armed again afterwards, with nothing waiting. */
 static void o_arm_hook(u32 n)
 {
     if (n == 0)
         o_step(g_race_a);
 }
 
-static void scenario_tx_irq_inflight(void)
+static void scenario_tx_irq_always(void)
 {
-    rprintf("scenario_tx_irq_inflight\n");
+    rprintf("scenario_tx_irq_always\n");
     int saved_tp = total_processors;
     for (int f = 0; f < O_NFMT; f++) {
         gve a = h_tx_bring_up(o_fmts[f]);
-        if (!o_rda(a))
-            continue;
+        CHECK(g_irq_armed[0], "format %d: not armed after the turnup", f);
         struct pbuf *p = make_pkt(64), *q = make_pkt(64);
         o_fetch = o_cq = 0;
         a->ndev.n.linkoutput(&a->ndev.n, p);
         a->ndev.n.linkoutput(&a->ndev.n, q);
-        CHECK(g_irq_armed[0], "format %d: not armed with packets in flight", f);
         o_step(a);                  /* p only */
         g_race_a = a;
         g_irq_arm_hook = o_arm_hook;    /* q completes at the next arming */
@@ -9846,19 +9831,17 @@ static void scenario_tx_irq_inflight(void)
         drain_deferred();
         g_defer_bh = g_defer_async = 0;
         g_irq_arm_hook = 0;
-        CHECK(irq && p->ref == 1, "format %d: completed, still held (ref %d)",
-              f, p->ref);
-        CHECK(q->ref == 1, "format %d: a completion that came before the "
-              "arming was missed (ref %d)", f, q->ref);
-        CHECK(!o_inflight(a) && !g_irq_armed[0], "format %d: armed with "
-              "nothing in flight", f);
+        CHECK(irq && p->ref == 1 && q->ref == 1, "format %d: completed, still "
+              "held (interrupt %d, refs %d %d)", f, irq, p->ref, q->ref);
+        CHECK(!o_inflight(a), "format %d: a completion that came before the "
+              "arming was missed", f);
+        CHECK(g_irq_armed[0], "format %d: not armed again", f);
         pbuf_free(p);
         pbuf_free(q);
     }
     total_processors = saved_tp;
 }
 
-/* Sends to a stopped queue do not arm an armed interrupt again. */
 static void scenario_tx_irq_once(void)
 {
     rprintf("scenario_tx_irq_once\n");
@@ -9867,8 +9850,12 @@ static void scenario_tx_irq_once(void)
         gve a = h_tx_bring_up(o_fmts[f]);
         h_send(a);
         CHECK(!queue_empty(h_br(a)) && g_irq_armed[0], "format %d: stopped and armed", f);
-        CHECK(g_irq_writes[0] == 1, "format %d: %d interrupt doorbell writes "
-              "for one arming", f, (int)g_irq_writes[0]);
+        CHECK(g_irq_writes[0] == 0, "format %d: %d interrupt doorbell writes "
+              "by sends on an armed queue", f, (int)g_irq_writes[0]);
+        h_complete(a, 0);
+        h_tx_irq(a);    /* GQI: the mask and the arming */
+        CHECK(g_irq_writes[0] == (o_dqo(a) ? 1 : 2), "format %d: %d writes for "
+              "one interrupt", f, (int)g_irq_writes[0]);
         h_irq_loop(a, f);
         CHECK(queue_empty(h_br(a)), "format %d: %d packets wait", f,
               (int)queue_length(h_br(a)));
@@ -9907,11 +9894,13 @@ static void scenario_tx_irq_recheck_masks(void)
         gve a = h_tx_bring_up(o_fmts[f]);
         o_next = 0;
         g_race_a = a;
-        g_irq_arm_hook = h_race_hook;
+        o_send(a);
         g_defer_bh = g_defer_async = 1;
         sched_reset();
-        for (int i = 0; i < 1000 && !g_irq_writes[0]; i++)
-            o_send(a);
+        CHECK(h_tx_irq(a), "format %d: interrupt", f);
+        g_irq_writes[0] = 0;
+        g_irq_arm_hook = h_race_hook;
+        o_send(a);              /* arms, and the device completes just then */
         g_irq_arm_hook = 0;
         CHECK(g_irq_writes[0] == 2 && !g_irq_armed[0], "format %d: %d writes, "
               "armed %d", f, (int)g_irq_writes[0], g_irq_armed[0]);
@@ -10112,7 +10101,7 @@ int main(int argc, char **argv)
         S(scenario_tx_irq_race),
         S(scenario_tx_irq_turnup_mask),
         S(scenario_tx_order),
-        S(scenario_tx_irq_inflight),
+        S(scenario_tx_irq_always),
         S(scenario_tx_short_qpl),
         S(scenario_tx_qpl_wrap_room),
         S(scenario_tx_too_long_waiting),
