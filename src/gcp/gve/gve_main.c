@@ -376,10 +376,13 @@ static boolean gve_watchdog_dqo_tx(gve adapter, gve_tx_dqo_queue tx, u32 ri,
         if (gve_stamp_expired(ts, now_ts, deadline) && !gve_tag_seen(seen, s))
             missed_tx++;
     }
-    if (missed_tx > GVE_TX_STUCK_THRESHOLD) {
+    /* A small ring never has that many in flight. */
+    u32 threshold = MIN(GVE_TX_STUCK_THRESHOLD,
+                        gve_tx_dqo_max_inflight(mask) / 2);
+    if (missed_tx > threshold) {
         msg_err("GVE: DQO TX queue %d: %u stuck completions "
                 "(threshold %u), scheduling reset",
-                ri, missed_tx, GVE_TX_STUCK_THRESHOLD);
+                ri, missed_tx, threshold);
         tx->stuck = true;
         stuck = true;
     }
@@ -432,7 +435,8 @@ static void gve_watchdog_dqo_kick(gve adapter, u32 kicked)
 {
     for (u32 i = 0; i < adapter->num_queues; i++) {
         gve_tx_dqo_queue tx = &adapter->tx_dqo[i];
-        if (!tx->stuck && !(kicked & (1u << i)) && tx->head != tx->desc_tail)
+        if (!tx->stuck && !(kicked & (1u << i)) &&
+            gve_load32(&tx->head) != gve_load32(&tx->desc_tail))
             async_apply((thunk)&tx->enqueue_task);
     }
     /* A ring with no buffers gets no interrupt: retry a failed refill.  One
@@ -465,7 +469,8 @@ static boolean gve_watchdog_scan_dqo(gve adapter, timestamp now_ts,
         gve_tx_dqo_queue tx = &adapter->tx_dqo[ri];
         /* TX completions are polled: any queue with work in flight needs a
          * cleanup, running or not. */
-        if (!tx->stuck && tx->head != tx->desc_tail) {
+        if (!tx->stuck &&
+            gve_load32(&tx->head) != gve_load32(&tx->desc_tail)) {
             kicked |= 1u << ri;
             async_apply((thunk)&tx->enqueue_task);
         }
@@ -539,7 +544,8 @@ static void gve_watchdog_gqi_kick(gve adapter, u32 kicked)
 {
     for (u32 i = 0; i < adapter->num_queues; i++) {
         gve_tx_queue tx = &adapter->tx[i];
-        if (!tx->stuck && !(kicked & (1u << i)) && tx->head != tx->tail)
+        if (!tx->stuck && !(kicked & (1u << i)) &&
+            gve_load32(&tx->head) != gve_load32(&tx->tail))
             async_apply((thunk)&tx->enqueue_task);
     }
     for (u32 i = 0; i < adapter->num_queues; i++) {
