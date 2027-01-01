@@ -906,9 +906,10 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     }
     rx->irq_db_index =
         &adapter->irq_db_indices[GVE_IRQ_DB_RX(nq, index)].index;
-    rx->adapter = adapter;
 
     gve_rx_init(rx);
+    write_barrier();    /* the RX handler takes this as ready */
+    rx->adapter = adapter;
     rx->first_interrupt        = false;
     rx->no_interrupt_event_cnt = 0;
     rx->empty_rx_queue         = 0;
@@ -1080,7 +1081,7 @@ static boolean gve_create_tx_queue_dqo(gve adapter,
     tx->adapter          = adapter;
     tx->stuck            = false;
     tx->running          = true;
-    tx->irq_armed         = false;
+    tx->irq_armed        = false;
     tx->last_re_idx      = 0;
     tx->db_idx           = be32toh(tx->q_res->db_index);
     tx->irq_db_idx       = be32toh(adapter->irq_db_indices[
@@ -1191,12 +1192,13 @@ static boolean gve_create_rx_queue_dqo(gve adapter,
     rx->expected_gen  = 1;
     rx->next_to_use   = 0;
     rx->next_to_clean = num_bufs;  /* free list starts full: all IDs available */
-    rx->adapter       = adapter;
     rx->irq_db_index  =
         &adapter->irq_db_indices[GVE_IRQ_DB_RX(nq, index)].index;
     rx->db_idx        = be32toh(rx->q_res->db_index);
 
     gve_rx_dqo_init(rx);
+    write_barrier();    /* the RX handler takes this as ready */
+    rx->adapter = adapter;
     rx->first_interrupt        = false;
     rx->no_interrupt_event_cnt = 0;
     rx->empty_rx_queue         = 0;
