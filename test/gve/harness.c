@@ -676,6 +676,7 @@ static u32  g_status_hits;
 /* matching commands that pass before the refusal starts (0 = the first one) */
 static u32  g_status_skip;
 static u32  g_op_count[64];
+static void (*g_r5_cmd_hook)(u32 d);
 /* Real device rules: g_dev_strict_teardown refuses unregister of page list 0
  * while queues exist, and deconfigure while lists are registered; g_dev_rss_c4
  * refuses RSS tables naming more than two queues. */
@@ -1155,6 +1156,8 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
     if (b == g_reg_bar) {
         if (offset == GVE_REG_ADMINQ_DOORBELL) {
             u32 d = be32toh(val);
+            if (g_r5_cmd_hook)
+                g_r5_cmd_hook(d);
             ev_log(EV_DB, d);
             /* A silent device does not advance the event counter. */
             if (!g_adminq_no_answer) {
@@ -10027,6 +10030,9 @@ static void scenario_tx_itr_dqo(void)
 }
 #endif
 
+#include "rev4_tests.inc"
+#include "rev5_tests.inc"
+
 int main(int argc, char **argv)
 {
     /* All scenarios; "gve_harness <name>" runs one (used by mutate-check.sh). */
@@ -10227,6 +10233,10 @@ int main(int argc, char **argv)
     kernel_timers = allocate_timerqueue(gh, 0, ss("harness"));
     failures = checks = 0;
 
+    if (argc == 2 && rev5_run(argv[1])) {
+        rprintf("\n%d checks, %d failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2) {
         boolean found = false;
         for (u32 i = 0; i < nscenarios; i++) {
