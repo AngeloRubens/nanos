@@ -1,5 +1,6 @@
 #include <runtime.h>
 
+#include "oci_sign.h"
 #include "ocifs_util.h"
 
 /* A page of long names must fit in one contiguous heap allocation. */
@@ -25,7 +26,7 @@ static boolean ocifs_pct(buffer dest, u8 c)
            buffer_write_byte(dest, ocifs_hex[c & 0xf]);
 }
 
-/* True if the segment starting at i is "." or "..". */
+/* true if the segment at i is "." or ".." */
 static boolean ocifs_dot_segment(sstring src, bytes i)
 {
     bytes end = i;
@@ -108,7 +109,7 @@ boolean ocifs_rename_body(buffer dest, sstring src, sstring dst)
            ocifs_put(dest, ss("\"}"));
 }
 
-/* The label of the nth further mount of a bucket is suffixed, as labels identify volumes. */
+/* Labels identify volumes, so further mounts of a bucket get a suffix. */
 boolean ocifs_label(char *dest, bytes size, buffer bucket, u64 nth)
 {
     int n = nth ? rsnprintf(dest, size, "oci:%b:%ld", bucket, nth + 1) :
@@ -121,7 +122,7 @@ timestamp ocifs_ns_backoff(timestamp delay)
     return MIN(delay * 2, OCIFS_NS_RETRY_CAP);
 }
 
-/* Fills the empty dest with base, which may be null, overwritten with data at offset. */
+/* Fills the empty dest with base (which may be null) overwritten with data at offset. */
 boolean ocifs_overlay(buffer dest, buffer base, buffer data, u64 offset)
 {
     bytes base_len = base ? buffer_length(base) : 0;
@@ -216,45 +217,12 @@ boolean ocifs_last_modified_parse(buffer b, timestamp *ts)
     return true;
 }
 
-closure_function(1, 1, void, ocifs_list_parsed,
-                 tuple *, result,
-                 void *v)
-{
-    if (*bound(result))
-        destruct_value(*bound(result), true);
-    *bound(result) = v;
-}
-
-closure_func_basic(parse_error, void, ocifs_list_parse_err,
-                   string data)
-{
-    msg_err("%s: failed to parse list response: %b", func_ss, data);
-}
-
-tuple ocifs_list_parse(heap h, buffer body)
-{
-    tuple list = 0;
-    parser p = json_parser(h, stack_closure(ocifs_list_parsed, &list),
-                           stack_closure_func(parse_error, ocifs_list_parse_err));
-    if (p == INVALID_ADDRESS)
-        return 0;
-    p = parser_feed(p, body);
-    p = apply(p, CHARACTER_INVALID);
-    json_parser_free(p);
-    /* parser only yields objects; kept as a guard */
-    if (list && !is_tuple(list)) {
-        destruct_value(list, true);
-        return 0;
-    }
-    return list;
-}
-
 string ocifs_list_next(tuple list)
 {
     return get_string(list, sym(nextStartWith));
 }
 
-/* The name of an entry of a listing: a prefix is a string, an object is a tuple. */
+/* A prefix is a string, an object is a tuple. */
 string ocifs_list_entry_name(value e, boolean dirs)
 {
     if (dirs)
