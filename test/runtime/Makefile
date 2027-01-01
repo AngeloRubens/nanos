@@ -29,6 +29,7 @@ PROGRAMS= \
 	netsock \
 	nullpage \
 	paging \
+	pcstress \
 	pipe \
 	readv \
 	sandbox \
@@ -152,6 +153,12 @@ SRCS-mmap= \
 	$(RUNTIME)
 LDFLAGS-mmap=		-static
 LIBS-mmap=		-lpthread
+
+SRCS-pcstress= \
+	$(CURDIR)/pcstress.c \
+	$(SRCDIR)/unix_process/ssp.c
+LDFLAGS-pcstress=	-static
+LIBS-pcstress=		-lpthread
 
 SRCS-mkdir= \
 	$(CURDIR)/mkdir.c \
