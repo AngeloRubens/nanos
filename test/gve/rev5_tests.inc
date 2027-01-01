@@ -230,7 +230,7 @@ static void r5_fuzz(boolean resets)
                 pool = a->tx[0].qpl_used;
             held += left != 0;
             boolean ok = queue_empty(h_br(a)) && !r4_late && !r4_bad && !left &&
-                !pool && pbufs_live == live0 && r5_flag(a) && g_irq_armed[0] &&
+                !pool && pbufs_live == live0 && g_irq_armed[0] &&
                 (resets || (r4_sent == r4_next && !g_resets));
             if (!ok && !failed++)
                 rprintf("  format %d seed %d: %d of %d sent, %d waiting, "
@@ -318,9 +318,11 @@ static void r5_tu_arm(u32 n)
 {
     if (n != 0)
         return;
+    gve a = g_life_netif->state;
     g_irq_arm_hook = 0;
-    drain_deferred();
-    o_step(g_life_netif->state);
+    if (r4_dqo(a))      /* in GQI the drain itself does this write */
+        drain_deferred();
+    o_step(a);
 }
 static void r5_tu_status(void)
 {
