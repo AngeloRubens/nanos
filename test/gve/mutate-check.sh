@@ -42,6 +42,14 @@ trap 'exit 130' INT TERM
 # reset and link-task ones, are in the second list, SMP_MUTATIONS below: that
 # pass builds the ThreadSanitizer harness.  GVE_MUTATE_SMP=0 skips it.)
 MUTATIONS="
+P9 a GQI-RDA queue destroy keeps the pool|gve_adminq.c|/^static void gve_release_rx_queue(/,/^}/s/^            gve_rx_pool_unmapped(adapter, pool);$/            (void)0;/|scenario_rx_pool_held
+P1 queue destroy keeps the driver reference on the RX buffers|gve_adminq.c|s/^            pbuf_free(gve_rx_pbuf(rx, i));$/            (void)0;/|scenario_rx_pool_held
+P2 a freed RX buffer does not count|gve_adminq.c|s/^    gve_rx_pool_put(((struct gve_rx_buf \*)p)->pool);$/    (void)p;/|scenario_rx_pool_held
+P3 no pool reference for the page list|gve_adminq.c|s/pool->refs = count + 1;/pool->refs = count;/|scenario_rx_pool_held
+P4 an RX buffer loses its custom flag on reuse|gve_datapath.c|s/p->flags = PBUF_FLAG_IS_CUSTOM;/p->flags = 0;/|scenario_rx_pool_held
+P5 a refused unregister frees the RX pages|gve_adminq.c|/^static void gve_qpl_unregister_all(/,/^}/s/^                pool->keep_pages = true;$/                (void)0;/|scenario_rx_pool_unregister_refused
+P6 the RX pages are not kept for the admin queue release|gve_adminq.c|/^static void gve_rx_pool_unmapped(/,/^}/s/if (gve_dma_deferring(adapter))$/if (0)/|scenario_rx_pool_dead_adminq
+P7 RX pages are freed after a failed admin queue release|gve_adminq.c|/^void gve_dma_deferred_done(/,/^}/s/^                pool->keep_pages = true;$/                (void)0;/|scenario_rx_pool_dead_adminq
 DQO doorbell endianness (LE->BE)|gve_dqo.c|s/tx->head & tx->mask);/htobe32(tx->head \\& tx->mask));/g|scenario_doorbell_format
 ring-size canonical restore removed|gve_adminq.c|s/adapter->tx_desc_cnt      = adapter->tx_desc_cnt_dev;/adapter->tx_desc_cnt      = adapter->tx_desc_cnt;/|scenario_ring_size_restore
 report_event set on every packet|gve_dqo.c|s/>= GVE_TX_MIN_RE_INTERVAL) {/>= 0u) {/|scenario_dqo_report_event
@@ -51,7 +59,6 @@ RSS indirection table not round-robin|gve_adminq.c|s/htobe32(i % adapter->num_qu
 TX cleanup budget removed|gve_dqo.c|s/int budget = GVE_TX_CLEAN_BUDGET;/int budget = 100000;/|scenario_tx_cleanup_budget
 MSI-X error path tears down unset slots|gve_main.c|s/for (u32 j = 0; j < i; j++)/for (u32 j = 0; j < 2 * nq; j++)/|scenario_setup_failpaths
 watchdog frees the pending pbuf unlocked|gve_main.c|s@/\* Do NOT release the packet or clear the tag state here:@if (tx->pending[mi]) { pbuf_free(tx->pending[mi]); tx->pending[mi] = NULL; } tx->miss_times[mi] = 0; /*@|scenario_watchdog_no_free
-RX teardown ignores buffers held by the stack|gve_adminq.c|s/held = true;/held = false;/|scenario_rx_teardown_stack_ref
 D3 RX service does not re-queue itself on an exhausted budget|gve_dqo.c|s/if (exhausted)/if (false)/|scenario_rx_budget
 N1 GQI watchdog judges descriptors the device already completed|gve_main.c|s/for (u32 s = tail + done; s != head; s++)/for (u32 s = tail; s != head; s++)/|scenario_tx_idle_no_false_reset_gqi,scenario_gqi_stopped_partial
 N2 DQO watchdog defers judging while any completion is visible|gve_main.c|s/seen\[t >> 6\] .= 1ull << (t \& 63);/{ for (u32 q = 0; q < (size >> 6); q++) seen[q] = ~0ull; }/|scenario_dqo_lost_completion_under_traffic,scenario_dqo_miss_under_traffic
@@ -151,8 +158,7 @@ V3 the GQI TX handler does not mask|gve_main.c|/^closure_func_basic(thunk, void,
 V4 the GQI TX handler does not run the drain|gve_main.c|/^closure_func_basic(thunk, void, gve_tx_irq)/,/^}/s/async_apply_bh(.*);/(void)0;/|scenario_tx_irq_drains
 V6 the turnup does not run the TX drain after its mask|gve_main.c|/^static void gve_turnup_irqs/,/^}/s/async_apply((thunk)\&adapter->tx\[i\].enqueue_task);$/(void)0;/|scenario_tx_irq_turnup_mask
 V7 a refused DECONFIGURE leaves the admin queue in use|gve_adminq.c|/^void gve_free_device_resources/,/^}/s/adapter->adminq_running = false;/(void)0;/|scenario_reset_refused_teardown
-V8 queue destroy does not release chains after the wait|gve_adminq.c|/A head dropped during the wait/{n;s/gve_rx_unchain_pool(rx);/(void)0;/}|scenario_rx_late_release
-V9 an in-place pbuf keeps the flags of the previous packet|gve_datapath.c|s/p->flags = 0;/(void)0;/|scenario_rx_stale_flags
+V9 an in-place pbuf keeps the flags of the previous packet|gve_datapath.c|s/p->flags = PBUF_FLAG_IS_CUSTOM;/(void)0;/|scenario_rx_stale_flags
 V10 setup finishes on an adapter a failed reset left dead|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/if (gve_running(adapter)) {/if (1) {/|scenario_setup_failed_reset
 V11 a stopped DQO queue does not arm the TX interrupt|gve_dqo.c|s/more = gve_tx_irq_arm_dqo(tx);/(void)0;/|scenario_tx_irq_drains
 V12 DQO ignores a completion that came before the arming|gve_dqo.c|/^static boolean gve_tx_irq_arm_dqo/,/^}/s/    if (!!(itg . GVE_DQO_COMPL_GEN_BIT)/    return false;\n&/|scenario_tx_irq_race
@@ -172,7 +178,7 @@ N90 the link read of a reset takes the link up for any status bit|gve_main.c|/^c
 N91 DQO TX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_release_tx_queue_dqo(/,/^}/s/^        gve_qpl_unregister_later(adapter, index, tx->qpl_base,$/        gve_unregister_qpl(adapter, index), gve_qpl_unregister_later(adapter, index, tx->qpl_base,/|scenario_teardown_order
 N92 DQO RX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_release_rx_queue_dqo(/,/^}/s/^        gve_qpl_unregister_later(adapter, adapter->num_queues + index,$/        gve_unregister_qpl(adapter, adapter->num_queues + index), gve_qpl_unregister_later(adapter, adapter->num_queues + index,/|scenario_teardown_order
 N93 GQI TX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_release_tx_queue(/,/^}/s/^        gve_qpl_unregister_later(adapter, index, tx->qpl_base,$/        gve_unregister_qpl(adapter, index), gve_qpl_unregister_later(adapter, index, tx->qpl_base,/|scenario_teardown_order
-N94 GQI RX destroy unregisters its page list at once|gve_adminq.c|/^static void gve_release_rx_queue(/,/^}/s/^            gve_qpl_unregister_later(adapter, adapter->num_queues + index,$/            gve_unregister_qpl(adapter, adapter->num_queues + index), gve_qpl_unregister_later(adapter, adapter->num_queues + index,/|scenario_teardown_order
+N94 GQI RX destroy releases the page list at once|gve_adminq.c|/^static void gve_release_rx_queue(/,/^}/s/^            gve_qpl_unregister_later(adapter, adapter->num_queues + index,$/            gve_rx_pool_unmapped(adapter, pool);\\n            if (0) gve_qpl_unregister_later(adapter, adapter->num_queues + index,/|scenario_teardown_order
 N95 destroying the queues does not unregister the recorded page lists|gve_adminq.c|/^static void gve_destroy_queues(/,/^}/s/^    gve_qpl_unregister_all(adapter);$/    (void)0;/|scenario_teardown_order
 N99 CONFIGURE_RSS is not retried with the key only|gve_adminq.c|s/if (!success \&\& adapter->adminq_running \&\& adapter->num_queues > 2 \&\&/if (0 \&\& adapter->adminq_running \&\& adapter->num_queues > 2 \&\&/|scenario_rss_c4_fallback
 N100 CONFIGURE_RSS is retried also after a timeout|gve_adminq.c|s/if (!success \&\& adapter->adminq_running \&\& adapter->num_queues > 2 \&\&/if (!success \&\& adapter->num_queues > 2 \&\&/;;s/be32toh(cmd->status) == (u32)GVE_ADMINQ_COMMAND_ERROR_INVALID_ARGUMENT) {/1) {/|scenario_rss_c4_fallback
@@ -199,8 +205,6 @@ W10 an alternate miss retires the packet|gve_dqo.c|s/(c->completion_tag \& GVE_D
 W11 a descriptor completion is taken for a miss|gve_dqo.c|s/if (type == GVE_DQO_COMPL_TYPE_MISS /if (type == 4) { tx->miss_times[tag] = 1; } else if (type == GVE_DQO_COMPL_TYPE_MISS /|scenario_dqo_desc_completion
 W12 a failed create unregisters its page list at once|gve_adminq.c|/^  fail:$/{n;s/^    gve_release_rx_queue(adapter, rx, index);$/    gve_unregister_qpl(adapter, adapter->num_queues + index); gve_release_rx_queue(adapter, rx, index);/}|scenario_teardown_order
 R1 an in-place pbuf is delivered again with its old chain|gve_datapath.c|s/^                    gve_rx_unchain(p);$/                    (void)0;/|scenario_rx_chain_reuse
-R2 queue destroy leaves the chains behind released buffers|gve_adminq.c|s/if (rx->pbufs\[i\].ref == 1 \&\& gve_rx_unchain(\&rx->pbufs\[i\]))/if (0)/|scenario_rx_chain_teardown
-R3 queue destroy looks at the chains only once|gve_adminq.c|s/} while (unchained);/} while (0);/|scenario_rx_chain_teardown
 R4 the GQI RX service runs on an adapter that is not running|gve_datapath.c|s/if (!gve_running(adapter) .. !gve_netif_up(net_if))/if (!gve_netif_up(net_if))/|scenario_service_needs_queues,scenario_setup_retry_service
 R5 a refused queue destroy leaves the admin queue alive|gve_adminq.c|/^static void gve_destroy_queue_cmd/,/^}/s/^        adapter->adminq_running = false;$/        (void)0;/|scenario_destroy_refused
 R6 GQI segment address written to the packet descriptor|gve_datapath.c|s/seg->seg_addr   = htobe64(seg_off);/pkt->seg_addr = htobe64(seg_off);/|scenario_gqi_seg_desc
@@ -247,6 +251,7 @@ R31 a short GQI-RDA option is used|gve_adminq.c|s/len >= GVE_DEV_OPT_LEN_GQI_RDA
 # `make tsan`).  A mutation is CAUGHT there by a failing check, or by a
 # ThreadSanitizer report (a data race the plain build cannot see).
 SMP_MUTATIONS="
+P8 the RX pool count is not atomic|gve_adminq.c|s/if (__atomic_sub_fetch(&pool->refs, 1, __ATOMIC_ACQ_REL))/if (--pool->refs)/|scenario_conc_rx_pool
 S1 DQO RX queue destroy does not hold the RX service lock|gve_adminq.c|/^static void gve_destroy_rx_queue_dqo(/,/^}/s/^    spin_lock(&rx->service_lock);$/    (void)0;/;;/^static void gve_destroy_rx_queue_dqo(/,/^}/s/^    spin_unlock(&rx->service_lock);$/    (void)0;/|scenario_conc_reset_rx
 S2 GQI RX queue destroy does not hold the RX service lock|gve_adminq.c|/^static void gve_destroy_rx_queue(/,/^}/s/^    spin_lock(&rx->service_lock);$/    (void)0;/;;/^static void gve_destroy_rx_queue(/,/^}/s/^    spin_unlock(&rx->service_lock);$/    (void)0;/|scenario_conc_reset_rx_gqi
 S3 the unlock of global_lock does not run a link event that met the lock|gve_main.c|s/^    if (atomic_test_and_clear_bit(&adapter->flags, GVE_FLAG_LINK_DIRTY))$/    if (0)/|scenario_link_flap_not_lost,scenario_link_event_in_reset_window,scenario_link_task_vs_reset

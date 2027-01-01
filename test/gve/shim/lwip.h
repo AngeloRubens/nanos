@@ -32,6 +32,19 @@ struct pbuf {
     u16     napi_id;
 };
 
+#define PBUF_FLAG_IS_CUSTOM 0x02U
+
+typedef void (*pbuf_free_custom_fn)(struct pbuf *p);
+
+struct pbuf_custom {
+    struct pbuf pbuf;
+    pbuf_free_custom_fn custom_free_function;
+};
+
+struct pbuf *pbuf_alloced_custom(int layer, u16 length, int type,
+                                 struct pbuf_custom *p, void *payload_mem,
+                                 u16 payload_mem_len);
+
 struct pbuf *pbuf_alloc(int layer, u16 length, int type);
 u8   pbuf_free(struct pbuf *p);
 void pbuf_ref(struct pbuf *p);
