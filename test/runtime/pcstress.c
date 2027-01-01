@@ -69,6 +69,14 @@ static void *cow(void *arg)
 
 static pthread_barrier_t before, after;
 
+/* both threads spin until the other one has arrived */
+static void meet(void)
+{
+    unsigned long n = __atomic_add_fetch(&count_a, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&count_a, __ATOMIC_SEQ_CST) < ((n + 1) & ~1ul))
+        ;
+}
+
 static void *second_writer(void *arg)
 {
     while (1) {
@@ -77,9 +85,7 @@ static void *second_writer(void *arg)
             return 0;
         for (int i = 0; i < PAGES; i++) {
             /* meet on each page */
-            __atomic_add_fetch(&count_a, 1, __ATOMIC_SEQ_CST);
-            while (__atomic_load_n(&count_a, __ATOMIC_SEQ_CST) & 1)
-                ;
+            meet();
             private[i * PSZ + 1] = 0x22;
         }
         pthread_barrier_wait(&after);
@@ -97,9 +103,7 @@ static void two_faults(void)
     while (now() - start < SECONDS) {
         pthread_barrier_wait(&before);
         for (int i = 0; i < PAGES; i++) {
-            unsigned long n = __atomic_add_fetch(&count_a, 1, __ATOMIC_SEQ_CST);
-            while (__atomic_load_n(&count_a, __ATOMIC_SEQ_CST) < ((n + 1) & ~1ul))
-                ;
+            meet();
             private[i * PSZ] = 0x11;
         }
         pthread_barrier_wait(&after);
@@ -137,9 +141,9 @@ int main(int argc, char **argv)
     check(private != MAP_FAILED);
     printf("mode %s\n", mode);
 
-    if (!strcmp(mode, "readsame") || !strcmp(mode, "readother")) {
+    if (!strncmp(mode, "read", 4)) {
         int src = fd;
-        if (!strcmp(mode, "readother")) {
+        if (strcmp(mode, "readsame")) {
             src = open("otherfile", O_RDWR | O_CREAT, 0644);
             check(src >= 0);
             check(pwrite(src, buf, LEN, 0) == LEN);
@@ -147,6 +151,8 @@ int main(int argc, char **argv)
         /* the buffer is a page of a private file mapping that has not been written yet */
         volatile unsigned char c = private[PSZ];
         (void)c;
+        if (!strcmp(mode, "readcowed"))
+            private[PSZ] = 1;   /* control: the copy is done before the read */
         check(pread(src, private + PSZ, PSZ, 0) == PSZ);
         printf("all tests passed\n");
         return 0;

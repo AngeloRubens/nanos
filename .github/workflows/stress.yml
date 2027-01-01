@@ -2,7 +2,7 @@ name: Page cache stress
 on:
   push:
     branches:
-      - 'check/pr2206-v2-loop'
+      - 'check/pr2206-v2-stress'
 env:
   PKGS: nasm qemu-system-x86 ent ruby golang-go
 jobs:
@@ -38,7 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         v: [base, new]
-        m: [readsame, readother]
+        m: [readsame, readother, readcowed]
         a: [kvm, tcg]
     steps:
     - uses: actions/checkout@v4

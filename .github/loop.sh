@@ -21,7 +21,9 @@ for i in $(seq 1 $N); do
     wait $mp; rc=$?
     if grep -aq 'all tests passed' $L; then ok=$((ok+1)); r=OK; else other=$((other+1)); r=OTHER; fi
     echo "=== iter $i $r rc=$rc ${t}s"
-    if [ $r = OTHER ] || [ $T = pcstress ]; then tail -n 12 $L; fi
+    if [ $T = pcstress ]; then
+        grep -a -A45 '^mode ' $L | head -50
+    elif [ $r = OTHER ]; then tail -n 12 $L; fi
   fi
 done
 echo "RESULT variant=$VARIANT target=$T goal=$G vcpus=$V ok=$ok hang=$hang other=$other"
