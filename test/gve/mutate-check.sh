@@ -57,13 +57,13 @@ N1 GQI watchdog judges descriptors the device already completed|gve_main.c|s/for
 N2 DQO watchdog defers judging while any completion is visible|gve_main.c|s/seen\[t >> 6\] .= 1ull << (t \& 63);/{ for (u32 q = 0; q < (size >> 6); q++) seen[q] = ~0ull; }/|scenario_dqo_lost_completion_under_traffic,scenario_dqo_miss_under_traffic
 N3 DQO watchdog never judges an aged miss, whatever the ring holds|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (1 + gve_tag_seen(seen, mi))/|scenario_dqo_miss_under_traffic
 N4 DQO watchdog judges a miss whose REINJECT is already in the ring|gve_main.c|s/if (gve_tag_seen(seen, mi))/if (0 \&\& gve_tag_seen(seen, mi))/|scenario_tx_idle_miss_reinject_dqo
-N5 GQI watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& head != tail) {/if (!tx->stuck \&\& tx->running \&\& head != tail) {/;;/^static void gve_watchdog_gqi_kick/,/^}/s/tx->head != tx->tail)/tx->running \&\& tx->head != tx->tail)/|scenario_gqi_stopped_partial
-N6 DQO watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& tx->head != tx->desc_tail) {/if (!tx->stuck \&\& tx->running \&\& tx->head != tx->desc_tail) {/;;/^static void gve_watchdog_dqo_kick/,/^}/s/tx->head != tx->desc_tail)/tx->running \&\& tx->head != tx->desc_tail)/|scenario_watchdog_stopped_dqo
+N5 GQI watchdog kicks only running queues|gve_main.c|s/if (!tx->stuck \&\& head != tail) {/if (!tx->stuck \&\& tx->running \&\& head != tail) {/;;/^static void gve_watchdog_gqi_kick/,/^}/s/gve_load32(\&tx->head) != gve_load32(\&tx->tail))/tx->running \&\& &/|scenario_gqi_stopped_partial
+N6 DQO watchdog kicks only running queues|gve_main.c|s/gve_load32(\&tx->head) != gve_load32(\&tx->desc_tail)) {/tx->running \&\& &/;;/^static void gve_watchdog_dqo_kick/,/^}/s/gve_load32(\&tx->head) != gve_load32(\&tx->desc_tail))$/tx->running \&\& &/|scenario_watchdog_stopped_dqo
 N7 DQO watchdog passes run after the rotated loop triggered a reset|gve_main.c|/^static boolean gve_watchdog_scan_dqo/,/^}/{/Re-check before touching any of it/,/return false;/s/return false;/(void)0;/}|scenario_watchdog_dqo_trigger_then_passes
 N131 watchdog reads a stamp newer than the tick as expired|gve_main.c|s/return (ts < now_ts) \&\& (now_ts - ts > deadline);/return now_ts - ts > deadline;/|scenario_watchdog_newer_stamps
 N8 GQI RX service does not re-queue itself on an exhausted budget|gve_datapath.c|s/if (exhausted)/if (false)/|scenario_rx_budget_gqi
 N11 device descriptor page not zeroed|gve_adminq.c|s/allocate_zero(adapter->contiguous, PAGESIZE);/allocate(adapter->contiguous, PAGESIZE);/|scenario_describe_zeroed
-N13 in-flight packet cap removed|gve_dqo.c|s/if (inflight >= (complq - complq \/ GVE_TX_MIN_RE_INTERVAL) \/ 2)/if (false)/|scenario_dqo_pending_cap
+N13 in-flight packet cap removed|gve_dqo.c|s/if (inflight >= gve_tx_dqo_max_inflight(tx->mask))/if (false)/|scenario_dqo_pending_cap
 N14 DQO watchdog assumes generation 1 whatever lap the head is in|gve_main.c|s/u8 gen = 1 ^ ((h \/ size) \& 1);/u8 gen = 1;/|scenario_dqo_wd_wrap_tx
 N15 RX watchdog guard assumes generation 1 whatever lap the head is in|gve_main.c|s/u8 egen = 1 ^ ((rh \/ ((u32)rx->mask + 1)) \& 1);/u8 egen = 1;/|scenario_dqo_wd_wrap_rx
 N16 DQO watchdog scan does not flip the generation at the ring wrap|gve_main.c|s/if (!((h + 1) \& mask))/if (0)/|scenario_dqo_wd_wrap_tx
@@ -119,7 +119,6 @@ N77 a refused UNREGISTER_PAGE_LIST kills the admin queue|gve_adminq.c|/^static b
 H1 GQI queue does not stop after the write|gve_datapath.c|s/if (!gve_tx_room_gqi(tx)) {/if (0) {/|scenario_tx_worst_case,scenario_tx_stop_after_write
 H2 GQI arms with nothing waiting|gve_datapath.c|s/ \&\& !queue_empty(tx->br))$/)/|scenario_tx_stop_after_write
 H1 DQO queue does not stop after the write|gve_dqo.c|s/if (!gve_tx_room_dqo(tx)) {/if (0) {/|scenario_tx_worst_case,scenario_tx_stop_after_write
-H2 DQO arms with nothing waiting|gve_dqo.c|s/ \&\& !queue_empty(tx->br))$/)/|scenario_tx_stop_after_write
 H3 GQI room ignores the descriptors|gve_datapath.c|s/tx->head - tx->tail + GVE_TX_MAX_DATA_DESCS <=/tx->head - tx->tail + 1 <=/|scenario_tx_worst_case
 H4 GQI room ignores the page list|gve_datapath.c|s/tx->qpl_used + MIN(GVE_TX_MAX_QPL_BYTES, tx->qpl_size) <=/tx->qpl_used <=/|scenario_tx_worst_case
 H10 GQI queue with a short page list never has room|gve_datapath.c|s/MIN(GVE_TX_MAX_QPL_BYTES, tx->qpl_size)/GVE_TX_MAX_QPL_BYTES/|scenario_tx_worst_case
@@ -151,7 +150,7 @@ V10 setup finishes on an adapter a failed reset left dead|gve_main.c|/^closure_f
 V11 a stopped DQO queue does not arm the TX interrupt|gve_dqo.c|s/more = gve_tx_irq_arm_dqo(tx);/(void)0;/|scenario_tx_irq_drains
 V12 DQO ignores a completion that came before the arming|gve_dqo.c|/^static boolean gve_tx_irq_arm_dqo/,/^}/s/    if (!!(itg . GVE_DQO_COMPL_GEN_BIT)/    return false;\n&/|scenario_tx_irq_race
 V13 the DQO TX handler does not run the drain|gve_main.c|/^closure_func_basic(thunk, void, gve_tx_dqo_irq)/,/^}/s/async_apply_bh(.*);/(void)0;/|scenario_tx_irq_drains
-V14 the DQO TX interrupt is armed with nothing waiting|gve_dqo.c|s/if (!tx->running \&\& !more \&\& !queue_empty(tx->br))/if (!more)/|scenario_tx_irq_drains
+V14 the DQO TX interrupt is armed with nothing waiting|gve_dqo.c|s/if (!more \&\& tx->head != tx->desc_tail)/if (!more)/|scenario_tx_irq_drains
 N79 the probe fails when VERIFY_DRIVER_COMPATIBILITY is refused|gve_main.c|/^static boolean gve_init(gve adapter)/,/^}/{/driver compatibility verification not accepted/s/.*/        goto err1;/}|scenario_refused_probe_configure
 N80 a failed gve_setup does not release the admin queue|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_dma_deferred_done(adapter, gve_adminq_release(adapter));$/    (void)0;/|scenario_refused_probe_configure
 N81 a failed queue setup does not destroy the TX queues it created|gve_adminq.c|s/gve_destroy_queues(adapter, ntx, nrx);/gve_destroy_queues(adapter, ntx ? ntx - 1 : 0, nrx);/|scenario_setup_refused_after_register
@@ -199,6 +198,11 @@ R5 a refused queue destroy leaves the admin queue alive|gve_adminq.c|/^static vo
 R6 GQI segment address written to the packet descriptor|gve_datapath.c|s/seg->seg_addr   = htobe64(seg_off);/pkt->seg_addr = htobe64(seg_off);/|scenario_gqi_seg_desc
 R7 GQI segment descriptor of type STD|gve_datapath.c|s/seg->type_flags = GVE_TXD_SEG;/seg->type_flags = GVE_TXD_STD;/|scenario_gqi_seg_desc
 R8 GQI segment length of the first pbuf|gve_datapath.c|s/seg->seg_len    = htobe16(q->len);/seg->seg_len    = htobe16(p->len);/|scenario_gqi_seg_desc
+M1 DQO-RDA arms only while packets wait|gve_dqo.c|s/if (!more \&\& tx->head != tx->desc_tail)/if (!tx->running \&\& !more \&\& !queue_empty(tx->br))/|scenario_tx_irq_inflight
+F1 short page list takes any packet|gve_datapath.c|s/> tx->qpl_size)$/> tx->qpl_size \&\& 0)/|scenario_tx_short_qpl
+F2 QPL reserve without the ring end|gve_priv.h|s/(2 \* (GVE_TX_MAX_PKT_LEN/(1 * (GVE_TX_MAX_PKT_LEN/|scenario_tx_qpl_wrap_room
+F3 too long packet stops the queue|gve_datapath.c|s/return;     \/\* drop \*\/$/{ tx->running = false; return; }/|scenario_tx_too_long_waiting
+F4 flat stuck threshold on a small ring|gve_main.c|s/gve_tx_dqo_max_inflight(mask) \/ 2);/~0u);/|scenario_watchdog_small_ring
 R9 GQI descriptor count always 1|gve_datapath.c|s/pkt->desc_cnt = seg_count;/pkt->desc_cnt = 1;/|scenario_gqi_seg_desc
 R10 GQI packet length is the first segment|gve_datapath.c|s/pkt->len      = htobe16(p->tot_len);/pkt->len      = htobe16(p->len);/|scenario_gqi_seg_desc
 R11 GQI TX payload not copied|gve_datapath.c|s/^    runtime_memcpy(tx->qpl_base + \*offset, p->payload, p->len);/    (void)0;/|scenario_gqi_seg_desc
