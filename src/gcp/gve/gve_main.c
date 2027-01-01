@@ -149,6 +149,9 @@ static void gve_turnup_irqs(gve adapter)
                         GVE_DQO_ITR_ENABLE |
                         ((GVE_DQO_TX_IRQ_THROTTLE_US / 2) <<
                          GVE_DQO_ITR_INTERVAL_SHIFT));
+        /* As in Linux: clean what completed before the doorbell. */
+        memory_barrier();
+        async_apply((thunk)&tx->enqueue_task);
     }
 }
 
@@ -379,7 +382,7 @@ static boolean gve_watchdog_dqo_tx(gve adapter, gve_tx_dqo_queue tx, u32 ri,
     /* A small ring never has that many in flight. */
     u32 threshold = MIN(GVE_TX_STUCK_THRESHOLD,
                         gve_tx_dqo_max_inflight(mask) / 2);
-    if (missed_tx > threshold) {
+    if (missed_tx > 1) {
         msg_err("GVE: DQO TX queue %d: %u stuck completions "
                 "(threshold %u), scheduling reset",
                 ri, missed_tx, threshold);
