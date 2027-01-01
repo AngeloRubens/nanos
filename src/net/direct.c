@@ -41,6 +41,15 @@ typedef struct qbuf {
 
 static boolean direct_conn_closed(direct_conn dc);
 
+/* Data still in flight may be acknowledged, and the connection may fail, after it is closed. */
+static void direct_conn_tcp_close(struct tcp_pcb *p)
+{
+    tcp_arg(p, 0);
+    tcp_sent(p, 0);
+    tcp_err(p, 0);
+    tcp_close(p);
+}
+
 closure_func_basic(thunk, void, direct_receive_service)
 {
     direct d = struct_from_closure(direct, receive_service);
@@ -52,8 +61,7 @@ closure_func_basic(thunk, void, direct_receive_service)
             input_buffer_handler bh = apply(d->new, (buffer_handler)&dc->send_bh);
             if (bh == INVALID_ADDRESS) {
                 tcp_lock(dc->p);
-                tcp_arg(dc->p, 0);
-                tcp_close(dc->p);
+                direct_conn_tcp_close(dc->p);
                 tcp_unlock(dc->p);
                 boolean done = direct_conn_closed(dc);
                 if (done)
@@ -189,8 +197,7 @@ static void direct_conn_send_internal(direct_conn dc, qbuf q, boolean lwip_locke
         if (!q->b) {
             /* close connection - should check error, but would need status handler... */
             direct_debug("connection close by sender\n");
-            tcp_arg(dc->p, 0);
-            tcp_close(dc->p);
+            direct_conn_tcp_close(dc->p);
             if (!lwip_locked)
                 tcp_unlock(dc->p);
             list_delete(&q->l);
