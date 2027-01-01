@@ -65,9 +65,8 @@ closure_func_basic(thunk, void, gve_mgmt_irq)
     async_apply_bh((thunk)&adapter->link_task);
 }
 
-/* TX interrupts are armed while packets wait for room and, with raw
- * addressing, while any is in flight (the DQO ones also once at turnup).
- * The GQI one is masked here, the DQO one by the device. */
+/* TX interrupts stay enabled, as in Linux gve: a handler masks (the DQO device
+ * masks by itself) and the drain it queues cleans and arms again. */
 closure_func_basic(thunk, void, gve_tx_irq)
 {
     gve_tx_queue tx = struct_from_field(closure_self(),
@@ -116,7 +115,7 @@ closure_func_basic(thunk, void, gve_rx_dqo_irq)
  * never at queue creation: an earlier interrupt would be serviced and lost.
  * Each RX service is then run once for completions that arrived before.
  * GQI TX interrupts are masked here (before that the device's default holds)
- * and armed by a drain.  DQO TX ones get their interval here, which arms them
+ * and armed by the drain queued below.  DQO TX ones get their interval here, which arms them
  * once, as in Linux; later armings keep the interval.
  */
 static void gve_turnup_irqs(gve adapter)
