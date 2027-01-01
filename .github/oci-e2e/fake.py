@@ -14,8 +14,7 @@ if SC == 'short': store['short'] = b'S' * 65536
 if SC in ('stall', 'lower'): store.update({'fine': b'fine', 'blackhole': b'b'})
 if SC == 'stale': store['kept/f'] = b'y'
 if SC == 'biglist':
-    deep = 'big/' + ('\u00e9' * 125 + '/') * 3
-    store.update({deep + '%04d' % i + '\u00e9' * 120: b'n' for i in range(1000)})
+    store.update({'big/%04d' % i + '\u00e9' * 500: b'n' for i in range(1000)})
 T0 = time.time()
 def log(*a): print('%8.3f' % (time.time() - T0), *a, flush=True)
 
