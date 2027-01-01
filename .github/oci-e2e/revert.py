@@ -32,7 +32,8 @@ elif name == 'cwd':
 elif name == 'dirfd':
     sub(F, '(f->n == obj->ino))', '(f->n == obj->ino) && false)')
 elif name == 'rekey':
-    unapply('reuse the session key', 'klib/oci_auth.c')
+    sub('klib/oci_auth.c', '(mbedtls_pk_get_type(&oci_auth.session) == MBEDTLS_PK_NONE) &&',
+        '(mbedtls_pk_free(&oci_auth.session), mbedtls_pk_init(&oci_auth.session), 1) &&')
 elif name == 'exclusive':
     sub(F, 'ocifs_put_empty(vol, obj->key, true)', 'ocifs_put_empty(vol, obj->key, false)')
 elif name == 'dirs':
@@ -63,9 +64,9 @@ elif name == 'stale':
 elif name == 'listlimit':
     sub('klib/ocifs_util.c', 'limit=250', 'limit=1000')
 elif name == 'meta':
-    unapply('has no canonical region name', 'klib/oci_platform.c')
+    sub('klib/oci_platform.c', 'if (!oci.md.canonical_region.len)', 'if (0)')
 elif name == 'log404':
-    unapply('keep the log records when the service answers 404', 'klib/oci_log.c')
+    sub('klib/oci_log.c', 'code == 404 || code == 429', 'code == 429')
 elif name == 'truncpath':
     unapply('get inode numbers from the filesystem in truncate', 'src/unix/syscall.c')
 elif name == 'timeout':
