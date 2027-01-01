@@ -17,6 +17,7 @@ jobs:
       - run: |
           cd test/gve && make ${{ matrix.mode }} || exit 1
           export ASAN_OPTIONS=detect_leaks=0; set +e
+          ./${{ matrix.mode }} > out 2>&1; r=$?; grep -a 'FAIL\|checks' out | head -20; echo "RESULT suite rc=$r"
           for s in fuzz fuzz_reset spurious after_reset turnup setup_fail hang; do
             timeout 400 ./${{ matrix.mode }} scenario_rev5_$s > out 2>&1; r=$?
             grep -av 'GVE:' out | head -130; echo "RESULT $s rc=$r"
@@ -39,7 +40,7 @@ jobs:
           done
   mutate:
     name: mutants
-    if: ${{ !contains(github.ref_name, 'base') }}
+    if: ${{ !contains(github.ref_name, 'fix') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

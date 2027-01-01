@@ -149,6 +149,8 @@ static void gve_turnup_irqs(gve adapter)
                         GVE_DQO_ITR_ENABLE |
                         ((GVE_DQO_TX_IRQ_THROTTLE_US / 2) <<
                          GVE_DQO_ITR_INTERVAL_SHIFT));
+        memory_barrier();
+        async_apply((thunk)&tx->enqueue_task);
     }
 }
 
