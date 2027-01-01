@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        c: [{n: 1, sha: 7cde284c95808ccaf498a10b4b8436bd30d1cfd9}, {n: 2, sha: 68068d66638fa222ec23f9a73a19c923fbc4901b}, {n: 3, sha: 45fae9bd9deda30bef48b63409fab05e2f36f3b6}]
+        c: [{n: 1, sha: e5d0db7253fe6d6333ab19118ff9f7ed77d6dc5f}, {n: 2, sha: 5b79c76a09019308649ed1d5d83597c44c08d490}, {n: 3, sha: 0a34ae73c749b51659b0fcd3cf6112a879a7189c}]
         t: [mmap, io_uring]
         v: [with, without]
     steps:
