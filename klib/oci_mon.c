@@ -22,14 +22,13 @@
 #define OCI_MON_DISK_STREAMS    3
 #define OCI_MON_DISKS_MAX \
     ((OCI_MON_STREAMS_MAX - OCI_MON_MEM_STREAMS) / OCI_MON_DISK_STREAMS)
-#define OCI_MON_CODE_WORDS      16
 
 static struct oci_mon {
     heap h;
     boolean enabled, disk, disk_readonly;
     sstring ns, compartment;
     timestamp interval, backoff;
-    u64 logged[OCI_MON_CODE_WORDS];
+    u64 logged[OCI_CODE_WORDS];
     char host[OCI_MON_HOST_MAX];
     struct oci_mon_stream streams[OCI_MON_STREAMS_MAX];
     char devices[OCI_MON_DISKS_MAX][OCI_MON_DEV_MAX];
@@ -102,7 +101,7 @@ closure_func_basic(volume_handler, void, oci_mon_disk_vh,
 {
     if (oci_mon.disks == OCI_MON_DISKS_MAX)
         return;
-    /* Not all filesystems implement the count of free blocks. */
+    /* not all filesystems count free blocks */
     if (!fs->get_freeblocks || (filesystem_is_readonly(fs) && !oci_mon.disk_readonly))
         return;
     u64 total = fs_totalblocks(fs);
@@ -130,18 +129,10 @@ static void oci_mon_collect(void)
     oci_mon.sent = 0;
 }
 
-/* A result that does not fit is reported as a null string. */
-static sstring oci_mon_host(void)
-{
-    sstring region = oci_canonical_region_get();
-    int n = rsnprintf(oci_mon.host, sizeof(oci_mon.host), OCI_MON_HOST_FMT, region);
-    return (n > 0 && (bytes)n < sizeof(oci_mon.host)) ? isstring(oci_mon.host, n)
-                                                      : sstring_null();
-}
-
 static status oci_mon_send(void)
 {
-    sstring host = oci_mon_host();
+    sstring host = oci_format(oci_mon.host, sizeof(oci_mon.host), ss(OCI_MON_HOST_FMT),
+                              oci_canonical_region_get());
     if (sstring_is_null(host))
         return timm("result", "OCI monitoring: region too long");
     buffer body = allocate_buffer(oci_mon.h, OCI_MON_BODY_SIZE);
@@ -171,10 +162,11 @@ static status oci_mon_send(void)
     status s = oci_auth_sign(req, ss("POST"), host, OCI_MON_PATH, body,
                              ss("application/json"));
     if (is_ok(s)) {
-        /* Set before posting: the response may arrive before oci_http_post() returns. */
+        /* the response may arrive before oci_http_req() returns */
         oci_mon.req = req;
         oci_mon.inflight = n;
-        s = oci_http_post(host, OCI_MON_PATH, req, body, (value_handler)&oci_mon.vh);
+        s = oci_http_req(HTTP_REQUEST_METHOD_POST, host, OCI_MON_PATH, req, body,
+                         (value_handler)&oci_mon.vh);
     }
     if (!is_ok(s)) {
         oci_mon.req = 0;
@@ -207,15 +199,6 @@ static void oci_mon_tick(void)
     oci_mon_send_next();
 }
 
-static void oci_mon_log_rejected(int code)
-{
-    u64 bit = 1ull << (code % 64);
-    if (oci_mon.logged[code / 64] & bit)
-        return;
-    oci_mon.logged[code / 64] |= bit;
-    msg_err("OCI monitoring: metrics request rejected with status %d", code);
-}
-
 /* A request can succeed while some of its metrics are rejected. */
 static void oci_mon_check_failed(value v)
 {
@@ -240,8 +223,8 @@ static void oci_mon_result(int code)
         oci_auth_refresh();
     } else if (code == 0 || code == 429 || code >= 500) {
         delay = oci_mon_backoff_next();
-    } else {
-        oci_mon_log_rejected(code);
+    } else if (oci_code_first(oci_mon.logged, code)) {
+        msg_err("OCI monitoring: metrics request rejected with status %d", code);
     }
     oci_mon_schedule(delay);
 }
@@ -265,15 +248,9 @@ closure_func_basic(timer_handler, void, oci_mon_timer,
         oci_mon_tick();
 }
 
-boolean oci_mon_init(void)
+boolean oci_mon_init(tuple config)
 {
-    tuple root = get_root_tuple();
-    if (!root)
-        return true;
-    tuple oci_config = get_tuple(root, sym(oci));
-    if (!oci_config)
-        return true;
-    tuple mon = get_tuple(oci_config, sym(monitoring));
+    tuple mon = get_tuple(config, sym(monitoring));
     if (!mon)
         return true;
     u64 interval = OCI_MON_MIN_INTERVAL;

@@ -61,7 +61,7 @@ static status oci_md_store(buffer content)
         return timm("result", "instance metadata response has no content");
     if (!oci_instance_md_parse(oci.h, content, &oci.md))
         return timm("result", "failed to parse instance metadata");
-    /* Requests cannot be sent without the region, so the metadata is fetched again. */
+    /* requests cannot be sent without the region */
     if (!oci.md.canonical_region.len)
         return timm_append(timm("result", "instance metadata has no canonicalRegionName"),
                            "retry", "true");
@@ -134,7 +134,7 @@ static void oci_setup_start(void)
 {
     status_handler complete = (status_handler)&oci.setup_complete;
     if (!oci_route_available()) {
-        /* The network may not be configured yet. */
+        /* the network may not be configured yet */
         status s = timm("result", "no route to instance metadata server");
         apply(complete, timm_append(s, "retry", "true"));
         return;
@@ -186,11 +186,6 @@ static sstring oci_str_get(struct oci_str *s)
     return isstring(s->data, s->len);
 }
 
-sstring oci_region_get(void)
-{
-    return oci_str_get(&oci.md.region);
-}
-
 sstring oci_canonical_region_get(void)
 {
     return oci_str_get(&oci.md.canonical_region);
@@ -204,11 +199,6 @@ sstring oci_compartment_id_get(void)
 sstring oci_instance_id_get(void)
 {
     return oci_str_get(&oci.md.id);
-}
-
-sstring oci_availability_domain_get(void)
-{
-    return oci_str_get(&oci.md.availability_domain);
 }
 
 sstring oci_hostname_get(void)
@@ -238,7 +228,8 @@ int oci_http_code(value v)
     return oci_code_parse(start_line ? get(start_line, integer_key(1)) : 0);
 }
 
-status oci_http_post(sstring host, sstring path, tuple req, buffer body, value_handler vh)
+status oci_http_req(http_method method, sstring host, sstring path, tuple req, buffer body,
+                    value_handler vh)
 {
     struct net_http_req_params params;
     params.host = host;
@@ -246,8 +237,21 @@ status oci_http_post(sstring host, sstring path, tuple req, buffer body, value_h
     params.req = req;
     params.body = body;
     params.resp_handler = vh;
-    params.method = HTTP_REQUEST_METHOD_POST;
+    params.method = method;
     params.port = 443;
     params.tls = true;
     return net_http_req(&params);
+}
+
+/* Returns true the first time it is called for a status code. */
+boolean oci_code_first(u64 *logged, int code)
+{
+    return !atomic_test_and_set_bit(&logged[code / 64], code % 64);
+}
+
+/* A result that does not fit is reported as a null string. */
+sstring oci_format(char *dest, bytes size, sstring fmt, sstring arg)
+{
+    int n = rsnprintf_sstring(dest, size, fmt, arg);
+    return (n > 0 && (bytes)n < size) ? isstring(dest, n) : sstring_null();
 }
