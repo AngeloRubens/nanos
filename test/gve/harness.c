@@ -1897,9 +1897,12 @@ static void make_rx_gqi(gve adapter, gve_rx_queue rx, u16 n)
     for (u32 c = 0; c < h_rx_nchunks(rx); c++)
         rx->qpl_chunks[c] = allocate(gh, h_rx_chunk_bytes(rx, c));
     rx->qpl_available = rx->qpl_count = num_pages;
-    struct gve_rx_pool *pool = gve_rx_pool_alloc(adapter, num_pages);
-    pool->chunks = rx->qpl_chunks;
-    rx->pbufs = pool->bufs;
+    rx->pbufs = allocate(gh, rx->qpl_count * sizeof(*rx->pbufs));
+    for (u32 i = 0; i < rx->qpl_count; i++) {
+        struct pbuf *pb = &rx->pbufs[i];
+        pb->next = NULL; pb->type_internal = PBUF_REF; pb->flags = 0;
+        pb->ref = 1; pb->if_idx = NETIF_NO_INDEX;
+    }
     rx->desc  = allocate_zero(gh, n * sizeof(*rx->desc));
     rx->data  = allocate_zero(gh, n * sizeof(*rx->data));
     static u32 irq_db; irq_db = 0;
