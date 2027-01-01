@@ -1,0 +1,22 @@
+name: pr2204 check same
+on:
+  push:
+    branches: [ check/pr2204-v2-same ]
+jobs:
+  futex:
+    name: futex test must fail without same
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update && sudo apt-get install -y nasm qemu-system-x86 qemu-utils
+    - run: make -j4 image TARGET=futex PLATFORM=pc
+    - name: Run (green only if the test fails)
+      run: |
+        set +e
+        timeout 300 make VCPUS=2 run-noaccel TARGET=futex PLATFORM=pc > run.log 2>&1
+        rc=$?
+        sed 's/\x1b\[[0-9;]*m//g' run.log | grep -a -E 'requeue|futex|failed|passed' | tail -40
+        echo "rc=$rc"
+        grep -a -q 'requeue test' run.log || { echo "the requeue tests did not run"; exit 1; }
+        ! grep -a -q 'All futex tests passed' run.log
