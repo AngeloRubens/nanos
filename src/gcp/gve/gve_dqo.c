@@ -240,8 +240,7 @@ static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
     }
     /* Completions are wanted while packets wait and, with raw addressing,
      * while any is in flight: lwIP does not retransmit a pbuf we still hold. */
-    if (!more && (adapter->dqo_qpl ? !tx->running && !queue_empty(tx->br) :
-                  tx->head != tx->desc_tail))
+    if (!tx->running && !more && !queue_empty(tx->br))
         more = gve_tx_irq_arm_dqo(tx);
     return more;
 }
