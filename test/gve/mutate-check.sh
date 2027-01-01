@@ -125,9 +125,7 @@ N74 setup carries on when the CONFIGURE_RSS command timed out|gve_main.c|/^closu
 N76 a setup command that timed out is recorded as refused by the device|gve_adminq.c|/^static boolean gve_setup_cmd/,/^}/s/if (adapter->adminq_running) {/if (1) {/|scenario_setup_cmd_timeout
 N77 a refused UNREGISTER_PAGE_LIST kills the admin queue|gve_adminq.c|/^static boolean gve_unregister_qpl/,/^}/s/^    if (gve_adminq_execute_cmd(adapter, cmd) .. !adapter->adminq_running)$/    if (!gve_adminq_execute_cmd(adapter, cmd)) adapter->adminq_running = false;\\n    if (1)/|scenario_reset_refused_teardown
 H1 GQI queue does not stop after the write|gve_datapath.c|s/if (!gve_tx_room_gqi(tx)) {/if (0) {/|scenario_tx_worst_case,scenario_tx_stop_after_write
-H2 GQI arms with nothing waiting|gve_datapath.c|s/ \&\& !queue_empty(tx->br))$/)/|scenario_tx_stop_after_write
 H1 DQO queue does not stop after the write|gve_dqo.c|s/if (!gve_tx_room_dqo(tx)) {/if (0) {/|scenario_tx_worst_case,scenario_tx_stop_after_write
-H2 DQO arms with nothing waiting|gve_dqo.c|s/!tx->running \&\& !queue_empty(tx->br) :/true :/|scenario_tx_stop_after_write
 H3 GQI room ignores the descriptors|gve_datapath.c|s/tx->head - tx->tail + GVE_TX_MAX_DATA_DESCS <=/tx->head - tx->tail + 1 <=/|scenario_tx_worst_case
 H4 GQI room ignores the page list|gve_datapath.c|s/tx->qpl_used + MIN(GVE_TX_MAX_QPL_BYTES, tx->qpl_size) <=/tx->qpl_used <=/|scenario_tx_worst_case
 H10 GQI queue with a short page list never has room|gve_datapath.c|s/MIN(GVE_TX_MAX_QPL_BYTES, tx->qpl_size)/GVE_TX_MAX_QPL_BYTES/|scenario_tx_worst_case
@@ -135,8 +133,8 @@ H11 long chain is not copied|gve_priv.h|s/pbuf_clen(p) > GVE_TX_MAX_DATA_DESCS/p
 H6 GQI-QPL packet that is too long is posted|gve_datapath.c|s/p->tot_len > GVE_TX_MAX_PKT_LEN/p->tot_len > 65535u/|scenario_tx_too_large
 H8 DQO room ignores the descriptors|gve_dqo.c|s/tx->head - tx->desc_tail + 1 + GVE_TX_MAX_DATA_DESCS +/tx->head - tx->desc_tail + 1 +/|scenario_tx_worst_case
 H9 DQO-QPL room ignores the slots|gve_dqo.c|s/tx->qpl_free_slots >= GVE_TX_MAX_DATA_DESCS;/tx->qpl_free_slots >= 0;/|scenario_tx_worst_case
-I1 GQI armed interrupt armed again|gve_datapath.c|s/if (!__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE)) {/if (1) {/|scenario_tx_irq_once
-I2 DQO armed interrupt armed again|gve_dqo.c|s/if (!__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE)) {/if (1) {/|scenario_tx_irq_once
+I1 GQI armed interrupt armed again|gve_datapath.c|s/if (__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE))$/if (0)/|scenario_tx_irq_once
+I2 DQO armed interrupt armed again|gve_dqo.c|s/if (__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE))$/if (0)/|scenario_tx_irq_once
 I3 GQI mask leaves the armed flag set|gve_priv.h|s/__atomic_store_n(&tx->irq_armed, false, __ATOMIC_RELEASE);/(void)0;/|scenario_tx_irq_drains
 I4 DQO handler leaves the armed flag set|gve_main.c|/^closure_func_basic(thunk, void, gve_tx_dqo_irq)/,/^}/s/__atomic_store_n(&tx->irq_armed, false, __ATOMIC_RELEASE);/(void)0;/|scenario_tx_irq_drains
 I5 the watchdog keeps the armed flags|gve_main.c|s/__atomic_store_n(armed, false, __ATOMIC_RELAXED);/(void)armed;/|scenario_tx_irq_lost
@@ -151,7 +149,6 @@ V1 a stopped GQI queue does not arm the TX interrupt|gve_datapath.c|s/more = gve
 V2 GQI ignores a completion that came before the arming|gve_datapath.c|/^static boolean gve_tx_irq_arm_gqi/,/^}/s/    if (be32toh(tx->adapter/    return false;\n&/|scenario_tx_irq_race
 V3 the GQI TX handler does not mask|gve_main.c|/^closure_func_basic(thunk, void, gve_tx_irq)/,/^}/s/gve_tx_irq_mask_gqi(tx);/(void)0;/|scenario_tx_irq_drains
 V4 the GQI TX handler does not run the drain|gve_main.c|/^closure_func_basic(thunk, void, gve_tx_irq)/,/^}/s/async_apply_bh(.*);/(void)0;/|scenario_tx_irq_drains
-V5 the GQI TX interrupt is armed with nothing waiting|gve_datapath.c|s/if (!tx->running \&\& !more \&\& !queue_empty(tx->br))/if (!more)/|scenario_tx_irq_drains
 V6 the turnup does not run the TX drain after its mask|gve_main.c|/^static void gve_turnup_irqs/,/^}/s/async_apply((thunk)\&adapter->tx\[i\].enqueue_task);$/(void)0;/|scenario_tx_irq_turnup_mask
 V7 a refused DECONFIGURE leaves the admin queue in use|gve_adminq.c|/^void gve_free_device_resources/,/^}/s/adapter->adminq_running = false;/(void)0;/|scenario_reset_refused_teardown
 V8 queue destroy does not release chains after the wait|gve_adminq.c|/A head dropped during the wait/{n;s/gve_rx_unchain_pool(rx);/(void)0;/}|scenario_rx_late_release
@@ -160,7 +157,6 @@ V10 setup finishes on an adapter a failed reset left dead|gve_main.c|/^closure_f
 V11 a stopped DQO queue does not arm the TX interrupt|gve_dqo.c|s/more = gve_tx_irq_arm_dqo(tx);/(void)0;/|scenario_tx_irq_drains
 V12 DQO ignores a completion that came before the arming|gve_dqo.c|/^static boolean gve_tx_irq_arm_dqo/,/^}/s/    if (!!(itg . GVE_DQO_COMPL_GEN_BIT)/    return false;\n&/|scenario_tx_irq_race
 V13 the DQO TX handler does not run the drain|gve_main.c|/^closure_func_basic(thunk, void, gve_tx_dqo_irq)/,/^}/s/async_apply_bh(.*);/(void)0;/|scenario_tx_irq_drains
-V14 the DQO TX interrupt is armed with nothing waiting|gve_dqo.c|s/!tx->running \&\& !queue_empty(tx->br) :/true :/|scenario_tx_irq_drains
 N79 the probe fails when VERIFY_DRIVER_COMPATIBILITY is refused|gve_main.c|/^static boolean gve_init(gve adapter)/,/^}/{/driver compatibility verification not accepted/s/.*/        goto err1;/}|scenario_refused_probe_configure
 N80 a failed gve_setup does not release the admin queue|gve_main.c|/^closure_func_basic(netif_dev_setup, boolean, gve_setup,/,/^}/s/^    gve_dma_deferred_done(adapter, gve_adminq_release(adapter));$/    (void)0;/|scenario_refused_probe_configure
 N81 a failed queue setup does not destroy the TX queues it created|gve_adminq.c|s/gve_destroy_queues(adapter, ntx, nrx);/gve_destroy_queues(adapter, ntx ? ntx - 1 : 0, nrx);/|scenario_setup_refused_after_register
@@ -210,7 +206,8 @@ R5 a refused queue destroy leaves the admin queue alive|gve_adminq.c|/^static vo
 R6 GQI segment address written to the packet descriptor|gve_datapath.c|s/seg->seg_addr   = htobe64(seg_off);/pkt->seg_addr = htobe64(seg_off);/|scenario_gqi_seg_desc
 R7 GQI segment descriptor of type STD|gve_datapath.c|s/seg->type_flags = GVE_TXD_SEG;/seg->type_flags = GVE_TXD_STD;/|scenario_gqi_seg_desc
 R8 GQI segment length of the first pbuf|gve_datapath.c|s/seg->seg_len    = htobe16(q->len);/seg->seg_len    = htobe16(p->len);/|scenario_gqi_seg_desc
-M1 DQO-RDA arms only while packets wait|gve_dqo.c|s/tx->head != tx->desc_tail))$/!tx->running \&\& !queue_empty(tx->br)))/|scenario_tx_irq_inflight
+L1 GQI arms only while packets wait|gve_datapath.c|s/^    if (!more)$/    if (!tx->running \&\& !more \&\& !queue_empty(tx->br))/|scenario_tx_irq_always
+L2 DQO arms only while packets wait|gve_dqo.c|s/^    if (!more)$/    if (!tx->running \&\& !more \&\& !queue_empty(tx->br))/|scenario_tx_irq_always
 F1 short page list takes any packet|gve_datapath.c|s/> tx->qpl_size)$/> tx->qpl_size \&\& 0)/|scenario_tx_short_qpl
 F2 QPL reserve without the ring end|gve_priv.h|s/(2 \* (GVE_TX_MAX_PKT_LEN/(1 * (GVE_TX_MAX_PKT_LEN/|scenario_tx_qpl_wrap_room
 F3 too long packet stops the queue|gve_datapath.c|s/return;     \/\* drop \*\/$/{ tx->running = false; return; }/|scenario_tx_too_long_waiting
