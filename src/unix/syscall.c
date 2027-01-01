@@ -1205,6 +1205,8 @@ static sysreturn getdents_internal(int fd, void *dirp, unsigned int count, boole
         rv = -ENOTDIR;
         goto out;
     }
+    if (f->fs->readdir && (rv = f->fs->readdir(f->fs, md, f->offset)) < 0)
+        goto out;
 
     int r = 0;
     int read_sofar = 0, written_sofar = 0;
