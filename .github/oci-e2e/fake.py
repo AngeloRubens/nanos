@@ -77,7 +77,8 @@ class H(BaseHTTPRequestHandler):
             md = {'region': 'eu-milan-1', 'canonicalRegionName': 'eu-milan-1',
                 'compartmentId': 'fakecompartment', 'id': 'fakeinstance', 'availabilityDomain': 'AD-1',
                 'hostname': 'fake'}
-            if SC == 'meta' and nth('md') == 1: del md['canonicalRegionName']
+            # The oci and ocifs klibs each fetch the metadata.
+            if SC == 'meta' and nth('md') <= 2: del md['canonicalRegionName']
             return self.reply(200, json.dumps(md).encode())
         if path.startswith('/opc/v2/identity/'):
             f = {'cert.pem': 'cert.pem', 'key.pem': 'key.pem', 'intermediate.pem': 'inter.pem'}[path.rsplit('/', 1)[1]]
