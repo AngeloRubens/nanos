@@ -334,7 +334,7 @@ struct gve_rx_desc {
 #define GVE_TX_MAX_DATA_DESCS   10
 #define GVE_TX_MAX_PKT_LEN      9216
 #define GVE_TX_MAX_QPL_BYTES    \
-    (2 * (GVE_TX_MAX_PKT_LEN + GVE_TX_MAX_DATA_DESCS * GVE_TX_PAD))
+    (1 * (GVE_TX_MAX_PKT_LEN + GVE_TX_MAX_DATA_DESCS * GVE_TX_PAD))
 #define GVE_TX_DOORBELL_BATCH   64     /* max packets per doorbell write */
 
 /* Completions retired per cleanup call. */
