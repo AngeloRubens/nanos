@@ -38,13 +38,13 @@ elif name == 'drain':
     sub(F, '    context ctx = current_context();\n    spin_lock(&fsf->lock);\n    if (!list_empty',
         '    context ctx = current_context();\n    spin_lock(&fsf->lock);\n'
         '    if (!ctx && !list_empty')
-elif name == 'recursion':
-    sub(F, '/* Writes of a file are serialized, as each one replaces',
-        'static void ocifs_write_start(ocifs_io io);\n\n'
-        '/* Writes of a file are serialized, as each one replaces')
-    sub(F, 'async_apply((thunk)&next->start);', 'ocifs_write_start(next);')
+elif name == 'hold':
+    sub(F, '        if (held) {\n', '        if (held && !held) {\n')
+elif name == 'requeue':
+    sub(F, '    if (discard) {\n', '    if (discard || !discard) {\n')
+elif name == 'directclose':
+    unapply('do not invoke the sent and error callbacks', 'src/net/direct.c')
 elif name == 'discard':
-    sub(F, 'ocifs_write_done(io, 0);', 'ocifs_write_done(io, -ENOENT);')
     sub(F, 'obj ? ocifs_status(-ENOMEM) : STATUS_OK', 'ocifs_status(obj ? -ENOMEM : -ENOENT)')
 elif name == 'short':
     sub(F, 'return start >= size || len >=', 'return start >= 0 * len || start >= size || len >=')
@@ -95,6 +95,8 @@ elif name == 'revert-large':
 elif name == 'revert-pages':
     sub(F, 'pageflags_minpage(pageflags_writable(pageflags_memory()))',
         'pageflags_writable(pageflags_memory())')
+    # The request body is sent itself, as before requests were retried.
+    sub(F, '(io->tries < OCIFS_RETRY_MAX) ?', '(io->tries < 0) ?')
 elif name == 'revert-tls':
     sub('klib/mbedtls.c', 'buffer b = allocate_buffer(&conn->out_heap, len);',
         'buffer b = wrap_buffer(&conn->out_heap, (void *)buf, len);')

@@ -14,8 +14,8 @@ if SC == 'short': store['short'] = b'S' * 65536
 if SC in ('stall', 'lower'): store.update({'fine': b'fine', 'blackhole': b'b'})
 if SC == 'stale': store['kept/f'] = b'y'
 if SC == 'biglist':
-    deep = 'big/' + 'a' * 250 + '/' + 'b' * 250 + '/' + 'c' * 250 + '/'
-    store.update({deep + '%04d' % i + 'n' * 240: b'n' for i in range(1000)})
+    deep = 'big/' + ('\u00e9' * 125 + '/') * 3
+    store.update({deep + '%04d' % i + '\u00e9' * 120: b'n' for i in range(1000)})
 T0 = time.time()
 def log(*a): print('%8.3f' % (time.time() - T0), *a, flush=True)
 
@@ -85,10 +85,11 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200, open(P + '/' + f, 'rb').read())
         if path == '/v1/x509':
             auths = nth('auth')
-            if SC == 'authstall' and auths == 2:
+            # Each of the two klibs gets its own token; their first refresh is not answered.
+            if SC == 'authstall' and auths in (3, 4):
                 log('x509 request', auths, 'never answered'); time.sleep(100000)
             b = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b'=').decode()
-            tok = b({'alg': 'RS256'}) + '.' + b({'exp': int(time.time()) + (70 if SC == 'authstall' and auths == 1 else 3600)}) + '.c2ln'
+            tok = b({'alg': 'RS256'}) + '.' + b({'exp': int(time.time()) + (70 if SC == 'authstall' and auths <= 2 else 3600)}) + '.c2ln'
             return self.reply(200, json.dumps({'token': tok}).encode())
         if path == '/n' or path == '/n/': return self.reply(200, b'"fakens"')
         if 'metrics' in path:
@@ -117,15 +118,18 @@ class H(BaseHTTPRequestHandler):
                 page = set(names[:limit])
                 res = {'objects': [o for o in objs if o['name'] in page], 'prefixes': sorted(pres & page)}
                 if len(names) > limit: res['nextStartWith'] = names[limit]
-                return self.reply(200, json.dumps(res, ensure_ascii=False).encode())
+                return self.reply(200, json.dumps(res, ensure_ascii=SC == 'biglist').encode())
             key = urllib.parse.unquote(parts[6])
             # As OCI, which sends only Content-Length and Content-Type capitalized.
             lm = [('last-modified', self.date_time_string()), ('etag', 'fake')]
             if m == 'PUT' and len(body) > 2097152 and os.path.exists(sys.argv[1] + '/reject'): return self.reply(403, b'{}')
             if SC == 'stall' and key == 'blackhole' and m == 'HEAD': time.sleep(100000)
-            if m == 'PUT' and body and (key == 'old' and SC in ('rename', 'unlink', 'trunc') or
-                                        key == 'sparse' and SC == 'stack'):
+            if m == 'PUT' and body and (key == 'old' and SC in ('rename', 'unlink', 'trunc')):
                 time.sleep(12)
+            if m == 'PUT' and body and SC == 'stack':
+                time.sleep(2)
+            if m == 'DELETE' and key == 'keep':
+                return self.reply(403, b'{}')
             if m == 'PUT' and SC == 'flaky' and body:
                 n = nth('flaky')
                 if n <= 2: return self.reply(503 if n == 1 else 429, b'{}')

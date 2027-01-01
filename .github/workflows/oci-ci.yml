@@ -112,11 +112,12 @@ jobs:
           - {name: trunc, scen: trunc, undo: '', expect: ''}
           - {name: trunc-without-drain, scen: trunc, undo: 'drain', expect: 'truncated'}
           - {name: truncpath, scen: truncpath, undo: '', expect: ''}
-          - {name: truncpath-without-truncpath, scen: truncpath, undo: 'truncpath', expect: 'truncate'}
+          - {name: truncpath-without-truncpath, scen: truncpath, undo: 'truncpath', expect: 'truncate_event'}
           - {name: short, scen: short, undo: '', expect: ''}
           - {name: short-without-short, scen: short, undo: 'short', expect: 'short_error'}
           - {name: stack, scen: stack, undo: '', expect: ''}
-          - {name: stack-without-recursion, scen: stack, undo: 'recursion', expect: 'crash'}
+          - {name: stack-without-hold, scen: stack, undo: 'hold', expect: 'unlink_prompt'}
+          - {name: stack-without-requeue, scen: stack, undo: 'requeue', expect: 'kept'}
           - {name: stack-without-discard, scen: stack, undo: 'discard', expect: 'deleted_fsync'}
           - {name: flaky, scen: flaky, undo: '', expect: ''}
           - {name: flaky-without-putretry, scen: flaky, undo: 'putretry', expect: 'flaky_write'}
@@ -128,6 +129,7 @@ jobs:
           - {name: stale-without-stale, scen: stale, undo: 'stale', expect: 'stale_after'}
           - {name: stall, scen: stall, undo: '', expect: ''}
           - {name: stall-without-timeout, scen: stall, undo: 'timeout', expect: 'hang'}
+          - {name: stall-without-directclose, scen: stall, undo: 'directclose', expect: 'crash'}
           - {name: authstall, scen: authstall, undo: '', expect: ''}
           - {name: authstall-without-timeout, scen: authstall, undo: 'timeout', expect: 'write_after_stalled_refresh'}
           - {name: oom, scen: oom, undo: '', expect: ''}

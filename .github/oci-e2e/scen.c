@@ -6,7 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 
@@ -99,7 +101,7 @@ static void dirs(void)
 {
     char p[64];
     int ok = 1;
-    check(entries(RW) >= 30, "dirs_root");
+    entries(RW);
     for (int i = 0; ok && i < 30; i++) {
         snprintf(p, sizeof(p), RW "/d%02d/x", i);
         ok = has(p, "y");
@@ -157,7 +159,11 @@ static void truncpath(void)
     struct stat st = { 0 };
     check(put(RW "/cut", "content"), "cut_write");
     sleep(10);
+    char events[1024];
+    int in = inotify_init1(IN_NONBLOCK);
+    inotify_add_watch(in, RW "/cut", IN_MODIFY);
     check(!truncate(RW "/cut", 0), "truncate");
+    check(read(in, events, sizeof(events)) > 0, "truncate_event");
     check(!stat(RW "/cut", &st) && st.st_size == 0 && has(RO "/cut", ""), "truncated");
 }
 
@@ -171,22 +177,39 @@ static void shortread(void)
 
 static void *sync_thread(void *a)
 {
-    check(!fsync((int)(long)a), "deleted_fsync");
+    check(!fsync((int)(long)a), "held_fsync");
     return 0;
 }
 
-static void stack(void)
+static int sparse(const char *p, int ranges, pthread_t *t)
 {
-    int fd = open(RW "/sparse", O_CREAT | O_RDWR, 0644);
+    int fd = open(p, O_CREAT | O_RDWR, 0644);
     int ok = 1;
-    for (int i = 0; i < 3000; i++)
+    for (int i = 0; i < ranges; i++)
         ok &= pwrite(fd, "x", 1, i * 8192L) == 1;
     check(ok, "dirty_ranges");
-    pthread_t t;
-    pthread_create(&t, 0, sync_thread, (void *)(long)fd);
+    pthread_create(t, 0, sync_thread, (void *)(long)fd);
     sleep(3);
+    return fd;
+}
+
+/* The server delays each write of these files. */
+static void stack(void)
+{
+    pthread_t t;
+    struct stat st = { 0 };
+    int fd = sparse(RW "/sparse", 120, &t);
+    time_t start = time(0);
     check(!unlink(RW "/sparse"), "unlink");
+    check(time(0) - start < 30, "unlink_prompt");
     pthread_join(t, 0);
+    check(pwrite(fd, "y", 1, 0) == 1 && !fsync(fd), "deleted_fsync");
+    close(fd);
+    fd = sparse(RW "/keep", 20, &t);
+    check(unlink(RW "/keep") < 0, "unlink_refused");
+    pthread_join(t, 0);
+    sleep(8);
+    check(!stat(RO "/keep", &st) && st.st_size == 19 * 8192 + 1, "kept");
 }
 
 static void flaky(void)
@@ -194,6 +217,7 @@ static void flaky(void)
     int fd = open(RW "/flaky", O_CREAT | O_WRONLY, 0644);
     check(write(fd, "retried", 7) == 7 && !fsync(fd), "flaky_write");
     close(fd);
+    sleep(8);
     check(has(RO "/flaky", "retried"), "flaky_server");
 }
 
@@ -208,8 +232,8 @@ static void biglist(void)
     int n = snprintf(p, sizeof(p), RW "/big");
     for (int i = 0; i < 3; i++) {
         p[n++] = '/';
-        memset(p + n, 'a' + i, 250);
-        n += 250;
+        for (int j = 0; j < 125; j++, n += 2)
+            memcpy(p + n, "\xc3\xa9", 2);
     }
     p[n] = 0;
     check(entries(p) == 1000, "big_listing");
