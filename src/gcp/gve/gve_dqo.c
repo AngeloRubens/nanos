@@ -176,17 +176,19 @@ static boolean gve_tx_room_dqo(gve_tx_dqo_queue tx)
            tx->qpl_free_slots >= GVE_TX_MAX_DATA_DESCS;
 }
 
-/* Ask for an interrupt on the next completion.  Returns true if one arrived
- * before the interrupt was armed. */
+/* Arm the interrupt if a handler has masked it.  Returns true if a completion
+ * arrived before it was armed. */
 static boolean gve_tx_irq_arm_dqo(gve_tx_dqo_queue tx)
 {
     u32 db = tx->irq_db_idx * sizeof(u32);
-    if (!__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&tx->irq_armed, true, __ATOMIC_RELAXED);
-        write_barrier();
-        pci_bar_write_4(&tx->adapter->db_bar, db,
-                        GVE_DQO_ITR_ENABLE | GVE_DQO_ITR_NO_UPDATE);
-    }
+    /* Armed: the device raises it for what it completes from now on, and a
+     * send has no doorbell to write. */
+    if (__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE))
+        return false;
+    __atomic_store_n(&tx->irq_armed, true, __ATOMIC_RELAXED);
+    write_barrier();
+    pci_bar_write_4(&tx->adapter->db_bar, db,
+                    GVE_DQO_ITR_ENABLE | GVE_DQO_ITR_NO_UPDATE);
     memory_barrier();
     u16 itg = tx->compl[tx->compl_head & tx->mask].id_type_gen;
     if (!!(itg & GVE_DQO_COMPL_GEN_BIT) != tx->expected_gen)
@@ -238,10 +240,9 @@ static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
                         tx->db_idx * sizeof(u32),
                         tx->head & tx->mask);
     }
-    /* Completions are wanted while packets wait and, with raw addressing,
-     * while any is in flight: lwIP does not retransmit a pbuf we still hold. */
-    if (!more && (adapter->dqo_qpl ? !tx->running && !queue_empty(tx->br) :
-                  tx->head != tx->desc_tail))
+    /* As in Linux gve, the interrupt stays enabled, whether or not packets
+     * wait: after a handler, the drain cleans and arms it again. */
+    if (!more)
         more = gve_tx_irq_arm_dqo(tx);
     return more;
 }

@@ -141,16 +141,18 @@ static boolean gve_tx_room_gqi(gve_tx_queue tx)
                    tx->qpl_size);
 }
 
-/* Ask for an interrupt on the next completion.  Returns true if one arrived
- * before the interrupt was armed. */
+/* Arm the interrupt if a handler has masked it.  Returns true if a completion
+ * arrived before it was armed. */
 static boolean gve_tx_irq_arm_gqi(gve_tx_queue tx)
 {
-    if (!__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&tx->irq_armed, true, __ATOMIC_RELAXED);
-        write_barrier();
-        pci_bar_write_4(&tx->adapter->db_bar, tx->irq_db_idx * sizeof(u32),
-                        GVE_IRQ_ACK | GVE_IRQ_EVENT);
-    }
+    /* Armed: the device raises it for what it completes from now on, and a
+     * send has no doorbell to write. */
+    if (__atomic_load_n(&tx->irq_armed, __ATOMIC_ACQUIRE))
+        return false;
+    __atomic_store_n(&tx->irq_armed, true, __ATOMIC_RELAXED);
+    write_barrier();
+    pci_bar_write_4(&tx->adapter->db_bar, tx->irq_db_idx * sizeof(u32),
+                    GVE_IRQ_ACK | GVE_IRQ_EVENT);
     memory_barrier();
     if (be32toh(tx->adapter->event_counters[tx->event_counter_idx]) ==
             tx->tail)
@@ -204,10 +206,9 @@ static boolean gve_tx_drain_gqi(gve_tx_queue tx)
                         tx->db_idx * sizeof(u32),
                         htobe32(tx->head));
     }
-    /* Completions are wanted while packets wait and, with raw addressing,
-     * while any is in flight: lwIP does not retransmit a pbuf we still hold. */
-    if (!more && (qpl ? !tx->running && !queue_empty(tx->br) :
-                  tx->head != tx->tail))
+    /* As in Linux gve, the interrupt stays enabled, whether or not packets
+     * wait: after a handler, the drain cleans and arms it again. */
+    if (!more)
         more = gve_tx_irq_arm_gqi(tx);
     return more;
 }
