@@ -1371,6 +1371,7 @@ static tuple ocifs_fetch(ocifs_volume vol, ocifs_object dir, string name)
     return md;
 }
 
+/* A lookup cannot return an error code, so server errors are reported as ENOENT. */
 static tuple ocifs_lookup(filesystem fs, tuple parent, string name)
 {
     ocifs_volume vol = (ocifs_volume)fs;
