@@ -314,7 +314,8 @@ static void gve_watchdog_gqi_kick(gve adapter, u32 kicked)
 {
     for (u32 i = 0; i < adapter->num_queues; i++) {
         gve_tx_queue tx = &adapter->tx[i];
-        if (!tx->stuck && !(kicked & (1u << i)) && tx->head != tx->tail)
+        if (!tx->stuck && !(kicked & (1u << i)) &&
+            gve_load32(&tx->head) != gve_load32(&tx->tail))
             async_apply((thunk)&tx->enqueue_task);
     }
     for (u32 i = 0; i < adapter->num_queues; i++) {
