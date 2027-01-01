@@ -1,7 +1,7 @@
 /*
  * gVNIC DQO TX and RX paths.  Descriptors and doorbells are little-endian,
  * doorbells carry masked ring indices and completions are found by their
- * generation bit.
+ * generation bit.  DQO-QPL bounce-copies payloads through registered pages.
  */
 
 #include "gve_priv.h"
@@ -12,6 +12,15 @@ static void gve_tx_dqo_retire(gve_tx_dqo_queue tx, u16_t tag)
     tx->desc_tail += tx->seg_counts[tag];
     tx->seg_counts[tag] = 0;
     tx->tx_timestamps[tag] = 0;
+    if (tx->adapter->dqo_qpl) {
+        for (u8 k = 0; k < tx->tag_qpl_n[tag]; k++) {
+            tx->qpl_slot_list[tx->qpl_slot_tail] = tx->tag_qpl_slots[tag][k];
+            if (++tx->qpl_slot_tail == tx->qpl_num_slots)
+                tx->qpl_slot_tail = 0;
+            tx->qpl_free_slots++;
+        }
+        tx->tag_qpl_n[tag] = 0;
+    }
     if (tx->pending[tag]) {
         pbuf_free(tx->pending[tag]);
         tx->pending[tag] = NULL;
@@ -73,37 +82,64 @@ static boolean gve_tx_dqo_cleanup(gve_tx_dqo_queue tx)
  */
 static void gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
 {
-    int seg_count = 0;
-    for (struct pbuf *q = p; q != NULL; q = q->next)
-        seg_count++;
+    boolean qpl = tx->adapter->dqo_qpl;
 
-    u32 total_descs = 1 + seg_count;    /* a context descriptor first */
+    /* QPL: no room is reserved for a longer packet: drop. */
+    if (qpl && p->tot_len > GVE_TX_MAX_PKT_LEN) {
+        pbuf_free(p);
+        return;
+    }
 
     u16_t tag = tx->free_tags[tx->tags_ntu & tx->mask];
     tx->tags_ntu++;
 
+    u32 first = tx->head;
     struct gve_tx_ctx_desc_dqo *ctx =
         (struct gve_tx_ctx_desc_dqo *)&tx->desc[tx->head & tx->mask];
     zero(ctx, sizeof(*ctx));
     ctx->cmd_dtype = GVE_DQO_TX_DTYPE_CTX;
     tx->head++;
 
-    for (struct pbuf *q = p; q != NULL; q = q->next) {
+    /* RDA: a descriptor per pbuf.  QPL: the packet is copied into as many
+     * bounce slots as it needs, whatever its pbufs, as Linux does. */
+    struct pbuf *q = p;
+    u16 copied = 0;
+    boolean eop;
+    do {
         u32 slot = tx->head & tx->mask;
         struct gve_tx_pkt_desc_dqo *desc = &tx->desc[slot];
+        u16 len;
 
-        desc->buf_addr    = physical_from_virtual(q->payload);
+        if (qpl) {
+            /* Slots are recorded per tag and returned on retire. */
+            u16 sid = tx->qpl_slot_list[tx->qpl_slot_head];
+            if (++tx->qpl_slot_head == tx->qpl_num_slots)
+                tx->qpl_slot_head = 0;
+            tx->qpl_free_slots--;
+            tx->tag_qpl_slots[tag][tx->tag_qpl_n[tag]++] = sid;
+            u64 offset = (u64)sid * GVE_DQO_BUF_SIZE;
+            len = pbuf_copy_partial(p, (u8 *)tx->qpl_base + offset,
+                                    GVE_DQO_BUF_SIZE, copied);
+            copied += len;
+            eop = copied == p->tot_len;
+            desc->buf_addr = tx->qpl_base_phys + offset;
+        } else {
+            desc->buf_addr = physical_from_virtual(q->payload);
+            len = q->len;
+            q = q->next;
+            eop = !q;
+        }
         desc->dtype_flags = GVE_DQO_TX_DTYPE_PKT;
         desc->reserved0   = 0;
         desc->reserved1   = 0;
         desc->compl_tag   = tag;
-        desc->buf_size    = (u16_t)(q->len);
+        desc->buf_size    = len;
 
-        if (q->next == NULL)
+        if (eop)
             desc->dtype_flags |= GVE_DQO_TX_EOP;
 
         tx->head++;
-    }
+    } while (!eop);
 
     /* Keep DESC completions sparse. */
     u32 last_desc_idx = (tx->head - 1) & tx->mask;
@@ -113,8 +149,14 @@ static void gve_tx_write_dqo(gve_tx_dqo_queue tx, struct pbuf *p)
         tx->last_re_idx = last_desc_idx;
     }
 
-    tx->pending[tag]       = p;              /* ref from br-enqueue */
-    tx->seg_counts[tag]    = (u16_t)total_descs;
+    /* QPL: the payload was copied, nothing stays pending. */
+    if (qpl) {
+        tx->pending[tag] = NULL;
+        pbuf_free(p);          /* payload copied into the QPL; pbuf done */
+    } else {
+        tx->pending[tag] = p;                /* ref from br-enqueue */
+    }
+    tx->seg_counts[tag]    = (u16_t)(tx->head - first);
     tx->tx_timestamps[tag] = now(CLOCK_ID_MONOTONIC);
 }
 
@@ -130,7 +172,8 @@ static boolean gve_tx_room_dqo(gve_tx_dqo_queue tx)
     u32 inflight = complq - (u32)(tx->tags_ntc - tx->tags_ntu);
     if (inflight >= gve_tx_dqo_max_inflight(tx->mask))
         return false;
-    return true;
+    return !tx->adapter->dqo_qpl ||
+           tx->qpl_free_slots >= GVE_TX_MAX_DATA_DESCS;
 }
 
 /* Ask for an interrupt on the next completion.  Returns true if one arrived
@@ -195,9 +238,10 @@ static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
                         tx->db_idx * sizeof(u32),
                         tx->head & tx->mask);
     }
-    /* Completions are wanted while any packet is in flight: lwIP does not
-     * retransmit a pbuf we still hold. */
-    if (!more && tx->head != tx->desc_tail)
+    /* Completions are wanted while packets wait and, with raw addressing,
+     * while any is in flight: lwIP does not retransmit a pbuf we still hold. */
+    if (!more && (adapter->dqo_qpl ? !tx->running && !queue_empty(tx->br) :
+                  tx->head != tx->desc_tail))
         more = gve_tx_irq_arm_dqo(tx);
     return more;
 }
@@ -257,17 +301,23 @@ void gve_rx_dqo_fill(gve_rx_dqo_queue rx)
             break;
 
         u16 buf_id = rx->free_ids[rx->next_to_use & rx->mask];
-        struct pbuf *pb = pbuf_alloc(PBUF_RAW, GVE_DQO_BUF_SIZE, PBUF_RAM);
-        if (!pb)
-            break;
-        rx->pbufs[buf_id] = pb;
+        u64 buf_addr;
+        if (adapter->dqo_qpl) {
+            buf_addr = rx->qpl_base_phys + (u64)buf_id * GVE_DQO_BUF_SIZE;
+        } else {
+            struct pbuf *pb = pbuf_alloc(PBUF_RAW, GVE_DQO_BUF_SIZE, PBUF_RAM);
+            if (!pb)
+                break;
+            rx->pbufs[buf_id] = pb;
+            buf_addr = physical_from_virtual(pb->payload);
+        }
         rx->next_to_use++;
 
         struct gve_rx_buf_desc_dqo *bd = &rx->buf_ring[rx->buf_head & rx->mask];
         bd->buf_id          = buf_id;
         bd->reserved0       = 0;
         bd->reserved1       = 0;
-        bd->buf_addr        = physical_from_virtual(pb->payload);
+        bd->buf_addr        = buf_addr;
         bd->header_buf_addr = 0;
         bd->reserved2       = 0;
 
@@ -355,33 +405,55 @@ closure_func_basic(thunk, void, gve_rx_dqo_service)
 
             if (rx->drop_pkt) {
                 /* Recycle the rest of a dropped packet. */
-                inp = rx->pbufs[buf_id];
-                if (inp) {
-                    rx->pbufs[buf_id] = NULL;
+                if (adapter->dqo_qpl) {
                     rx->free_ids[rx->next_to_clean & rx->mask] = buf_id;
                     rx->next_to_clean++;
-                    pbuf_free(inp);
+                } else {
+                    inp = rx->pbufs[buf_id];
+                    if (inp) {
+                        rx->pbufs[buf_id] = NULL;
+                        rx->free_ids[rx->next_to_clean & rx->mask] = buf_id;
+                        rx->next_to_clean++;
+                        pbuf_free(inp);
+                    }
                 }
                 if (eop)
                     rx->drop_pkt = false;
                 goto advance;
             }
 
-            inp = rx->pbufs[buf_id];
-            /* Spurious completion: no buffer posted. */
-            if (!inp)
-                goto advance;
-            /* Release the slot and the ID before net_if->input(). */
-            rx->pbufs[buf_id] = NULL;
-            rx->free_ids[rx->next_to_clean & rx->mask] = buf_id;
-            rx->next_to_clean++;
-            if (rx_err) {
-                gve_debug("DQO RX: rx_error 0x%x, dropping", c->err_flags);
-                pbuf_free(inp);
-                gve_rx_dqo_drop_pkt(rx, !eop);
-                goto advance;
+            if (adapter->dqo_qpl) {
+                rx->free_ids[rx->next_to_clean & rx->mask] = buf_id;
+                rx->next_to_clean++;
+                if (rx_err || pkt_len == 0) {
+                    gve_rx_dqo_drop_pkt(rx, !eop);
+                    goto advance;
+                }
+                inp = pbuf_alloc(PBUF_RAW, pkt_len, PBUF_RAM);
+                if (!inp) {
+                    gve_rx_dqo_drop_pkt(rx, !eop);
+                    goto advance;
+                }
+                pbuf_take(inp,
+                          (u8 *)rx->qpl_base + (u64)buf_id * GVE_DQO_BUF_SIZE,
+                          pkt_len);
+            } else {
+                inp = rx->pbufs[buf_id];
+                /* Spurious completion: no buffer posted. */
+                if (!inp)
+                    goto advance;
+                /* Release the slot and the ID before net_if->input(). */
+                rx->pbufs[buf_id] = NULL;
+                rx->free_ids[rx->next_to_clean & rx->mask] = buf_id;
+                rx->next_to_clean++;
+                if (rx_err) {
+                    gve_debug("DQO RX: rx_error 0x%x, dropping", c->err_flags);
+                    pbuf_free(inp);
+                    gve_rx_dqo_drop_pkt(rx, !eop);
+                    goto advance;
+                }
+                inp->len = inp->tot_len = pkt_len;
             }
-            inp->len = inp->tot_len = pkt_len;
 
             if (rx->ctx_head == NULL)
                 rx->ctx_head = inp;
