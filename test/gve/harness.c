@@ -525,6 +525,25 @@ u16 pbuf_clen(const struct pbuf *p)
     return n;
 }
 
+u16_t pbuf_copy_partial(const struct pbuf *p, void *data, u16_t len,
+                        u16_t offset)
+{
+    u16_t copied = 0;
+    for (; p && copied < len; p = p->next) {
+        if (offset >= p->len) {
+            offset -= p->len;
+            continue;
+        }
+        u16_t n = MIN(p->len - offset, len - copied);
+        /* Bytewise: runtime_memcpy reads whole words past an unaligned source. */
+        for (u16_t i = 0; i < n; i++)
+            ((u8 *)data)[copied + i] = ((u8 *)p->payload)[offset + i];
+        copied += n;
+        offset = 0;
+    }
+    return copied;
+}
+
 struct pbuf *pbuf_clone(int layer, int type, struct pbuf *p)
 {
     struct pbuf *q = pbuf_alloc(layer, p->tot_len, type);
@@ -3817,39 +3836,6 @@ static void scenario_rx_fixed_buffer_split(void)
         CHECK(pbuf_chain_len(g_last_input) == 4, "GQI chain has 4 buffers");
         if (g_last_input) pbuf_free(g_last_input);
     }
-}
-
-/* Scenario 51: DQO-QPL drops a segment larger than a bounce slot and the queue
- * stays usable. */
-static void scenario_tx_qpl_oversize(void)
-{
-    rprintf("scenario_tx_qpl_oversize\n");
-    gve adapter = make_adapter();
-    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
-    make_tx_dqo_mode(adapter, tx, 256, true);      /* DQO-QPL */
-    int live_before = pbufs_live;
-    int free0 = (int)(tx->tags_ntc - tx->tags_ntu);
-    u32 slots0 = tx->qpl_free_slots;
-
-    struct pbuf *p = make_pkt(GVE_DQO_BUF_SIZE + 1000);   /* 3 KB > 2 KB slot */
-    err_t e = gve_linkoutput_dqo(&adapter->ndev.n, p);
-    CHECK(e == ERR_OK, "QPL oversize linkoutput accepts then drops, returns OK");
-    CHECK(tx->head == 0, "no descriptors written for the oversize segment");
-    CHECK((int)(tx->tags_ntc - tx->tags_ntu) == free0, "no tag consumed");
-    CHECK(tx->qpl_free_slots == slots0, "no bounce slot taken");
-    CHECK(tx->running == true, "queue not wedged by the oversize drop");
-    CHECK(p->ref == 1, "driver released its ref on the dropped segment");
-
-    /* the queue still works: a normal packet goes through afterwards. */
-    struct pbuf *q = make_pkt(128);
-    u16 tag = send_pkt(tx, adapter, q);
-    CHECK(tx->head == 2, "a normal packet sends after the oversize drop");
-    dqo_dev_complete_pkt(&the_dev, tag, GVE_DQO_COMPL_TYPE_PKT);
-    run_cleanup(tx);
-
-    pbuf_free(p);
-    pbuf_free(q);
-    CHECK(pbufs_live == live_before, "no leak across oversize drop + normal send");
 }
 
 /* Scenario 53: a ring-size backoff does not shrink later setups. */
@@ -9652,6 +9638,162 @@ static void scenario_tx_stop_after_write(void)
     total_processors = saved_tp;
 }
 
+/* GQI-QPL with a short page list: what may not fit is dropped. */
+static void scenario_tx_short_qpl(void)
+{
+    rprintf("scenario_tx_short_qpl\n");
+    int saved_tp = total_processors;
+    gve a = h_tx_bring_up(0);
+    gve_tx_queue tx = &a->tx[0];
+    tx->qpl_size = 8192;
+    u16 limit = 8192 / 2 - GVE_TX_MAX_DATA_DESCS * GVE_TX_PAD;
+    struct pbuf *p = make_pkt(limit + 1);
+    a->ndev.n.linkoutput(&a->ndev.n, p);
+    CHECK(tx->head == 0 && tx->running && queue_empty(tx->br) && p->ref == 1,
+          "a packet that may not fit is dropped (head %u)", tx->head);
+    pbuf_free(p);
+    p = make_pkt(limit);
+    a->ndev.n.linkoutput(&a->ndev.n, p);
+    CHECK(tx->head == 1, "a packet at the limit is sent");
+    pbuf_free(p);
+    total_processors = saved_tp;
+}
+
+/* A queue resumes only when a largest packet fits, wherever the ring wraps:
+ * every packet is intact when the device reads it. */
+static void scenario_tx_qpl_wrap_room(void)
+{
+    rprintf("scenario_tx_qpl_wrap_room\n");
+    int saved_tp = total_processors;
+    gve a = h_tx_bring_up(0);
+    gve_tx_queue tx = &a->tx[0];
+    CHECK(tx->qpl_size >= 32 * 1024, "page list of the model");
+    tx->qpl_size = 32 * 1024;
+    static const u16 len[] = { 704, 9216, 9216, 4480, 9216 };
+    for (int i = 0; i < 5; i++) {
+        struct pbuf *p = make_pkt(len[i]);
+        runtime_memset(p->payload, 'a' + i, len[i]);
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        pbuf_free(p);
+    }
+    u32 fetch = 0;
+    for (int i = 0; i < 5 && fetch != tx->head; i++) {
+        struct gve_tx_pkt_desc *d = &tx->desc[fetch & tx->mask].pkt;
+        u8 *data = (u8 *)tx->qpl_base + be64toh(d->seg_addr);
+        int bad = 0;
+        for (int j = 0; j < len[i]; j++)
+            bad += data[j] != 'a' + i;
+        CHECK(be16toh(d->len) == len[i] && !bad,
+              "packet %d: %d bytes overwritten in flight", i, bad);
+        fetch += d->desc_cnt;
+        a->event_counters[tx->event_counter_idx] = htobe32(fetch);
+        apply(h_enqueue_task(a));
+    }
+    CHECK(fetch == 5, "%u of 5 packets sent", fetch);
+    total_processors = saved_tp;
+}
+
+/* A packet dropped as too long does not stop the queue: with others waiting
+ * behind it and nothing in flight, no completion would restart it. */
+static void scenario_tx_too_long_waiting(void)
+{
+    rprintf("scenario_tx_too_long_waiting\n");
+    int saved_tp = total_processors;
+    gve a = h_tx_bring_up(0);
+    o_fetch = o_cq = o_next = o_top = 0;
+    o_sent = o_late = 0;
+    for (int i = 0; i < 1000 && o_running(a); i++) {
+        struct pbuf *p = o_pkt(1, GVE_TX_MAX_PKT_LEN);
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        pbuf_free(p);
+    }
+    struct pbuf *p = o_pkt(2, 10000);
+    a->ndev.n.linkoutput(&a->ndev.n, p);
+    pbuf_free(p);
+    o_send(a);
+    u32 head = o_head(a);
+    CHECK(queue_length(h_br(a)) == 2, "two packets wait");
+    while (o_fetch != a->tx[0].head)
+        o_step(a);              /* all complete before the drain runs */
+    apply(h_enqueue_task(a));
+    CHECK(o_head(a) == head + 1 && queue_empty(h_br(a)),
+          "the packet behind the dropped one is sent (%d waiting)",
+          (int)queue_length(h_br(a)));
+    total_processors = saved_tp;
+}
+
+/* A hung device is detected on a ring whose in-flight limit is under the
+ * flat threshold. */
+static void scenario_watchdog_small_ring(void)
+{
+    rprintf("scenario_watchdog_small_ring\n");
+    int saved_tp = total_processors;
+    gve a = h_tx_bring_up(GVE_DEV_OPT_ID_DQO_RDA);
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    for (int i = 0; i < 1000 && tx->running; i++)
+        o_send(a);
+    u32 inflight = tx->mask + 1 - (tx->tags_ntc - tx->tags_ntu);
+    CHECK(!tx->running && inflight <= GVE_TX_STUCK_THRESHOLD,
+          "in-flight limit under the flat threshold (%u)", inflight);
+    timestamp old = now(CLOCK_ID_MONOTONIC) -
+        milliseconds(GVE_TX_WATCHDOG_MS + 1000);
+    for (u32 i = 0; i <= tx->mask; i++)
+        if (tx->tx_timestamps[i])
+            tx->tx_timestamps[i] = old;
+    wd_tick_deferred(a);
+    CHECK(tx->stuck, "the hung queue is detected");
+    sched_reset();
+    total_processors = saved_tp;
+}
+
+/* DQO-QPL: a buffer longer than a bounce slot, and a copied long chain, go
+ * out over several slots, byte for byte.  Too long packets are dropped. */
+static void scenario_tx_qpl_split(void)
+{
+    rprintf("scenario_tx_qpl_split\n");
+    int saved_tp = total_processors;
+    static const struct { int nseg; u16 len; int slots; } t[] = {
+        { 1, 2048, 1 }, { 1, 5000, 3 }, { 11, 304, 2 }, { 10, 920, 5 },
+        { 1, GVE_TX_MAX_PKT_LEN, 5 }, { 1, GVE_TX_MAX_PKT_LEN + 1, 0 },
+    };
+    gve a = h_tx_bring_up(GVE_DEV_OPT_ID_DQO_QPL);
+    gve_tx_dqo_queue tx = &a->tx_dqo[0];
+    u32 slots0 = tx->qpl_free_slots;
+    int live = pbufs_live;
+    o_fetch = o_cq = 0;
+    for (int i = 0; i < (int)(sizeof(t) / sizeof(t[0])); i++) {
+        struct pbuf *p = o_pkt(t[i].nseg, t[i].len);
+        int off = 0;
+        for (struct pbuf *q = p; q; q = q->next)
+            for (int j = 0; j < q->len; j++)
+                ((u8 *)q->payload)[j] = off++ % 251;
+        u32 head = tx->head;
+        a->ndev.n.linkoutput(&a->ndev.n, p);
+        int n = 0, bytes = 0, bad = 0;
+        for (u32 s = head; s != tx->head; s++) {
+            struct gve_tx_pkt_desc_dqo *d = &tx->desc[s & tx->mask];
+            if ((d->dtype_flags & 0x1f) != GVE_DQO_TX_DTYPE_PKT)
+                continue;
+            u8 *data = pointer_from_u64(d->buf_addr);
+            for (int j = 0; j < d->buf_size; j++)
+                bad += data[j] != bytes++ % 251;
+            n++;
+            bad += !(d->dtype_flags & GVE_DQO_TX_EOP) != (s + 1 != tx->head);
+        }
+        CHECK(n == t[i].slots && bytes == (n ? p->tot_len : 0) && !bad,
+              "case %d: %d slots, %d bytes, %d wrong", i, n, bytes, bad);
+        CHECK(tx->qpl_free_slots == slots0 - t[i].slots && tx->running,
+              "case %d: slots taken", i);
+        pbuf_free(p);
+        o_step(a);
+        apply(h_enqueue_task(a));
+        CHECK(tx->qpl_free_slots == slots0 && tx->head == tx->desc_tail,
+              "case %d: slots and descriptors returned", i);
+    }
+    CHECK(pbufs_live == live, "no leak (%d)", pbufs_live - live);
+    total_processors = saved_tp;
+}
+
 /* Sends to a stopped queue do not arm an armed interrupt again. */
 static void scenario_tx_irq_once(void)
 {
@@ -9885,7 +10027,6 @@ int main(int argc, char **argv)
         S(scenario_dqo_rx_more),
         S(scenario_teardown_held),
         S(scenario_rx_fixed_buffer_split),
-        S(scenario_tx_qpl_oversize),
         S(scenario_ring_size_restore),
         S(scenario_gqi_qpl_big_rings),
         S(scenario_setup_dev_status_error),
@@ -9907,6 +10048,11 @@ int main(int argc, char **argv)
         S(scenario_tx_irq_race),
         S(scenario_tx_irq_turnup_mask),
         S(scenario_tx_order),
+        S(scenario_tx_short_qpl),
+        S(scenario_tx_qpl_wrap_room),
+        S(scenario_tx_too_long_waiting),
+        S(scenario_watchdog_small_ring),
+        S(scenario_tx_qpl_split),
         S(scenario_tx_worst_case),
         S(scenario_tx_too_large),
         S(scenario_tx_stop_after_write),
