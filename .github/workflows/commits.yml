@@ -1,0 +1,44 @@
+name: Each commit builds
+on:
+  push:
+    branches:
+      - 'check/pr2205v2-ci'
+env:
+  PKGS: nasm qemu-system-x86 ent ruby golang-go
+jobs:
+  commit:
+    name: c${{ matrix.c.n }} ${{ matrix.t }} ${{ matrix.v }} expect ${{ (matrix.v == 'with' || (matrix.t == 'io_uring' && matrix.c.n != 1)) && 'pass' || 'fail' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        c: [{n: 1, sha: 7cde284c95808ccaf498a10b4b8436bd30d1cfd9}, {n: 2, sha: 68068d66638fa222ec23f9a73a19c923fbc4901b}, {n: 3, sha: 45fae9bd9deda30bef48b63409fab05e2f36f3b6}]
+        t: [mmap, io_uring]
+        v: [with, without]
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: Check out the commit
+      run: |
+        git checkout -q ${{ matrix.c.sha }}
+        git log -1 --format='%H %s'
+        if [ ${{ matrix.v }} = without ]; then git checkout HEAD~1 -- src/unix/mmap.c; fi
+        git diff --cached --stat | cat
+    - name: Install tools
+      run: sudo apt-get update && sudo apt-get install -y $PKGS
+    - name: Build image
+      run: make -j4 TARGET=${{ matrix.t }} image
+    - name: Run the test and compare with the expected result
+      timeout-minutes: 10
+      env:
+        EXPECT: ${{ (matrix.v == 'with' || (matrix.t == 'io_uring' && matrix.c.n != 1)) && 'pass' || 'fail' }}
+      run: |
+        set +e
+        timeout 480 make VCPUS=2 run-noaccel TARGET=${{ matrix.t }} > run.log 2>&1
+        rc=$?
+        tail -n 15 run.log
+        if [ $rc -eq 0 ]; then got=pass; else got=fail; fi
+        echo "RESULT rc=$rc got=$got expected=$EXPECT"
+        [ $got = $EXPECT ]

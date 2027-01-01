@@ -1,0 +1,85 @@
+name: Revert and aarch64
+on:
+  push:
+    branches:
+      - 'check/pr2205v2-ci'
+env:
+  PKGS: nasm qemu-system-x86 ent ruby golang-go
+jobs:
+  revert:
+    name: x86 revert ${{ matrix.r }} ${{ matrix.t }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {r: whole, t: mmap}
+          - {r: whole, t: io_uring}
+          - {r: msync, t: mmap}
+          - {r: mremap-old, t: mmap}
+          - {r: mremap-grow, t: mmap}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: Take the correction out and keep the tests
+      run: |
+        if [ "${{ matrix.r }}" = whole ]; then git checkout e6dd265e79e4f55f080189b34e7a41fc667214d8 -- src/unix/mmap.c; else python3 .github/revert.py ${{ matrix.r }}; fi
+        git diff --stat | cat; git diff --cached --stat | cat
+    - name: Install tools
+      run: sudo apt-get update && sudo apt-get install -y $PKGS
+    - name: Build image
+      run: make -j4 image
+    - name: Run (this job is green only if the test fails)
+      timeout-minutes: 10
+      run: |
+        set +e
+        make VCPUS=2 run-noaccel TARGET=${{ matrix.t }} > run.log 2>&1
+        rc=$?
+        tail -n 12 run.log
+        if [ $rc -eq 0 ]; then echo "the test passed without the correction"; exit 1; fi
+        echo "the test failed without the correction, rc=$rc"
+  arm64:
+    name: aarch64 ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [fix, revert]
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: The revert variant takes src/unix/mmap.c from before the change
+      if: matrix.variant == 'revert'
+      run: |
+        git checkout e6dd265e79e4f55f080189b34e7a41fc667214d8 -- src/unix/mmap.c
+        git diff --cached --stat | cat
+    - name: Install tools
+      run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-system-arm ent xxd ruby rustc
+    - name: Target root
+      run: |
+        mkdir target-root && cd target-root
+        wget -q https://storage.googleapis.com/testmisc/arm64-target-root.tar.gz
+        sudo tar --exclude=dev/* -xzf arm64-target-root.tar.gz
+    - name: Runtime tests on aarch64 (TCG); the revert variant is green only if they fail
+      run: |
+        export NANOS_TARGET_ROOT=$PWD/target-root
+        fails=0
+        for t in mmap io_uring; do
+          echo "=== BEGIN $t ($(date -u +%T))"
+          set +e
+          timeout 5400 make PLATFORM=virt VCPUS=2 run-noaccel TARGET=$t > run-$t.log 2>&1
+          rc=$?
+          set -e
+          if [ $rc -eq 0 ]; then echo "=== $t PASSED rc=$rc"; else echo "=== $t FAILED rc=$rc"; fails=$((fails+1)); fi
+          tail -n 8 run-$t.log
+        done
+        if [ "${{ matrix.variant }}" = fix ]; then [ $fails -eq 0 ]; else [ $fails -eq 2 ]; fi
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: logs-${{ matrix.variant }}
+        path: run-*.log
