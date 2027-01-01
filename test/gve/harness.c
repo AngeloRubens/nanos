@@ -618,6 +618,7 @@ static u32  g_max_tx = 8, g_max_rx = 8;
 static u16  g_desc_opts[8];           /* device options to advertise */
 static int  g_desc_nopts;
 static u32  g_adminq_fail_op;          /* opcode to fail (0 = none) */
+static void (*g_adminq_db_hook)(u32 d);
 /* g_status_op: the device answers g_status_val to that opcode without carrying
  * it out (g_status_hits counts).  g_op_count: commands per opcode. */
 static u32  g_status_op;
@@ -1106,6 +1107,8 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
         if (offset == GVE_REG_ADMINQ_DOORBELL) {
             u32 d = be32toh(val);
             ev_log(EV_DB, d);
+            if (g_adminq_db_hook)
+                g_adminq_db_hook(d);
             /* A silent device does not advance the event counter. */
             if (!g_adminq_no_answer) {
                 if (g_answer_after > 0 && g_delays < g_answer_after) {
@@ -6883,6 +6886,56 @@ static void scenario_tx_irq_always(void)
     total_processors = saved_tp;
 }
 
+/* A packet sent during a setup that then fails leaves a drain queued: it must
+ * not run on the freed queues. */
+static void setup_fail_arm_hook(u32 n)
+{
+    if (n != 0)
+        return;
+    g_irq_arm_hook = 0;
+    o_step(g_life_netif->state);    /* completes at the arming */
+}
+
+/* The device goes silent at the RSS command, and a packet is sent. */
+static void setup_fail_send_hook(u32 d)
+{
+    gve a = g_life_netif->state;
+    if (be32toh(a->adminq[(d - 1) & a->adminq_mask].opcode) !=
+            GVE_ADMINQ_CONFIGURE_RSS)
+        return;
+    g_adminq_db_hook = 0;
+    g_adminq_no_answer = 1;
+    o_fetch = o_cq = 0;
+    g_irq_arm_hook = setup_fail_arm_hook;
+    struct pbuf *p = make_pkt(64);
+    a->ndev.n.linkoutput(&a->ndev.n, p);
+    pbuf_free(p);
+}
+
+static void scenario_tx_setup_fail_drain(void)
+{
+    rprintf("scenario_tx_setup_fail_drain\n");
+    int saved_tp = total_processors;
+    for (int f = 0; f < O_NFMT; f++) {
+        gve a = bring_up_probe_only(o_fmts[f], 1);
+        a->rss_supported = true;
+        g_adminq_db_hook = setup_fail_send_hook;
+        g_defer_bh = g_defer_async = 1;
+        sched_reset();
+        boolean ok = apply((netif_dev_setup)&a->ndev.setup, (tuple)0);
+        g_adminq_no_answer = 0;
+        g_irq_arm_hook = 0;
+        CHECK(!ok && !g_adminq_db_hook, "format %d: setup %d", f, ok);
+        g_adminq_db_hook = 0;
+        CHECK(deferred_count(h_enqueue_task(a)) > 0, "format %d: no drain "
+              "queued", f);
+        drain_deferred();
+        g_defer_bh = g_defer_async = 0;
+        sched_reset();
+    }
+    total_processors = saved_tp;
+}
+
 static void scenario_tx_irq_once(void)
 {
     rprintf("scenario_tx_irq_once\n");
@@ -7112,6 +7165,7 @@ int main(int argc, char **argv)
         S(scenario_tx_irq_turnup_mask),
         S(scenario_tx_order),
         S(scenario_tx_irq_always),
+        S(scenario_tx_setup_fail_drain),
         S(scenario_tx_short_qpl),
         S(scenario_tx_qpl_wrap_room),
         S(scenario_tx_too_long_waiting),
