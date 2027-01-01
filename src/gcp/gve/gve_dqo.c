@@ -127,10 +127,8 @@ static boolean gve_tx_room_dqo(gve_tx_dqo_queue tx)
             GVE_TX_DQO_MIN_DESC_GAP > complq)
         return false;
 
-    /* Each packet yields a PKT completion, plus sparse DESC ones: bound the
-     * packets in flight so the completion ring cannot overflow. */
     u32 inflight = complq - (u32)(tx->tags_ntc - tx->tags_ntu);
-    if (inflight >= (complq - complq / GVE_TX_MIN_RE_INTERVAL) / 2)
+    if (inflight >= gve_tx_dqo_max_inflight(tx->mask))
         return false;
     return true;
 }
