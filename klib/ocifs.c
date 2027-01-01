@@ -62,6 +62,7 @@ typedef struct ocifs_object {
     boolean stale;
     boolean listed;
     boolean partial;    /* an entry of the directory may be missing from the cache */
+    boolean truncated;  /* the directory cannot be listed in full from the cache */
     timestamp listed_at;
     unsigned int pins;
     struct ocifs_file *f;
@@ -434,8 +435,12 @@ static boolean ocifs_evict(ocifs_volume vol)
                               ocifs_obj_open(obj) || ocifs_obj_dirty(obj))
             continue;
         ocifs_object parent = ocifs_obj_find(vol, get(obj->md, sym(..)));
-        if (parent)
+        if (parent) {
             parent->partial = true;
+            /* A stale entry has not been found by the listing in progress, if any. */
+            if (!obj->stale)
+                parent->truncated = true;
+        }
         fs_notify_release(obj->md, false);
         ocifs_obj_delete(vol, obj);
         return true;
@@ -465,6 +470,7 @@ static ocifs_object ocifs_obj_new_from_md(ocifs_volume vol, bytes key_len, tuple
     obj->stale = false;
     obj->listed = false;
     obj->partial = false;
+    obj->truncated = false;
     obj->listed_at = 0;
     obj->pins = 0;
     list_push(&vol->objs, &obj->l);
@@ -1214,6 +1220,7 @@ static boolean ocifs_readdir_entry(ocifs_volume vol, ocifs_object dir, string na
     obj = ocifs_obj_new(vol, 1 + name_len, dir->md, dir_entry);
     if (!obj) {
         msg_err("ocifs: readdir allocation failure");
+        dir->truncated = true;
         return false;
     }
     obj->key.ptr[0] = '/';
@@ -1285,6 +1292,8 @@ static int ocifs_readdir(ocifs_volume vol, ocifs_object dir)
     tuple c = children(dir->md);
     iterate(c, stack_closure(ocifs_dir_set_stale, vol));
     dir->partial = false;
+    boolean truncated = dir->truncated;
+    dir->truncated = false;
     dir->pins++;
     buffer start = 0;
     int ret;
@@ -1298,6 +1307,7 @@ static int ocifs_readdir(ocifs_volume vol, ocifs_object dir)
     dir->pins--;
     if (ret < 0) {
         dir->partial = true;
+        dir->truncated |= truncated;
         return ret;
     }
     iterate(c, stack_closure(ocifs_dir_del_stale, vol));
@@ -1335,6 +1345,17 @@ static int ocifs_prefix_probe(ocifs_volume vol, sstring prefix)
     }
     ocifs_resp_free(&r);
     return ret;
+}
+
+/* A listing restarted from the beginning is read again from the server. */
+static int ocifs_check_dir(filesystem fs, tuple md, u64 offset)
+{
+    ocifs_volume vol = (ocifs_volume)fs;
+    ocifs_object obj = ocifs_obj_get(vol, md);
+    if (!obj || !obj->truncated)
+        return 0;
+    int ret = offset ? 0 : ocifs_readdir(vol, obj);
+    return (ret == 0 && obj->truncated) ? -ENOMEM : ret;
 }
 
 /* Looks up on the server an entry that may be missing from the cache of the directory. */
@@ -1661,6 +1682,7 @@ closure_func_basic(fs_init_handler, void, ocifs_fs_init,
     fs->file_read = ocifs_fsf_read;
     fs->file_write = ocifs_fsf_write;
     fs->get_meta = ocifs_get_meta;
+    fs->readdir = ocifs_check_dir;
     fs->get_sync_handler = ocifs_get_sync_handler;
     fs->get_freeblocks = ocifs_get_freeblocks;
     fs->destroy_fs = ocifs_destroy_fs;

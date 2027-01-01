@@ -86,6 +86,8 @@ struct filesystem {
     fs_io file_write;
     inode (*get_inode)(filesystem fs, tuple md);
     tuple (*get_meta)(filesystem fs, inode n);
+    /* Optional: fails if the entries of a directory cannot all be listed. */
+    int (*readdir)(filesystem fs, tuple md, u64 offset);
     u64 (*get_freeblocks)(filesystem fs);
     status_handler (*get_sync_handler)(filesystem fs, fsfile fsf, boolean datasync,
                                        status_handler completion);
