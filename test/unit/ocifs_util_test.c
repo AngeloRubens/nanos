@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "../test_utils.h"
+#include "../../klib/oci_sign.h"
 #include "../../klib/ocifs_util.h"
 
 #define ocifs_test_assert(expr) do {                                        \
@@ -263,7 +264,7 @@ static tuple ocifs_test_list(heap h, char *json, bytes len)
     struct buffer b;
     init_buffer(&b, len, true, 0, json);
     b.end = len;
-    return ocifs_list_parse(h, &b);
+    return oci_json_parse(h, &b);
 }
 
 static boolean ocifs_list_test(heap h)
