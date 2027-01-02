@@ -1,0 +1,79 @@
+name: Runtime suite
+on:
+  push:
+    branches:
+      - 'check/pr2206-v3-suite'
+env:
+  PKGS: nasm qemu-system-x86 ent ruby golang-go
+jobs:
+  mmap:
+    name: mmap target
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install tools
+      run: sudo apt-get update && sudo apt-get install -y $PKGS
+    - name: Build image
+      run: make -j4 image
+    - name: Runtime test mmap
+      timeout-minutes: 8
+      run: make VCPUS=2 run-noaccel TARGET=mmap 2>&1 | tee mmap.log; exit ${PIPESTATUS[0]}
+  kernel:
+    name: kernel artifact
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install tools
+      run: sudo apt-get update && sudo apt-get install -y $PKGS
+    - name: Build
+      run: make -j4
+    - name: Collect
+      run: |
+        shopt -s extglob
+        mkdir -p out/klibs
+        B=output/platform/pc
+        cp $B/bin/kernel.img $B/boot/boot.img out/
+        cp $B/boot/bootx64.efi out/ 2>/dev/null || true
+        cp $B/bin/!(test|*.dbg|kernel.*) out/klibs/ 2>/dev/null || true
+        git rev-parse HEAD
+        ls -lR out
+        (cd out && find . -type f | sort | xargs sha256sum)
+    - uses: actions/upload-artifact@v4
+      with:
+        name: kernel-out
+        path: out
+  suite:
+    name: runtime ${{ matrix.t }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        t: [aio, dup, epoll, eventfd, fcntl, filesystem, fst, fs_full, futex, futexrobust, getdents, getrandom, hw, hwg, hws, io_uring, ktest, mkdir, mmap, netlink, netsock, pipe, readv, sandbox, sendfile, shmem, sigloop, signal, socketpair, syslog, thread_test, time, tlbshootdown, tun, unixsocket, write, writev, umcg, vsyscall]
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install tools
+      run: sudo apt-get update && sudo apt-get install -y $PKGS
+    - name: Build image
+      run: make -j4 image
+    - name: Run ${{ matrix.t }}
+      timeout-minutes: 10
+      run: make VCPUS=2 run-noaccel TARGET=${{ matrix.t }}
+  other-arch:
+    name: build ${{ matrix.p }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {p: virt, pkgs: gcc-aarch64-linux-gnu, cross: aarch64-linux-gnu-}
+          - {p: riscv-virt, pkgs: gcc-riscv64-linux-gnu, cross: riscv64-linux-gnu-}
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install tools
+      run: sudo apt-get update && sudo apt-get install -y ${{ matrix.pkgs }}
+    - name: Build
+      run: make -j4 kernel PLATFORM=${{ matrix.p }} CROSS_COMPILE=${{ matrix.cross }}
