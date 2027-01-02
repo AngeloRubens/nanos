@@ -33,5 +33,10 @@ jobs:
     - name: Loop
       run: |
         sed -i "/^QEMU_COMMON=/i QEMU_FLAGS+= -gdb tcp::1234" platform/pc/Makefile
-        sed -i "s/'thread apply all bt 14'/'thread apply all bt 24'/; s/head -90/head -200/; s#bin/kernel.elf#bin/kernel.elf.dbg#" .github/loop.sh
-        VARIANT=${{ matrix.v }} bash .github/loop.sh 8 4 ${{ matrix.a == 'kvm' && 'run' || 'run-noaccel' }} pcstress
+        sed -i "s/'thread apply all bt 14'/'thread apply all bt 24'/; s/head -90/head -200/; s/'thread apply all bt 24'/'thread apply all bt 24' -ex 'thread apply all x\/96ga \$sp'/; s/head -200/head -600/" .github/loop.sh
+        VARIANT=${{ matrix.v }} bash .github/loop.sh 4 4 ${{ matrix.a == 'kvm' && 'run' || 'run-noaccel' }} pcstress
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: kernel-${{ matrix.v }}-${{ matrix.m }}
+        path: output/platform/pc/bin/kernel.elf
