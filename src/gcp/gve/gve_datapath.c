@@ -91,6 +91,20 @@ static boolean gve_tx_room_gqi(gve_tx_queue tx)
                    tx->qpl_size;
 }
 
+/* B uses a stronger resume watermark while preserving A's stop point. */
+static boolean gve_tx_wake_gqi(gve_tx_queue tx)
+{
+#if GVE_TX_VARIANT == 1
+    u32 desc_cnt = (u32)tx->adapter->tx_desc_cnt;
+    u32 desc_need = MIN(2 * GVE_TX_MAX_DATA_DESCS, desc_cnt);
+    u32 qpl_need = MIN(2 * GVE_TX_MAX_QPL_BYTES, tx->qpl_size);
+    return tx->head - tx->tail + desc_need <= desc_cnt &&
+           tx->qpl_used + qpl_need <= tx->qpl_size;
+#else
+    return gve_tx_room_gqi(tx);
+#endif
+}
+
 /* Arm the interrupt if a handler has masked it.  Returns true if a completion
  * arrived before it was armed. */
 static boolean gve_tx_irq_arm_gqi(gve_tx_queue tx)
@@ -113,28 +127,34 @@ static boolean gve_tx_irq_arm_gqi(gve_tx_queue tx)
 
 /* Called with ring_mtx held.  Returns true if the caller, after unlocking,
  * must queue the enqueue task for the completions left. */
-static boolean gve_tx_drain_gqi(gve_tx_queue tx)
+static boolean gve_tx_drain_gqi_first(gve_tx_queue tx, struct pbuf *first)
 {
     gve adapter = tx->adapter;
 
-    if (adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET))
+    /* A direct sender already checked reset under this same lock. */
+    if (!first && (adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET)))
         return false;
 
     boolean more = gve_tx_cleanup_qpl(tx);
 
-    if (!tx->running && gve_tx_room_gqi(tx)) {
+    if (!tx->running && gve_tx_wake_gqi(tx)) {
         tx->running = true;
         memory_barrier();
+        gve_meter_wake(&tx->metrics);
     }
 
     u32 pkts = 0;
-    struct pbuf *p;
-    while (tx->running && (p = dequeue(tx->br)) != INVALID_ADDRESS) {
+    while (tx->running) {
+        struct pbuf *p = first ? first : dequeue(tx->br);
+        first = 0;
+        if (p == INVALID_ADDRESS)
+            break;
         gve_tx_write_qpl(tx, p);
         pbuf_free(p);
         if (!gve_tx_room_gqi(tx)) {
             tx->running = false;
             memory_barrier();
+            gve_meter_stop(&tx->metrics);
         }
 
         if (++pkts >= GVE_TX_DOORBELL_BATCH) {
@@ -156,6 +176,11 @@ static boolean gve_tx_drain_gqi(gve_tx_queue tx)
     if (!more)
         more = gve_tx_irq_arm_gqi(tx);
     return more;
+}
+
+static boolean gve_tx_drain_gqi(gve_tx_queue tx)
+{
+    return gve_tx_drain_gqi_first(tx, 0);
 }
 
 closure_func_basic(thunk, void, gve_tx_enqueue_gqi)
@@ -186,11 +211,30 @@ static err_t gve_linkoutput_gqi(struct netif *netif, struct pbuf *p)
     p = gve_tx_hold(p);
     if (!p)
         return ERR_MEM;
+#if GVE_TX_VARIANT == 3
+    if (is_empty && gve_meter_try(&tx->metrics, &tx->ring_mtx)) {
+        /* The second empty check orders this send before later publications.
+         * Use the normal drain for completion, stop, doorbell and rearm. */
+        if (tx->running && gve_tx_room_gqi(tx) &&
+            !(adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET)) &&
+            queue_empty(tx->br)) {
+            gve_meter_direct(&tx->metrics);
+            boolean more = gve_tx_drain_gqi_first(tx, p);
+            spin_unlock(&tx->ring_mtx);
+            if (more)
+                async_apply((thunk)&tx->enqueue_task);
+            return ERR_OK;
+        }
+        spin_unlock(&tx->ring_mtx);
+    }
+#endif
     if (!enqueue(tx->br, p)) {
         pbuf_free(p);   /* drop ours; lwIP still owns its own */
+        gve_meter_fail(&tx->metrics);
         return ERR_MEM;
     }
-    if (is_empty && spin_try(&tx->ring_mtx)) {
+    gve_meter_depth(&tx->metrics, tx->br);
+    if (is_empty && gve_meter_try(&tx->metrics, &tx->ring_mtx)) {
         boolean more = gve_tx_drain_gqi(tx);
         spin_unlock(&tx->ring_mtx);
         if (more)

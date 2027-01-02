@@ -7,6 +7,14 @@
 #include <pci.h>
 
 #include "gve.h"
+#include "gve_tx_metrics.h"
+
+#ifndef GVE_TX_VARIANT
+#define GVE_TX_VARIANT 0
+#endif
+#if GVE_TX_VARIANT < 0 || GVE_TX_VARIANT > 3
+#error "GVE_TX_VARIANT must be 0 (A), 1 (B), 2 (C), or 3 (D)"
+#endif
 
 //#define GVE_DEBUG
 #ifdef GVE_DEBUG
@@ -446,7 +454,11 @@ struct gve_rx_desc {
     u16 flags_seq;
 } __attribute__((packed));
 
+#if GVE_TX_VARIANT == 2
+#define GVE_BUF_RING_SIZE       1024   /* TX software queue experiment C */
+#else
 #define GVE_BUF_RING_SIZE       4096   /* software TX queue depth */
+#endif
 /* A queue stops when a worst-case packet might not fit, so that a packet
  * taken from the software queue is always written.  Longer ones are dropped,
  * and so is what may not fit a short GQI page list.
@@ -507,6 +519,7 @@ typedef struct gve_tx_queue {
     closure_struct(thunk, enqueue_task);
     closure_struct(thunk, irq_handler);
     boolean          irq_armed;
+    struct gve_tx_metrics metrics;
 } *gve_tx_queue;
 
 /* GQI RX buffer; its data is in the page list. */
@@ -623,6 +636,7 @@ typedef struct gve_tx_dqo_queue {
     closure_struct(thunk, enqueue_task);
     closure_struct(thunk, irq_handler);
     boolean          irq_armed;
+    struct gve_tx_metrics metrics;
 } *gve_tx_dqo_queue;
 
 typedef struct gve_rx_dqo_queue {

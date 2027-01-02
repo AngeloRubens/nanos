@@ -605,6 +605,33 @@ static boolean gve_watchdog_scan_gqi(gve adapter, timestamp now_ts,
     return true;
 }
 
+#ifdef GVE_TX_METRICS
+/* Skip a busy queue rather than delaying TX for a measurement. */
+static void gve_tx_report(gve adapter, timestamp now_ts)
+{
+    for (u32 i = 0; i < adapter->num_queues; i++) {
+        struct gve_tx_metrics *m = adapter->dqo ? &adapter->tx_dqo[i].metrics :
+                                                  &adapter->tx[i].metrics;
+        spinlock lock = adapter->dqo ? &adapter->tx_dqo[i].ring_mtx :
+                                       &adapter->tx[i].ring_mtx;
+        if (!spin_try(lock))
+            continue;
+        u64 stops = m->stops, wakes = m->wakes;
+        timestamp stopped = m->stopped;
+        if (m->since && now_ts > m->since)
+            stopped += now_ts - m->since;
+        spin_unlock(lock);
+#define READ_TX(field) __atomic_load_n(&m->field, __ATOMIC_RELAXED)
+        rprintf("GVE-TX v=%d ms=%ld q=%d samples=%ld sum=%ld peak=%ld "
+                "tries=%ld busy=%ld direct=%ld fail=%ld stops=%ld wakes=%ld us=%ld\n",
+                GVE_TX_VARIANT, msec_from_timestamp(now_ts), i, READ_TX(samples),
+                READ_TX(sum), READ_TX(peak), READ_TX(attempts), READ_TX(busy),
+                READ_TX(direct), READ_TX(failures), stops, wakes, usec_from_timestamp(stopped));
+#undef READ_TX
+    }
+}
+#endif
+
 /* Called with global_lock held and the adapter running, so no reset frees what
  * is read here.  Returns true if the caller must queue the reset handler (which
  * takes the lock) after unlocking. */
@@ -615,6 +642,15 @@ static boolean gve_watchdog_scan(gve adapter)
     timestamp now_ts   = now(CLOCK_ID_MONOTONIC);
     boolean   any_stuck = false;
 
+#ifdef GVE_TX_METRICS
+    if (sec_from_timestamp(now_ts) % 10 == 0) {
+#ifdef GVE_TX_PHYSICAL
+        heap ph = (heap)heap_physical(get_kernel_heaps());
+        rprintf("GVE-MEM ms=%ld used=%ld\n", msec_from_timestamp(now_ts), heap_allocated(ph));
+#endif
+        gve_tx_report(adapter, now_ts);
+    }
+#endif
     /* A TX interrupt may have been lost: let the drains arm again. */
     for (u32 i = 0; i < adapter->num_queues; i++) {
         boolean *armed = adapter->dqo ? &adapter->tx_dqo[i].irq_armed :

@@ -1,0 +1,79 @@
+name: gve TX lab
+on:
+  push:
+    branches: [experiment/gve-tx-r8]
+permissions:
+  contents: read
+concurrency:
+  group: tx-lab-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  harness:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [A, B, C, D]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          bash test/gve/txlab/select.sh ${{ matrix.variant }} on
+          make -C test/gve run
+          make -C test/gve sanitize
+          make -C test/gve tsan
+  inputs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+      - name: Prepare common server and pinned kernel inputs once
+        run: |
+          mkdir shared
+          CGO_ENABLED=0 go build -trimpath -o shared/httpd test/gve/txlab/server.go
+          git fetch --no-tags --depth=1 origin 7efd02ee7bd6e46fadb33c512f438d152721dd6d 9d298608bfc0723cea877af7e41c01013ef8a241
+          git diff 9d298608bfc0723cea877af7e41c01013ef8a241 7efd02ee7bd6e46fadb33c512f438d152721dd6d -- src/drivers/nvme.c src/aarch64/page_machine.h > shared/gce.patch
+          git clone -q https://github.com/nanovms/lwip.git lwip
+          git -C lwip archive ff737168a9baa08ae6df9ec41ea3fc2dbc62e297 | gzip > shared/lwip.tar.gz
+          bash test/gve/txlab/check-tools.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tx-inputs
+          path: shared
+          retention-days: 7
+  kernel:
+    needs: inputs
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [A, B, C, D]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tx-inputs
+          path: shared
+      - name: Build boot and kernel directly without OPS downloads
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y nasm
+          mkdir -p vendor/lwip
+          tar -xzf shared/lwip.tar.gz -C vendor/lwip
+          touch vendor/lwip/.vendored
+          git apply shared/gce.patch
+          bash test/gve/txlab/select.sh ${{ matrix.variant }} on
+          sed -i "1i#define GVE_TX_PHYSICAL 1" src/gcp/gve/gve_priv.h
+          make -j"$(nproc)" kernel PLATFORM=pc
+          mkdir out
+          cp output/platform/pc/bin/kernel.img output/platform/pc/boot/boot.img shared/httpd out/
+          git rev-parse HEAD > out/COMMIT
+          echo ${{ matrix.variant }} > out/VARIANT
+          (cd out && sha256sum boot.img kernel.img httpd COMMIT VARIANT > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tx-${{ matrix.variant }}-x86_64
+          path: out
+          retention-days: 14

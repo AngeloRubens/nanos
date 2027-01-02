@@ -176,6 +176,28 @@ static boolean gve_tx_room_dqo(gve_tx_dqo_queue tx)
            tx->qpl_free_slots >= GVE_TX_MAX_DATA_DESCS;
 }
 
+/* B uses a stronger resume watermark while preserving A's stop point. */
+static boolean gve_tx_wake_dqo(gve_tx_dqo_queue tx)
+{
+#if GVE_TX_VARIANT == 1
+    u32 complq = (u32)tx->mask + 1;
+    u32 desc_used = tx->head - tx->desc_tail;
+    u32 desc_need = MIN(2 * (1 + GVE_TX_MAX_DATA_DESCS) +
+                        GVE_TX_DQO_MIN_DESC_GAP, complq);
+    u32 inflight = complq - (u32)(tx->tags_ntc - tx->tags_ntu);
+    u32 limit = gve_tx_dqo_max_inflight(tx->mask);
+    if (desc_used + desc_need > complq)
+        return false;
+    if (inflight + MIN(2u, limit) > limit)
+        return false;
+    return !tx->adapter->dqo_qpl ||
+           tx->qpl_free_slots >= MIN(2 * GVE_TX_MAX_DATA_DESCS,
+                                     tx->qpl_num_slots);
+#else
+    return gve_tx_room_dqo(tx);
+#endif
+}
+
 /* Arm the interrupt if a handler has masked it.  Returns true if a completion
  * arrived before it was armed. */
 static boolean gve_tx_irq_arm_dqo(gve_tx_dqo_queue tx)
@@ -202,27 +224,33 @@ static boolean gve_tx_irq_arm_dqo(gve_tx_dqo_queue tx)
 
 /* Called with ring_mtx held.  Returns true if the caller, after unlocking,
  * must queue the enqueue task for the completions left. */
-static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
+static boolean gve_tx_drain_dqo_first(gve_tx_dqo_queue tx, struct pbuf *first)
 {
     gve adapter = tx->adapter;
 
-    if (adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET))
+    /* A direct sender already checked reset under this same lock. */
+    if (!first && (adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET)))
         return false;
 
     boolean more = gve_tx_dqo_cleanup(tx);
 
-    if (!tx->running && gve_tx_room_dqo(tx)) {
+    if (!tx->running && gve_tx_wake_dqo(tx)) {
         tx->running = true;
         memory_barrier();
+        gve_meter_wake(&tx->metrics);
     }
 
     u32 pkts = 0;
-    struct pbuf *p;
-    while (tx->running && (p = dequeue(tx->br)) != INVALID_ADDRESS) {
+    while (tx->running) {
+        struct pbuf *p = first ? first : dequeue(tx->br);
+        first = 0;
+        if (p == INVALID_ADDRESS)
+            break;
         gve_tx_write_dqo(tx, p);
         if (!gve_tx_room_dqo(tx)) {
             tx->running = false;
             memory_barrier();
+            gve_meter_stop(&tx->metrics);
         }
 
         if (++pkts >= GVE_TX_DOORBELL_BATCH) {
@@ -245,6 +273,11 @@ static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
     if (!more)
         more = gve_tx_irq_arm_dqo(tx);
     return more;
+}
+
+static boolean gve_tx_drain_dqo(gve_tx_dqo_queue tx)
+{
+    return gve_tx_drain_dqo_first(tx, 0);
 }
 
 closure_func_basic(thunk, void, gve_tx_enqueue_dqo)
@@ -273,11 +306,30 @@ err_t gve_linkoutput_dqo(struct netif *netif, struct pbuf *p)
     p = gve_tx_hold(p);
     if (!p)
         return ERR_MEM;
+#if GVE_TX_VARIANT == 3
+    if (is_empty && gve_meter_try(&tx->metrics, &tx->ring_mtx)) {
+        /* The second empty check orders this send before later publications.
+         * Use the normal drain for completion, stop, doorbell and rearm. */
+        if (tx->running && gve_tx_room_dqo(tx) &&
+            !(adapter->flags & (1ULL << GVE_FLAG_ONGOING_RESET)) &&
+            queue_empty(tx->br)) {
+            gve_meter_direct(&tx->metrics);
+            boolean more = gve_tx_drain_dqo_first(tx, p);
+            spin_unlock(&tx->ring_mtx);
+            if (more)
+                async_apply((thunk)&tx->enqueue_task);
+            return ERR_OK;
+        }
+        spin_unlock(&tx->ring_mtx);
+    }
+#endif
     if (!enqueue(tx->br, p)) {
         pbuf_free(p);   /* drop ours; lwIP still owns its own */
+        gve_meter_fail(&tx->metrics);
         return ERR_MEM;
     }
-    if (is_empty && spin_try(&tx->ring_mtx)) {
+    gve_meter_depth(&tx->metrics, tx->br);
+    if (is_empty && gve_meter_try(&tx->metrics, &tx->ring_mtx)) {
         boolean more = gve_tx_drain_dqo(tx);
         spin_unlock(&tx->ring_mtx);
         if (more)

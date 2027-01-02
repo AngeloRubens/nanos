@@ -1944,6 +1944,120 @@ static void scenario_gqi_tx_qpl(void)
     CHECK(pbufs_live == live_before, "no leak (gqi-qpl)");
 }
 
+/* TX variants must keep the queue size selectable without changing the
+ * hardware descriptor count. */
+static void scenario_tx_variant_ring_size(void)
+{
+    rprintf("scenario_tx_variant_ring_size\n");
+#if GVE_TX_VARIANT == 2
+    CHECK(GVE_BUF_RING_SIZE == 1024, "variant C uses a 1024-entry SW ring");
+#else
+    CHECK(GVE_BUF_RING_SIZE == 4096, "other variants retain the 4096-entry SW ring");
+#endif
+}
+
+/* Variant B's resume watermark is two packets where resources permit it,
+ * while the ordinary stop point still reserves only one packet. */
+static void scenario_tx_wake_threshold(void)
+{
+    rprintf("scenario_tx_wake_threshold\n");
+#if GVE_TX_VARIANT == 1
+    gve adapter = make_adapter_gqi();
+    gve_tx_queue tx = &adapter->tx[0];
+    make_tx_gqi(adapter, tx, 256);
+    gve_setup_linkoutput(adapter, &adapter->ndev.n);
+    int live_before = pbufs_live;
+
+    tx->head = 246;       /* one packet fits, two do not */
+    tx->running = false;
+    struct pbuf *p = make_pkt(64);
+    pbuf_ref(p);
+    CHECK(enqueue(tx->br, p), "queue packet while stopped");
+    apply((thunk)&tx->enqueue_task);
+    CHECK(!tx->running && !queue_empty(tx->br),
+          "B stays stopped until the two-packet descriptor watermark");
+
+    tx->head = 236;       /* two packets fit */
+    apply((thunk)&tx->enqueue_task);
+    CHECK(tx->running && queue_empty(tx->br),
+          "B resumes and drains when two-packet capacity is available");
+    gqi_dev_tx_complete_all(adapter, tx);
+    run_tx_gqi_cleanup(tx);
+    pbuf_free(p);
+    CHECK(pbufs_live == live_before, "threshold test releases both pbuf refs");
+#endif
+}
+
+/* D direct sends on an empty queue, and falls back behind older queued work. */
+static void scenario_tx_direct_and_fallback_order(void)
+{
+    rprintf("scenario_tx_direct_and_fallback_order\n");
+    gve adapter = make_adapter();
+    gve_tx_dqo_queue tx = &adapter->tx_dqo[0];
+    make_tx_dqo(adapter, tx, 256);
+    int live_before = pbufs_live;
+
+    struct pbuf *direct = make_pkt(80);
+    CHECK(gve_linkoutput_dqo(&adapter->ndev.n, direct) == ERR_OK,
+          "empty queue accepts direct candidate");
+    CHECK(tx->head == 2 && queue_empty(tx->br),
+          "empty queue is submitted without software queueing");
+    u16 direct_tag = tx->desc[1].compl_tag;
+    CHECK(tx->pending[direct_tag] == direct,
+          "direct DQO RDA packet retains its held reference");
+#if defined(GVE_TX_METRICS) && GVE_TX_VARIANT == 3
+    CHECK(tx->metrics.direct == 1, "D records the empty-queue direct send");
+#endif
+
+    struct pbuf *older = make_pkt(90);
+    struct pbuf *later = make_pkt(100);
+    pbuf_ref(older);
+    CHECK(enqueue(tx->br, older), "seed older queued packet");
+    CHECK(gve_linkoutput_dqo(&adapter->ndev.n, later) == ERR_OK,
+          "nonempty queue accepts fallback packet");
+    u16 older_tag = tx->desc[3].compl_tag;
+    u16 later_tag = tx->desc[5].compl_tag;
+    CHECK(tx->pending[older_tag] == older && tx->pending[later_tag] == later,
+          "fallback preserves order behind older queued packet");
+    CHECK(queue_empty(tx->br), "fallback drain emptied software queue");
+
+    dqo_dev_complete_pkt(&the_dev, direct_tag, GVE_DQO_COMPL_TYPE_PKT);
+    dqo_dev_complete_pkt(&the_dev, older_tag, GVE_DQO_COMPL_TYPE_PKT);
+    dqo_dev_complete_pkt(&the_dev, later_tag, GVE_DQO_COMPL_TYPE_PKT);
+    run_cleanup(tx);
+    pbuf_free(direct);
+    pbuf_free(older);
+    pbuf_free(later);
+    CHECK(pbufs_live == live_before, "direct and fallback refs are released");
+
+    /* GQI uses the same direct/fallback ordering rule with QPL copy ownership. */
+    adapter = make_adapter_gqi();
+    gve_tx_queue gtx = &adapter->tx[0];
+    make_tx_gqi(adapter, gtx, 256);
+    gve_setup_linkoutput(adapter, &adapter->ndev.n);
+    live_before = pbufs_live;
+    direct = make_pkt(80);
+    CHECK(adapter->ndev.n.linkoutput(&adapter->ndev.n, direct) == ERR_OK,
+          "GQI accepts direct candidate");
+    CHECK(gtx->head == 1 && queue_empty(gtx->br),
+          "GQI empty queue submits without software queueing");
+    CHECK(direct->ref == 1, "GQI direct copy releases held ref");
+    older = make_pkt(90);
+    later = make_pkt(100);
+    pbuf_ref(older);
+    CHECK(enqueue(gtx->br, older), "GQI seed older queued packet");
+    CHECK(adapter->ndev.n.linkoutput(&adapter->ndev.n, later) == ERR_OK,
+          "GQI nonempty queue accepts fallback packet");
+    CHECK(gtx->head == 3 && queue_empty(gtx->br),
+          "GQI fallback drains older then new packet");
+    gqi_dev_tx_complete_all(adapter, gtx);
+    run_tx_gqi_cleanup(gtx);
+    pbuf_free(direct);
+    pbuf_free(older);
+    pbuf_free(later);
+    CHECK(pbufs_live == live_before, "GQI direct and fallback refs are released");
+}
+
 /* GQI RX setup (mirrors gve_create_rx_queue; n = rx_desc_cnt ==
  * rx_data_slot_cnt, the GQI invariant). */
 static u32 gqi_rx_cursor;        /* device: next desc/data slot to fill */
@@ -10428,6 +10542,7 @@ int main(int argc, char **argv)
         void (*run)(void);
     } scenarios[] = {
         S(scenario_tx_inorder),
+        S(scenario_tx_direct_and_fallback_order),
         S(scenario_tx_miss_reinject),
         S(scenario_rx_inorder),
         S(scenario_rx_chain),
@@ -10440,6 +10555,8 @@ int main(int argc, char **argv)
         S(scenario_tx_stale_tag),
         S(scenario_tx_fuzz),
         S(scenario_gqi_tx_qpl),
+        S(scenario_tx_variant_ring_size),
+        S(scenario_tx_wake_threshold),
         S(scenario_gqi_rx),
         S(scenario_gqi_rx_chain),
         S(scenario_gqi_rx_qpl),
