@@ -16,12 +16,11 @@ static long g6_blocks, g6_bytes;
 static int g6_fail_after = -1;
 static boolean g6_foreign;
 static int g6_bad;
-static void g6_err(const char *what, u64 a, bytes b)
-{
-    if (__atomic_fetch_add(&g6_bad, 1, __ATOMIC_SEQ_CST) < 10)
-        rprintf("  guard heap: %s, address 0x%lx size %ld\n",
-                sstring_from_cstring(what, 100), a, b);
-}
+#define g6_err(what, a, b) do {                                         \
+    if (__atomic_fetch_add(&g6_bad, 1, __ATOMIC_SEQ_CST) < 10)          \
+        rprintf("  guard heap: " what ", address 0x%lx size %ld\n",     \
+                (u64)(a), (u64)(b));                                    \
+} while (0)
 static u64 g6_alloc(struct heap *h, bytes b)
 {
     void *p = 0;
