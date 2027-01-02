@@ -1,0 +1,36 @@
+name: r7 review tests
+on:
+  push:
+    branches: ['check/rev-r7-*']
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        mode: [r6_plain, r6_san, r6_smp, r6_smpsan, r6_tsan]
+    name: ${{ matrix.mode }} (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git clone -q --depth 1 -b STABLE-2_1_x https://github.com/nanovms/lwip.git /tmp/lwip
+          git -C /tmp/lwip log --oneline -1
+          cd test/gve && make -f Makefile.rev6 ${{ matrix.mode }} || exit 1
+          export ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS=suppressions=tsan.supp; set +e
+          for s in rev6_fuzz rev6_oom rev6_conc; do
+            timeout 400 setarch $(uname -m) -R ./${{ matrix.mode }} $s > out 2>&1; r=$?
+            grep -av 'GVE:' out | head -90; grep -a SUMMARY out | sort | uniq -c; echo "RESULT $s rc=$r"
+          done
+          timeout 600 setarch $(uname -m) -R ./${{ matrix.mode }} > out 2>&1; r=$?
+          grep -aE 'FAIL|ERROR|LWIP_ASSERT|checks,' out | head -60; grep -a SUMMARY out | sort | uniq -c
+          tail -60 out | grep -av GVE: ; echo "RESULT author suite rc=$r"
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git clone -q --depth 1 -b STABLE-2_1_x https://github.com/nanovms/lwip.git /tmp/lwip
+          setarch $(uname -m) -R bash test/gve/rev6-mutate.sh

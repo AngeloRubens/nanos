@@ -457,6 +457,9 @@ static int pbufs_live;          /* outstanding pbufs (alloc - free-to-zero) */
 static u64 pbuf_alloc_calls;    /* monotonic count of pbuf_alloc calls */
 static int pbuf_alloc_fail_after = -1;  /* >=0: fail once the counter hits 0 */
 
+#ifdef REAL_LWIP
+#include "rev6_lwip.inc"
+#else
 struct pbuf *pbuf_alloc(int layer, u16 length, int type)
 {
     HEAP_LOCK();
@@ -600,6 +603,8 @@ err_t pbuf_take(struct pbuf *buf, const void *dataptr, u16 len)
     return ERR_OK;
 }
 
+#endif
+
 /* ------------------------------------------------------------------ */
 /* netif glue                                                           */
 /* ------------------------------------------------------------------ */
@@ -693,6 +698,9 @@ static u16  g_desc_opts[8];           /* device options to advertise */
 static int  g_desc_nopts;
 static u32  g_adminq_fail_op;          /* opcode to fail (0 = none) */
 static void (*g_adminq_db_hook)(u32 d);
+static void (*g_t6_done)(struct gve_adminq_command *cmd);
+static void (*g_t6_ack)(void);
+static void (*g_t6_read)(void);
 /* g_status_op: the device answers g_status_val to that opcode without carrying
  * it out (g_status_hits counts).  g_op_count: commands per opcode. */
 static u32  g_status_op;
@@ -988,6 +996,8 @@ static void adminq_process_inner(struct gve_adminq_command *cmd)
 static void adminq_process(struct gve_adminq_command *cmd)
 {
     adminq_process_inner(cmd);
+    if (g_t6_done)
+        g_t6_done(cmd);
     if (g_opseq_on && g_opseq_n < OPSEQ_MAX) {
         u32 op = be32toh(cmd->opcode);
         g_opseq[g_opseq_n].op = op;
@@ -1100,6 +1110,8 @@ u32 pci_bar_read_4(struct pci_bar *b, u64 offset)
         case GVE_REG_ADMINQ_EVT_CNT: return htobe32(g_evt_cnt);
         case GVE_REG_ADMINQ_PFN:
             g_pfn_reads++;
+            if (g_t6_read)
+                g_t6_read();
             if (g_pfn_zero_pending) {
                 if (g_pfn_hold < 0)
                     return g_adminq_pfn_last;
@@ -1110,6 +1122,8 @@ u32 pci_bar_read_4(struct pci_bar *b, u64 offset)
                 g_pfn_zero_pending = false;
                 g_adminq_pfn_last = 0;
                 ev_log(EV_PFN_ACK, 0);
+                if (g_t6_ack)
+                    g_t6_ack();
                 if (g_fail_page_after_ack) {
                     g_fail_page_after_ack = false;
                     g_rec_fail_page = true;
@@ -1223,6 +1237,8 @@ void pci_bar_write_4(struct pci_bar *b, u64 offset, u32 val)
                         g_pfn_hold = g_pfn_hold_on_reg;
                 }
                 g_adminq_pfn_last = val;
+                if (!val && g_t6_ack)
+                    g_t6_ack();
             }
         }
         return;
@@ -10486,6 +10502,10 @@ static void scenario_conc_rx_pool(void)
 }
 #endif
 
+#ifdef REAL_LWIP
+#include "rev6_tests.inc"
+#endif
+
 int main(int argc, char **argv)
 {
     /* All scenarios; "gve_harness <name>" runs one (used by mutate-check.sh). */
@@ -10695,6 +10715,12 @@ int main(int argc, char **argv)
     gh = init_process_runtime();
     kernel_timers = allocate_timerqueue(gh, 0, ss("harness"));
     failures = checks = 0;
+#ifdef REAL_LWIP
+    if (argc == 2 && rev6_run(argv[1])) {
+        rprintf("\n%d checks, %d failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+#endif
 
     if (argc == 2) {
         boolean found = false;
