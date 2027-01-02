@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        v: [trylock]
+        v: [combo]
         m: [scan, punchread, punchonly, punch, twofaults]
         a: [kvm, tcg]
     steps:
