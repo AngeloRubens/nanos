@@ -866,7 +866,6 @@ closure_function(3, 3, boolean, pagecache_check_old_page,
     if (pte_is_present(old_entry) && pte_is_mapping(level, old_entry) && !pte_is_dirty(old_entry)) {
         u64 pi = (pcm->node_offset + vaddr - pcm->n.r.start) >> pc->page_order;
         pagecache_node pn = pcm->pn;
-        pagecache_lock_node(pn);
         pagecache_page pp = page_lookup_nodelocked(pn, pi);
         if ((pp != INVALID_ADDRESS) && (page_from_pte(old_entry) == pp->phys)) {
             flush_entry fe = bound(fe);
@@ -888,7 +887,6 @@ closure_function(3, 3, boolean, pagecache_check_old_page,
                 }
             }
         }
-        pagecache_unlock_node(pn);
     }
     return !abort;
 }
@@ -897,8 +895,15 @@ static void pagecache_scan_old_maps(list head, flush_entry fe, buffer page_entri
 {
     list_foreach(head, l) {
         pagecache_map pcm = struct_from_list(l, pagecache_map, l);
-        if (!traverse_ptes(pcm->n.r.start, range_span(pcm->n.r),
-                           stack_closure(pagecache_check_old_page, pcm, fe, page_entries)))
+        pagecache_node pn = pcm->pn;
+        /* Ageing is best effort. Skip busy nodes before walking the page tables. */
+        if (!pagecache_trylock_node(pn))
+            continue;
+        boolean done = traverse_ptes(pcm->n.r.start, range_span(pcm->n.r),
+                                     stack_closure(pagecache_check_old_page, pcm, fe,
+                                                   page_entries));
+        pagecache_unlock_node(pn);
+        if (!done)
             return;
     }
 }
@@ -1632,7 +1637,6 @@ closure_function(3, 3, boolean, pagecache_check_dirty_page,
         pagecache_debug("   dirty: vaddr 0x%lx, pi 0x%lx, %ld pages\n", vaddr, pi, npages);
         page_invalidate(bound(fe), v.start);
         pagecache_node pn = sm->pn;
-        pagecache_lock_node(pn);
         for (u64 i = 0; i < npages; i++) {
             pagecache_page pp = page_lookup_nodelocked(pn, pi + i);
             if (pp == INVALID_ADDRESS)
@@ -1645,7 +1649,6 @@ closure_function(3, 3, boolean, pagecache_check_dirty_page,
             pagecache_unlock_state(pc);
         }
         boolean abort = (buffer_space(ptes) < sizeof(entry)) || !pagecache_set_dirty(pn, r);
-        pagecache_unlock_node(pn);
         if (!abort)
             buffer_write(ptes, &entry, sizeof(entry));
         return !abort;
@@ -1667,8 +1670,13 @@ closure_function(1, 0, void, pagecache_clean_ptes,
 
 static boolean pagecache_scan_shared_map(pagecache_map sm, flush_entry fe, buffer ptes)
 {
-    return traverse_ptes(sm->n.r.start, range_span(sm->n.r),
-                         stack_closure(pagecache_check_dirty_page, sm, fe, ptes));
+    /* the node lock is taken before the page table lock, as in the unmap paths */
+    pagecache_node pn = sm->pn;
+    pagecache_lock_node(pn);
+    boolean done = traverse_ptes(sm->n.r.start, range_span(sm->n.r),
+                                 stack_closure(pagecache_check_dirty_page, sm, fe, ptes));
+    pagecache_unlock_node(pn);
+    return done;
 }
 
 static void pagecache_scan_shared_mappings(pagecache pc)
