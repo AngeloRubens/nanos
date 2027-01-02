@@ -599,11 +599,7 @@ static void gve_rx_pool_put(struct gve_rx_pool *pool)
     if (__atomic_sub_fetch(&pool->refs, 1, __ATOMIC_ACQ_REL))
         return;
     gve adapter = pool->adapter;
-    if (pool->keep_pages)
-        /* The device was not given the chunk array. */
-        gve_free(adapter, pool->chunks,
-                 gve_qpl_nchunks(pool->count) * sizeof(*pool->chunks));
-    else
+    if (!pool->keep_pages)
         gve_qpl_chunks_free(adapter, pool->chunks, pool->count, false);
     deallocate(adapter->general, pool, gve_rx_pool_size(pool->count));
 }
@@ -862,11 +858,6 @@ static void gve_release_rx_queue(gve adapter, gve_rx_queue rx, u32 index)
          * which may include other buffers, in any order. */
         for (u32 i = 0; i < rx->qpl_count; i++)
             pbuf_free(gve_rx_pbuf(rx, i));
-        /* One reference is the device's, the others are buffers still held. */
-        u32 held = __atomic_load_n(&pool->refs, __ATOMIC_RELAXED) - 1;
-        if (held)
-            rprintf("GVE: RX queue %u: %u buffers still held, their memory is "
-                    "freed when they are released\n", index, held);
         gve_qpl_unregister_later(adapter, adapter->num_queues + index, NULL, 0,
                                  pool);
         rx->pbufs = NULL;
