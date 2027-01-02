@@ -107,6 +107,9 @@
 #define AMZN_NVME_VID   0x1D0F
 #define AMZN_BDEV_SIZE  32
 
+#define GOOGLE_NVME_VID 0x1AE0
+#define GOOGLE_NVME_DID 0x001F
+
 //#define NVME_DEBUG
 #ifdef NVME_DEBUG
 #define nvme_debug(x, ...) do {rprintf("NVMe: " x "\n", ##__VA_ARGS__);} while(0)
@@ -183,6 +186,9 @@ typedef struct nvme {
     int ioq_order;     /* I/O queue size */
     struct nvme_sq iosq;    /* I/O submission queue */
     struct nvme_cq iocq;    /* I/O completion queue */
+    boolean defer_cq_head;  /* acknowledge CQ entries late (see nvme_io_irq) */
+    u32 io_inflight;        /* commands submitted and not yet completed */
+    u32 io_unacked;         /* CQ entries consumed but not yet acknowledged */
     int attach_id;
     closure_struct(thunk, io_irq);
     struct list pending_reqs, free_reqs, done_reqs;
@@ -335,6 +341,11 @@ static void nvme_service_pending(nvme n, boolean allocate)
     boolean new_reqs = false;
     list l;
     while ((l = list_get_next(&n->pending_reqs))) {
+        if (n->defer_cq_head && (n->io_inflight + n->io_unacked >= MASK(n->ioq_order))) {
+            /* Every completion still to come must fit in the CQ; the pass that
+             * sees the last one acknowledges and submits again. */
+            break;
+        }
         nvme_iocmd cmd = nvme_get_iocmd(n, allocate);
         if (cmd == INVALID_ADDRESS)
             break;
@@ -366,6 +377,7 @@ static void nvme_service_pending(nvme n, boolean allocate)
         sqe->cdw10 = req->blocks.start;
         sqe->cdw12 = nlb - 1;
         cmd->req = req;
+        n->io_inflight++;
         req->pending_cmds++;
         req->blocks.start += nlb;
         new_reqs = true;
@@ -409,6 +421,8 @@ closure_func_basic(thunk, void, nvme_io_irq)
     struct nvme_cqe *cqe;
     while ((cqe = nvme_get_cqe(&n->iocq))) {
         n->iosq.head = NVME_SQ_HEAD(cqe->dw2);
+        n->io_unacked++;
+        n->io_inflight--;
         nvme_iocmd cmd = vector_get(n->cmds, NVME_CMD_ID(cqe->dw3));
         nvme_debug("  cmd ID 0x%0x complete", cmd->id);
         nvme_ioreq req = cmd->req;
@@ -423,7 +437,12 @@ closure_func_basic(thunk, void, nvme_io_irq)
         if (req_complete)
             list_push_back(&n->done_reqs, &req->l);
     }
-    nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
+    /* C4 and C4D can stop posting completions if the CQ head is written while
+     * commands are in flight. */
+    if (!n->defer_cq_head || (n->io_unacked && !n->io_inflight)) {
+        nvme_cq_doorbell(n, NVME_IOQ_IDX, &n->iocq);
+        n->io_unacked = 0;
+    }
     nvme_service_pending(n, false);
     if (done_empty && !list_empty(&n->done_reqs))
         async_apply_bh((thunk)&n->bh_service);
@@ -757,6 +776,8 @@ static boolean nvme_create_iocq(nvme n, storage_attach a)
     if (pci_setup_msix(n->d, NVME_IOQ_MSIX, init_closure_func(&n->io_irq, thunk, nvme_io_irq),
                        ss("nvme I/O")) == INVALID_PHYSICAL) {
         msg_err("%s: failed to allocate MSI-X vector", func_ss);
+        deallocate_closure(n->ac_handler);
+        nvme_deinit_cq(n, &n->iocq);
         return false;
     }
     struct nvme_sqe *cmd = nvme_get_sqe(&n->asq);
@@ -783,6 +804,18 @@ closure_func_basic(thunk, void, nvme_admin_irq)
     }
 }
 
+static boolean nvme_disable_ctrl(nvme n)
+{
+    pci_bar_write_4(&n->bar, NVME_CC, 0);
+    int retries = 0;
+    while (pci_bar_read_4(&n->bar, NVME_CSTS) & NVME_CSTS_RDY) {
+        if (retries++ > 8)
+            return false;
+        kernel_delay(milliseconds(1 << retries));
+    }
+    return true;
+}
+
 closure_function(3, 1, boolean, nvme_probe,
                  heap, general, storage_attach, a, heap, contiguous,
                  pci_dev d)
@@ -790,6 +823,7 @@ closure_function(3, 1, boolean, nvme_probe,
     if ((pci_get_class(d) != PCIC_STORAGE) || (pci_get_subclass(d) != PCIS_STORAGE_NVM) ||
             (pci_get_prog_if(d) != PCIPI_STORAGE_NVME))
         return false;
+    int retries;
     heap general = bound(general);
     nvme n = allocate(general, sizeof(*n));
     if (n == INVALID_ADDRESS)
@@ -804,17 +838,9 @@ closure_function(3, 1, boolean, nvme_probe,
     pci_enable_io_and_memory(d);
 
     /* reset controller */
-    pci_bar_write_4(&n->bar, NVME_CC, 0);
-    int retries = 0;
-    while (1) {
-        if (!(pci_bar_read_4(&n->bar, NVME_CSTS) & NVME_CSTS_RDY))
-            break;
-        if (retries++ <= 8) {
-            kernel_delay(milliseconds(1 << retries));
-        } else {
-            msg_err("%s: failed to reset controller", func_ss);
-            goto deinit_acq;
-        }
+    if (!nvme_disable_ctrl(n)) {
+        msg_err("%s: failed to reset controller", func_ss);
+        goto deinit_acq;
     }
 
     n->vs = pci_bar_read_4(&n->bar, NVME_VS);
@@ -826,6 +852,11 @@ closure_function(3, 1, boolean, nvme_probe,
         n->ioq_order--;
     nvme_debug("new controller (version %d.%d.%d), MQES %d, I/O queue order %d",
                NVME_VS_MJR(n->vs), NVME_VS_MNR(n->vs), NVME_VS_TER(n->vs), mqes, n->ioq_order);
+    /* Controllers with this PCI ID that report NVMe 1.0.0 do not need this. */
+    n->defer_cq_head = (pci_get_vendor(d) == GOOGLE_NVME_VID) &&
+                       (pci_get_device(d) == GOOGLE_NVME_DID) &&
+                       (n->vs >= NVME_VER(1, 3, 0));
+    n->io_inflight = n->io_unacked = 0;
     n->cmds = allocate_vector(general, NVME_CID_MAX + 1);
     if (n->cmds == INVALID_ADDRESS) {
         msg_err("%s: failed to allocate request vector", func_ss);
@@ -835,6 +866,14 @@ closure_function(3, 1, boolean, nvme_probe,
                     NVME_AQA_ASQS(U64_FROM_BIT(NVME_ASQ_ORDER)));
     pci_bar_write_8(&n->bar, NVME_ASQ, physical_from_virtual(n->asq.ring));
     pci_bar_write_8(&n->bar, NVME_ACQ, physical_from_virtual(n->acq.ring));
+
+    /* QEMU drops admin completion interrupts if MSI-X is enabled after the
+     * controller. */
+    n->d = d;
+    if (!pci_enable_msix(d)) {
+        msg_err("%s: MSI-X not supported", func_ss);
+        goto free_cmds;
+    }
     pci_bar_write_4(&n->bar, NVME_CC, NVME_CC_IOCQES(find_order(sizeof(struct nvme_cqe)))
                     | NVME_CC_IOSQES(find_order(sizeof(struct nvme_sqe))) | NVME_CC_EN);
     retries = 0;
@@ -845,15 +884,13 @@ closure_function(3, 1, boolean, nvme_probe,
             kernel_delay(milliseconds(1 << retries));
         } else {
             msg_err("%s: failed to enable controller", func_ss);
-            goto free_cmds;
+            goto disable_ctrl;
         }
     }
-    n->d = d;
-    pci_enable_msix(d);
     if (pci_setup_msix(d, NVME_AQ_MSIX, init_closure_func(&n->admin_irq, thunk, nvme_admin_irq),
                        ss("nvme admin")) == INVALID_PHYSICAL) {
         msg_err("%s: failed to allocate MSI-X vector", func_ss);
-        goto free_cmds;
+        goto disable_ctrl;
     }
     n->attach_id = -1;
     list_init(&n->pending_reqs);
@@ -866,6 +903,15 @@ closure_function(3, 1, boolean, nvme_probe,
         d->driver_data = n;
         return true;
     }
+    pci_teardown_msix(d, NVME_AQ_MSIX);
+  disable_ctrl:
+    /* The controller may DMA into the admin rings until it is disabled. If it
+     * does not stop, leak everything it can still reach. */
+    if (!nvme_disable_ctrl(n)) {
+        msg_err("%s: failed to disable controller", func_ss);
+        return false;
+    }
+    pci_disable_msix(d);
   free_cmds:
     deallocate_vector(n->cmds);
   deinit_acq:
