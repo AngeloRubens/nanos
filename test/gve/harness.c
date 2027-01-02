@@ -1977,7 +1977,7 @@ static void scenario_tx_wake_threshold(void)
     CHECK(!tx->running && !queue_empty(tx->br),
           "B stays stopped until the two-packet descriptor watermark");
 
-    tx->head = 236;       /* two packets fit */
+    adapter->event_counters[tx->event_counter_idx] = htobe32(10); /* two packets fit */
     apply((thunk)&tx->enqueue_task);
     CHECK(tx->running && queue_empty(tx->br),
           "B resumes and drains when two-packet capacity is available");
@@ -1985,6 +1985,17 @@ static void scenario_tx_wake_threshold(void)
     run_tx_gqi_cleanup(tx);
     pbuf_free(p);
     CHECK(pbufs_live == live_before, "threshold test releases both pbuf refs");
+
+    adapter = make_adapter();
+    gve_tx_dqo_queue d = &adapter->tx_dqo[0];
+    make_tx_dqo_mode(adapter, d, 256, true);
+    d->tags_ntu = gve_tx_dqo_max_inflight(d->mask) - 1;
+    CHECK(gve_tx_room_dqo(d) && !gve_tx_wake_dqo(d), "one DQO tag stays reserved");
+    d->tags_ntu--;
+    d->qpl_free_slots = GVE_TX_MAX_DATA_DESCS;
+    CHECK(gve_tx_room_dqo(d) && !gve_tx_wake_dqo(d), "one packet of QPL slots");
+    d->qpl_free_slots *= 2;
+    CHECK(gve_tx_wake_dqo(d), "two tags and two packets of QPL slots");
 #endif
 }
 
@@ -2042,13 +2053,17 @@ static void scenario_tx_direct_and_fallback_order(void)
     CHECK(gtx->head == 1 && queue_empty(gtx->br),
           "GQI empty queue submits without software queueing");
     CHECK(direct->ref == 1, "GQI direct copy releases held ref");
+#if defined(GVE_TX_METRICS) && GVE_TX_VARIANT == 3
+    CHECK(gtx->metrics.direct == 1, "D records the GQI direct send");
+#endif
     older = make_pkt(90);
     later = make_pkt(100);
     pbuf_ref(older);
     CHECK(enqueue(gtx->br, older), "GQI seed older queued packet");
     CHECK(adapter->ndev.n.linkoutput(&adapter->ndev.n, later) == ERR_OK,
           "GQI nonempty queue accepts fallback packet");
-    CHECK(gtx->head == 3 && queue_empty(gtx->br),
+    CHECK(gtx->head == 3 && queue_empty(gtx->br) &&
+          be16toh(gtx->desc[1].pkt.len) == 90 && be16toh(gtx->desc[2].pkt.len) == 100,
           "GQI fallback drains older then new packet");
     gqi_dev_tx_complete_all(adapter, gtx);
     run_tx_gqi_cleanup(gtx);

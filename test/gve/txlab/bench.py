@@ -17,7 +17,11 @@ def percentile(values, p):
 
 def report(lines):
     last = {}
+    memory = []
     for line in lines:
+        mem = re.search(r'GVE-MEM ms=(\d+) used=(\d+)', line)
+        if mem:
+            memory.append(int(mem[2]))
         if 'GVE-TX v=' not in line:
             continue
         row = {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', line.split('GVE-TX ')[1])}
@@ -31,7 +35,8 @@ def report(lines):
     for row in last.values():
         row['mean_depth'] = row['sum'] / row['samples'] if row['samples'] else None
         row['busy_pct'] = 100 * row['busy'] / row['tries'] if row['tries'] else None
-    return last
+    return dict(queues=last, physical_bytes=dict(first=memory[0], peak=max(memory),
+                                                last=memory[-1]) if memory else None)
 
 
 def worker(host, end, probe):
@@ -105,7 +110,9 @@ if __name__ == '__main__':
     if args.self_test:
         assert percentile(range(1, 101), 99) == 99
         line = 'GVE-TX v=3 ms=10 q=0 samples=4 sum=6 peak=3 tries=4 busy=1 direct=2 fail=0 stops=1 wakes=1 us=3'
-        r = report([line])[0]
+        sample = report(['GVE-MEM ms=10 used=1234', line])
+        assert sample['physical_bytes']['peak'] == 1234
+        r = sample['queues'][0]
         assert r['mean_depth'] == 1.5 and r['busy_pct'] == 25
     elif args.serial:
         with open(args.serial) as src:

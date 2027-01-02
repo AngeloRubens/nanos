@@ -21,6 +21,8 @@ jobs:
           make -C test/gve run
           make -C test/gve sanitize
           make -C test/gve tsan
+      - name: Confirm the test detects a disabled variant
+        run: bash test/gve/txlab/check-variant.sh ${{ matrix.variant }}
   inputs:
     runs-on: ubuntu-24.04
     steps:
