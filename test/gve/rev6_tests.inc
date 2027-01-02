@@ -407,6 +407,10 @@ static void reset6(gve a)
     switch (fault) {
     case 0: case 1:             /* a command is never answered */
         g_adminq_noanswer_op = ops6[r6(8)];
+        if (r6(5) == 0) {       /* and the device never lets go */
+            g_pfn_hold = -1;
+            n6_fault[5]++;
+        }
         n6_fault[0]++;
         break;
     case 2:                     /* unregister refused, from the nth on */
@@ -484,9 +488,10 @@ static void scenario_rev6_fuzz(void)
         }
         rprintf("format %d: %ld packets, %d resets (%d with held buffers, %d "
                 "fatal; silent %d, unregister refused %d, no memory %d, refused "
-                "%d, stuck %d), %ld page writes\n", f, rx_delivered - del0,
+                "%d, stuck %d, silent and stuck %d), %ld page writes\n", f, rx_delivered - del0,
                 n6_resets, n6_held_over, n6_dead, n6_fault[0], n6_fault[1],
-                n6_fault[2], n6_fault[3], n6_fault[4], t6_touches);
+                n6_fault[2], n6_fault[3], n6_fault[4], n6_fault[5],
+                t6_touches);
     }
 }
 
