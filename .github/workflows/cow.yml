@@ -1,0 +1,23 @@
+name: COW regression
+on:
+  push:
+    branches: [check/pr2206-v4-ci]
+permissions:
+  contents: read
+jobs:
+  mmap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [fixed, without-cow]
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 3
+    - if: matrix.version == 'without-cow'
+      run: git restore --source=HEAD~2 src/kernel/pagecache.c
+    - run: sudo apt-get update && sudo apt-get install -y nasm qemu-system-x86 ent ruby golang-go
+    - run: make -j4 image
+    - run: timeout 240s make VCPUS=2 run-noaccel TARGET=mmap
