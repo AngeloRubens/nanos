@@ -1,0 +1,149 @@
+nanos gVNIC driver: hardware tests on GCP, 2027-01-01
+=====================================================
+
+Per-run summaries from analysis.txt are collected in measurements.txt.
+Zone us-central1-a, Spot VMs, MTU 1460, clients on Linux (Ubuntu 24.04) in the
+same zone, traffic over internal addresses.
+
+1. What was tested
+------------------
+Driver branches: gve-split-3-r6 eea49e08 (main), gve-split-1-r6 96ba719a (GQI
+only), gve-split-3-r3b 96ca2862 (comparison), upstream master 215b2365.
+Each test build is the branch + origin/nd-slim2 16040dda (NVMe fix) + 757d635e
+(aarch64 ISB) + one test commit, on fork branches gcp/*. Built in CI only
+(x86_64 and aarch64). Checksums: artifacts-sha256.txt. The test commit adds
+per-queue counters, a 10 s console report and a timer that forces an adapter
+reset (manifest option). gcp/r6-s3-plain has no test code in the driver.
+The reviewed branches were not changed.
+
+Machines and queue formats obtained:
+  GQI-QPL   n2-standard-8 (4 queues), t2a-standard-8 arm64 (4 queues)
+  DQO-RDA   c3-standard-8 (8 queues), c4a-standard-8 arm64 (8 queues)
+  DQO-QPL   n4-standard-8 (8 queues), n4a-standard-8 arm64 (8 queues)
+  GQI-RDA   not offered by any machine tried (no device option 0x1 or 0x2).
+            gve-slim-r6 was therefore NOT tested.
+
+2. Summary
+----------
+- All three formats that exist on these machines boot, bring up the link, get an
+  address and move data both ways, on x86_64 and arm64.
+- No corrupted transfer in any run (every transfer is checked with SHA-256 and
+  length).
+- No watchdog reset, no stuck queue, no admin command error, no TX enqueue
+  failure or drop, no DQO miss, alternate miss, reinjection or bad tag.
+- 21 forced resets, all completed, traffic resumed after each one.
+- One thing to look at: on GQI-QPL a reset under load often leaks the RX buffers
+  of a queue (section 6). This is the designed path, but it does happen.
+- The always-armed TX interrupt arrives and costs no throughput that these tests
+  can see. When idle it does not fire.
+- Upstream master cannot be used as a throughput baseline: its driver does not
+  come up on these machines.
+
+3. Boot, link, DHCP, integrity
+------------------------------
+Short runs, both directions and mixed, all transfers OK:
+  func-n2        r6, GQI-QPL      2564 down, 2451 up
+  func-c3        r6, DQO-RDA      2583 down, 2915 up
+  func-plain-n2  r6 no test code, GQI-QPL   3700 down, 2969 up
+  func-plain-c3  r6 no test code, DQO-RDA   2919 down, 3100 up
+  func-plain-n4  r6 no test code, DQO-QPL   2274 down, 2298 up
+  func-s1-n2     split-1, GQI-QPL, 4 q      3677 down, 2888 up
+  func-s1-c3     split-1, GQI-QPL, 8 q      3595 down, 5161 up
+TX and RX packets and TX and RX interrupts are spread evenly over all queues
+(see measurements.txt). The uninstrumented build
+was run on x86_64 only.
+
+4. Long runs under load
+-----------------------
+Many parallel downloads and uploads, then idle, with forced resets near the
+end. "INT" = transfers cut short; each one overlaps a forced reset
+. Corrupt transfers: 0 everywhere.
+
+run              format   time   down OK/INT   up OK/INT    GB down/up     resets
+soak-gqiqpl-n2   GQI-QPL  35 min 165322/6      187335/0     1387/1572      4/4
+soak-dqorda-c3   DQO-RDA  35 min 156474/3      182034/0     1313/1527      4/4
+soak-dqoqpl-n4   DQO-QPL  35 min 145300/3      145543/0     1219/1221      4/4
+arm-gqiqpl-t2a   GQI-QPL  13 min  59886/13      66867/0      502/561       3/3
+arm-dqorda-c4a   DQO-RDA  13 min  43488/17      34043/1      365/286       3/3
+arm-dqoqpl-n4a   DQO-QPL  13 min  54681/10      48319/1      459/405       3/3
+
+Reset time: about 70 ms (t2a), 175 ms (n2), 500 ms (c4a), 570 ms (c3),
+590 ms (n4a), 700 ms (n4). Long runs on arm64 were 13 minutes, not "some tens".
+Each long run is one boot. The x86_64 and t2a long runs had the client
+(n2-standard-8) at 83 to 96% CPU, so their rates (about 600 to 750 MB/s each
+way) are not the driver's limit.
+
+5. TX interrupt: r6 (always armed) against r3b (armed only when a queue stops)
+----------------------------------------------------------------------------
+Eight load phases of 40 s (1, 8, 32 downloads; 1, 8, 32 uploads; 16+16 mixed;
+8 rate-limited downloads), then 60 s idle. Two runs per driver and machine.
+Client: n2-highcpu-16. Full numbers: throughput-table.txt,
+see measurements.txt.
+
+Does it arrive: yes, on every queue and in every format.
+Rate under load (r6): 4 000 to 129 000 TX interrupts/s over all queues;
+0.007 to 0.26 interrupts per TX packet. Highest on GQI-QPL n2 uploads
+(0.22 to 0.26, about 120 000/s with 4 queues). Lowest with 32 downloads
+(about 0.01). In the long runs the average was 0.07 to 0.11 on x86_64 and
+0.02 to 0.10 on arm64.
+Idle: 0 interrupts/s with both drivers. (analysis.txt prints ratios such as
+1.0000 for idle; they come from a handful of packets and mean nothing.)
+r3b: practically no TX interrupts (0 to 270/s).
+
+Throughput, MB/s down+up, both runs of each:
+            n2 (GQI-QPL)              c3 (DQO-RDA)              n4 (DQO-QPL)
+phase       r6          r3b           r6          r3b           r6           r3b
+down8       1465 1508   1546 1248     1411 1316   1389 1181     1145  753    740  744
+down32      1577 1650   1685 1248     1261 1243   1276 1097     1108  709    702  719
+up8         1278 1280   1360 1233     1353 1561   1725 1525     1087  796    735  786
+up32        1246 1258   1326 1193     1426 1498   1589 1393     1034  713    718  737
+both16      1430 1449   1576 1412     1478 1475   1534 1301     1114  746    696  742
+
+Two runs of the same build differ by up to 35% (r3b n2 down32), and on n4 by a
+factor of up to 2.5 (r6 up1: 587 against 237; the first r6 n4 VM was faster in
+every phase than the other three n4 VMs). The difference between r6 and r3b is inside that spread. No
+regression and no gain can be claimed. c3 up8 is the one phase where both r3b
+runs are at or above both r6 runs' average; two runs are too few to call it.
+Guest CPU time was not measured and latency was not measured. The client was
+not the limit in these runs (2 to 60% CPU).
+
+Baseline with upstream master: on n2-standard-8 and c3-standard-8 the master
+driver prints "GVE: failed to set up TX/RX queues" and there is no network
+(build = 215b2365 + NVMe fix + ISB). This
+matches the earlier master tests (HANDOFF.md, 2026-12-17 and after: the 4 MiB
+RX page list allocation fails). So there is no master number to compare with.
+n4 offers no GQI, which is all master supports.
+
+6. Forced reset, and the leak on GQI-QPL
+----------------------------------------
+There is no device-side way to request a reset that we could trigger, so the
+test build calls the driver's own gve_trigger_reset() from a timer. The reset
+code itself is the reviewed code. A reset requested by the device (live
+migration) was NOT tested: Spot VMs do not live migrate.
+
+On GQI-QPL, resets under load printed
+  GVE: RX teardown: queue N still has buffers held by the stack; leaking its
+  pbuf pool, page list and chained buffers
+soak-gqiqpl-n2: at 3 of the 4 resets. arm-gqiqpl-t2a: queues 0 and 1 at one of
+the 3 resets. It did not appear on DQO-RDA or DQO-QPL. The RX page list is
+1024 pages (4 MiB) per queue, so each time at least that much memory is lost
+until reboot. Nothing failed afterwards. This is the deliberate choice in the
+driver (leak instead of free memory the stack still uses), but under load it is
+the common case, not a rare one. On a small VM with repeated resets it adds up.
+The follow-up comparison in ../r8/report.txt tests the fix.
+
+7. DQO miss completions
+-----------------------
+0 miss, 0 alternate miss, 0 reinjection, 0 bad tag on c3, c4a, n4, n4a, over
+the long runs (about 3 billion TX packets in the two x86_64 long runs alone). These
+tests give no data on how the device behaves when it does send a miss.
+
+8. Not tested
+-------------
+- GQI-RDA and gve-slim-r6: no such device.
+- Device-requested reset, live migration, link down.
+- C4, C4D, N2D, C3D, and sizes other than 8 vCPUs; 2 vCPU machines.
+- Uninstrumented build on arm64.
+- Jumbo MTU, UDP, many small packets, latency, guest CPU use.
+- More than about 1.7 GB/s; the machines' network limit was not determined.
+- Long runs longer than 35 minutes.

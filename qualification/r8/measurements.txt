@@ -1,0 +1,118 @@
+
+mem-r6-n2
+transfers: {('down', 'INTERRUPTED'): 184, ('down', 'OK'): 3313, ('up', 'INTERRUPTED'): 1, ('up', 'OK'): 9256} verified GB down=222.3 up=607.8
+warm      128s clientcpu=23.3 down=385MB/s up=964MB/s | 110s window: tx=698485pps rx=762719pps txirq=111152/s rxirq=27796/s arm=114465/s txirq/txpkt=0.1591 arm/txpkt=0.1639 rxirq/rxpkt=0.0364 stop=102158 race=364403
+load      480s clientcpu=23.5 down=360MB/s up=1008MB/s | 470s window: tx=668124pps rx=754899pps txirq=110501/s rxirq=27996/s arm=113569/s txirq/txpkt=0.1654 arm/txpkt=0.1700 rxirq/rxpkt=0.0371 stop=421922 race=1442057
+idle      209s clientcpu=- | 200s window: tx=2pps rx=3pps txirq=2/s rxirq=3/s arm=3/s txirq/txpkt=0.9114 arm/txpkt=1.3240 rxirq/rxpkt=0.9872 stop=0 race=0
+per queue at 1002s uptime:
+  q0 tx=98929978 rx=114370545 txB=61666737531 rxB=161017528559 txirq=16384574 rxirq=4210295 arm=16868002 race=483276 stop=125721 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q1 tx=98936022 rx=110939149 txB=62765930451 rxB=156176400728 txirq=16165874 rxirq=4126563 arm=16612875 race=446842 stop=139346 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q2 tx=100511756 rx=108754398 txB=61635028422 rxB=153113724663 txirq=16485739 rxirq=4062374 arm=16934080 race=448266 stop=129308 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q3 tx=101565859 rx=114895149 txB=63471090889 rxB=161795158100 txirq=16626135 rxirq=4193246 arm=17099427 race=473170 stop=138666 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  G {'flags': 4, 'mgmtirq': 0, 'resets': 26, 'q': 4, 'dqo': 0, 'qpl': 0}
+snapshots with a stuck queue: 0
+
+mem-r8-n2
+transfers: {('down', 'INTERRUPTED'): 172, ('down', 'OK'): 3236, ('up', 'OK'): 9227} verified GB down=217.2 up=605.8
+warm      128s clientcpu=23.4 down=380MB/s up=965MB/s | 110s window: tx=690516pps rx=761617pps txirq=111752/s rxirq=26722/s arm=115011/s txirq/txpkt=0.1618 arm/txpkt=0.1666 rxirq/rxpkt=0.0351 stop=93131 race=358530
+load      481s clientcpu=23.3 down=351MB/s up=1003MB/s | 470s window: tx=660634pps rx=751963pps txirq=110727/s rxirq=27185/s arm=113757/s txirq/txpkt=0.1676 arm/txpkt=0.1722 rxirq/rxpkt=0.0362 stop=379083 race=1423883
+idle      209s clientcpu=- | 200s window: tx=2pps rx=3pps txirq=2/s rxirq=3/s arm=3/s txirq/txpkt=0.8637 arm/txpkt=1.2564 rxirq/rxpkt=0.9921 stop=0 race=0
+per queue at 982s uptime:
+  q0 tx=98578199 rx=106032044 txB=60809006248 rxB=149385064581 txirq=16360783 rxirq=3944298 arm=16827995 race=467019 stop=121817 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q1 tx=101108618 rx=111336311 txB=61363595429 rxB=156750511890 txirq=16926700 rxirq=4032119 arm=17406455 race=479755 stop=118506 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q2 tx=99224910 rx=117203121 txB=61300564718 rxB=165101188815 txirq=16423671 rxirq=4050990 arm=16865914 race=442157 stop=123971 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q3 tx=96935397 rx=112757816 txB=61320295460 rxB=158761694449 txirq=16130559 rxirq=4052119 arm=16567420 race=436607 stop=118968 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  G {'flags': 4, 'mgmtirq': 0, 'resets': 26, 'q': 4, 'dqo': 0, 'qpl': 0}
+snapshots with a stuck queue: 0
+
+short-r8-c3
+transfers: {('down', 'INTERRUPTED'): 27, ('down', 'OK'): 24924, ('up', 'INTERRUPTED'): 2, ('up', 'OK'): 27364} verified GB down=209.1 up=229.5
+load      321s clientcpu=47.1 down=651MB/s up=715MB/s | 310s window: tx=740463pps rx=528456pps txirq=40611/s rxirq=11023/s arm=40790/s txirq/txpkt=0.0548 arm/txpkt=0.0551 rxirq/rxpkt=0.0209 stop=0 race=53567
+idle      122s clientcpu=- | 120s window: tx=2pps rx=3pps txirq=2/s rxirq=3/s arm=3/s txirq/txpkt=1.0269 arm/txpkt=1.3962 rxirq/rxpkt=1.0000 stop=0 race=0
+per queue at 502s uptime:
+  q0 tx=30585828 rx=21321439 txB=29302827832 rxB=30201688141 txirq=1353212 rxirq=366904 arm=1359398 race=5888 stop=0 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q1 tx=30426944 rx=21365805 txB=29123329498 rxB=30281921777 txirq=1723464 rxirq=463471 arm=1731499 race=7744 stop=0 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q2 tx=26370699 rx=20842966 txB=23410520027 rxB=29524291135 txirq=1628793 rxirq=460658 arm=1635744 race=6659 stop=0 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q3 tx=30577237 rx=21029067 txB=29159003415 rxB=29784329488 txirq=1739501 rxirq=459395 arm=1747642 race=7846 stop=0 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q4 tx=30448813 rx=21042104 txB=29333326133 rxB=29789578181 txirq=1349436 rxirq=368076 arm=1355724 race=5982 stop=0 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q5 tx=30520675 rx=21244907 txB=29171598862 rxB=30113735803 txirq=1738882 rxirq=465156 arm=1746260 race=7087 stop=0 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q6 tx=26505107 rx=20471621 txB=23383999190 rxB=29000087551 txirq=1653700 rxirq=458875 arm=1660499 race=6472 stop=0 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q7 tx=30636511 rx=21163108 txB=29058218511 rxB=29973648567 txirq=1753553 rxirq=469440 arm=1761242 race=7406 stop=0 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  G {'flags': 4, 'mgmtirq': 0, 'resets': 10, 'q': 8, 'dqo': 1, 'qpl': 0}
+snapshots with a stuck queue: 0
+
+short-r8-t2a
+transfers: {('down', 'INTERRUPTED'): 30, ('down', 'OK'): 26825, ('up', 'OK'): 21446} verified GB down=225.0 up=179.9
+load      321s clientcpu=44.0 down=700MB/s up=560MB/s | 310s window: tx=714365pps rx=418073pps txirq=55007/s rxirq=5028/s arm=56716/s txirq/txpkt=0.0770 arm/txpkt=0.0794 rxirq/rxpkt=0.0120 stop=39584 race=530063
+idle      124s clientcpu=- | 120s window: tx=2pps rx=3pps txirq=2/s rxirq=3/s arm=3/s txirq/txpkt=0.9423 arm/txpkt=1.3077 rxirq/rxpkt=0.9711 stop=0 race=0
+per queue at 502s uptime:
+  q0 tx=57791109 rx=33471353 txB=60304371797 rxB=46929913343 txirq=4407819 rxirq=414539 arm=4548384 race=140565 stop=11133 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q1 tx=56895823 rx=33394753 txB=58802221324 rxB=46812766304 txirq=4417982 rxirq=389917 arm=4553142 race=135153 stop=10501 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q2 tx=57804307 rx=33013773 txB=59810476008 rxB=46286621755 txirq=4409487 rxirq=412057 arm=4545797 race=136311 stop=9987 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q3 tx=56100605 rx=33675954 txB=58584379787 rxB=47206737418 txirq=4322732 rxirq=390618 arm=4456325 race=133544 stop=9751 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  G {'flags': 4, 'mgmtirq': 0, 'resets': 10, 'q': 4, 'dqo': 0, 'qpl': 0}
+snapshots with a stuck queue: 0
+
+tput-r6-n2-1
+transfers: {('down', 'OK'): 6464, ('up', 'OK'): 6885} verified GB down=433.8 up=462.0
+down8     124s clientcpu=47.3 down=1520MB/s | 110s window: tx=1073995pps rx=24558pps txirq=24080/s rxirq=6476/s arm=25234/s txirq/txpkt=0.0224 arm/txpkt=0.0235 rxirq/rxpkt=0.2637 stop=117209 race=126548
+down32    125s clientcpu=51.0 down=1615MB/s | 110s window: tx=1138195pps rx=26948pps txirq=7499/s rxirq=3682/s arm=7634/s txirq/txpkt=0.0066 arm/txpkt=0.0067 rxirq/rxpkt=0.1366 stop=115025 race=14322
+up8       125s clientcpu=12.1 up=1299MB/s | 110s window: tx=514433pps rx=951970pps txirq=122955/s rxirq=36639/s arm=123683/s txirq/txpkt=0.2390 arm/txpkt=0.2404 rxirq/rxpkt=0.0385 stop=0 race=79708
+up32      126s clientcpu=12.5 up=1277MB/s | 109s window: tx=505030pps rx=935703pps txirq=127736/s rxirq=33317/s arm=128524/s txirq/txpkt=0.2529 arm/txpkt=0.2545 rxirq/rxpkt=0.0356 stop=0 race=86263
+both16    125s clientcpu=23.4 down=338MB/s up=1119MB/s | 120s window: tx=679771pps rx=826194pps txirq=112775/s rxirq=29597/s arm=114959/s txirq/txpkt=0.1659 arm/txpkt=0.1691 rxirq/rxpkt=0.0358 stop=57219 race=261748
+idle       60s clientcpu=- | 50s window: tx=0pps rx=0pps txirq=0/s rxirq=0/s arm=0/s txirq/txpkt=1.0000 arm/txpkt=2.0000 rxirq/rxpkt=1.0000 stop=0 race=0
+per queue at 822s uptime:
+  q0 tx=121935086 rx=85789014 txB=114840947478 rxB=119390223922 txirq=12309244 rxirq=3436944 arm=12468613 race=158800 stop=79506 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q1 tx=122447285 rx=86192062 txB=115201712341 rxB=119948268901 txirq=12430244 rxirq=3433945 arm=12589240 race=158439 stop=87547 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q2 tx=122166500 rx=87136418 txB=115175212549 rxB=121275680189 txirq=12281660 rxirq=3425099 arm=12440668 race=158458 stop=85747 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q3 tx=121730308 rx=86340841 txB=114944956778 rxB=120091017110 txirq=12342100 rxirq=3424959 arm=12487117 race=144415 stop=83084 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  G {'flags': 4, 'mgmtirq': 0, 'resets': 0, 'q': 4, 'dqo': 0, 'qpl': 0}
+snapshots with a stuck queue: 0
+
+tput-r6-n2-2
+transfers: {('down', 'OK'): 6454, ('up', 'OK'): 6784} verified GB down=433.1 up=455.3
+down8     125s clientcpu=46.6 down=1498MB/s | 100s window: tx=1056319pps rx=25686pps txirq=23196/s rxirq=6444/s arm=24715/s txirq/txpkt=0.0220 arm/txpkt=0.0234 rxirq/rxpkt=0.2509 stop=115603 race=151600
+down32    126s clientcpu=51.6 down=1634MB/s | 120s window: tx=1152303pps rx=28739pps txirq=7598/s rxirq=3992/s arm=7807/s txirq/txpkt=0.0066 arm/txpkt=0.0068 rxirq/rxpkt=0.1389 stop=174214 race=24532
+up8       124s clientcpu=12.1 up=1281MB/s | 110s window: tx=506748pps rx=939176pps txirq=127972/s rxirq=36427/s arm=129264/s txirq/txpkt=0.2525 arm/txpkt=0.2551 rxirq/rxpkt=0.0388 stop=0 race=142112
+up32      126s clientcpu=12.6 up=1261MB/s | 120s window: tx=497159pps rx=923696pps txirq=133432/s rxirq=32063/s arm=134894/s txirq/txpkt=0.2684 arm/txpkt=0.2713 rxirq/rxpkt=0.0347 stop=0 race=175238
+both16    125s clientcpu=23.0 down=332MB/s up=1100MB/s | 110s window: tx=668063pps rx=812342pps txirq=115577/s rxirq=29055/s arm=118455/s txirq/txpkt=0.1730 arm/txpkt=0.1773 rxirq/rxpkt=0.0358 stop=42557 race=316651
+idle       60s clientcpu=- | 50s window: tx=0pps rx=0pps txirq=0/s rxirq=0/s arm=0/s txirq/txpkt=1.0000 arm/txpkt=2.0000 rxirq/rxpkt=1.0000 stop=0 race=0
+per queue at 822s uptime:
+  q0 tx=119517598 rx=83666001 txB=112746628848 rxB=116255761421 txirq=12732184 rxirq=3377056 arm=12963605 race=231069 stop=92017 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q1 tx=121671333 rx=84715362 txB=114733245397 rxB=117654582837 txirq=12786769 rxirq=3343623 arm=13007334 race=220304 stop=98917 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q2 tx=122452459 rx=86336747 txB=116296045586 rxB=119957468452 txirq=12804937 rxirq=3395612 arm=13042723 race=237494 stop=100621 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q3 tx=121072181 rx=86141443 txB=115523514773 rxB=119814006385 txirq=12607170 rxirq=3352427 arm=12835862 race=228362 stop=102328 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  G {'flags': 4, 'mgmtirq': 0, 'resets': 0, 'q': 4, 'dqo': 0, 'qpl': 0}
+snapshots with a stuck queue: 0
+
+tput-r8-n2-1
+transfers: {('down', 'OK'): 6660, ('up', 'OK'): 6912} verified GB down=446.9 up=463.9
+down8     125s clientcpu=48.9 down=1564MB/s | 110s window: tx=1104285pps rx=24144pps txirq=26180/s rxirq=6802/s arm=27331/s txirq/txpkt=0.0237 arm/txpkt=0.0247 rxirq/rxpkt=0.2817 stop=111789 race=126170
+down32    126s clientcpu=53.6 down=1679MB/s | 120s window: tx=1184386pps rx=27406pps txirq=7563/s rxirq=3811/s arm=7708/s txirq/txpkt=0.0064 arm/txpkt=0.0065 rxirq/rxpkt=0.1391 stop=98976 race=16987
+up8       125s clientcpu=12.6 up=1304MB/s | 110s window: tx=516203pps rx=955382pps txirq=120406/s rxirq=40024/s arm=121049/s txirq/txpkt=0.2333 arm/txpkt=0.2345 rxirq/rxpkt=0.0419 stop=0 race=70356
+up32      126s clientcpu=12.6 up=1280MB/s | 120s window: tx=505853pps rx=937938pps txirq=128508/s rxirq=35736/s arm=129264/s txirq/txpkt=0.2540 arm/txpkt=0.2555 rxirq/rxpkt=0.0381 stop=0 race=90342
+both16    125s clientcpu=23.1 down=332MB/s up=1126MB/s | 110s window: tx=678000pps rx=830973pps txirq=113966/s rxirq=31665/s arm=116240/s txirq/txpkt=0.1681 arm/txpkt=0.1714 rxirq/rxpkt=0.0381 stop=39038 race=249859
+idle       60s clientcpu=- | 50s window: tx=0pps rx=0pps txirq=0/s rxirq=0/s arm=0/s txirq/txpkt=1.0000 arm/txpkt=2.0000 rxirq/rxpkt=1.0000 stop=0 race=0
+per queue at 822s uptime:
+  q0 tx=123626694 rx=89012225 txB=117571010483 rxB=123791772486 txirq=12327695 rxirq=3778082 arm=12482484 race=154233 stop=74054 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q1 tx=125125421 rx=85971442 txB=119573621763 rxB=119600892947 txirq=12402858 rxirq=3689955 arm=12561244 race=157866 stop=71509 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q2 tx=124447041 rx=86378225 txB=119134511980 rxB=120294409597 txirq=12297478 rxirq=3649726 arm=12456844 race=158853 stop=77070 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q3 tx=124933173 rx=85436912 txB=117569408252 rxB=118900803773 txirq=12543009 rxirq=3647498 arm=12689670 race=146054 stop=72370 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  G {'flags': 4, 'mgmtirq': 0, 'resets': 0, 'q': 4, 'dqo': 0, 'qpl': 0}
+snapshots with a stuck queue: 0
+
+tput-r8-n2-2
+transfers: {('down', 'OK'): 6339, ('up', 'OK'): 6737} verified GB down=425.4 up=452.1
+down8     124s clientcpu=45.6 down=1455MB/s | 110s window: tx=1027284pps rx=25915pps txirq=22542/s rxirq=6161/s arm=24039/s txirq/txpkt=0.0219 arm/txpkt=0.0234 rxirq/rxpkt=0.2378 stop=131946 race=164373
+down32    126s clientcpu=50.7 down=1606MB/s | 120s window: tx=1132295pps rx=28727pps txirq=7063/s rxirq=4249/s arm=7261/s txirq/txpkt=0.0062 arm/txpkt=0.0064 rxirq/rxpkt=0.1479 stop=234089 race=23290
+up8       125s clientcpu=11.8 up=1272MB/s | 110s window: tx=502955pps rx=932367pps txirq=131483/s rxirq=36808/s arm=133448/s txirq/txpkt=0.2614 arm/txpkt=0.2653 rxirq/rxpkt=0.0395 stop=0 race=216346
+up32      126s clientcpu=12.2 up=1245MB/s | 120s window: tx=490761pps rx=912431pps txirq=130600/s rxirq=31894/s arm=132097/s txirq/txpkt=0.2661 arm/txpkt=0.2692 rxirq/rxpkt=0.0350 stop=0 race=179427
+both16    126s clientcpu=23.0 down=340MB/s up=1091MB/s | 110s window: tx=669595pps rx=805797pps txirq=115071/s rxirq=29483/s arm=118220/s txirq/txpkt=0.1719 arm/txpkt=0.1766 rxirq/rxpkt=0.0366 stop=41304 race=346445
+idle       60s clientcpu=- | 50s window: tx=0pps rx=0pps txirq=0/s rxirq=0/s arm=0/s txirq/txpkt=1.0000 arm/txpkt=2.0000 rxirq/rxpkt=1.0000 stop=0 race=0
+per queue at 822s uptime:
+  q0 tx=118044841 rx=86661287 txB=111386560281 rxB=120511733152 txirq=12661497 rxirq=3422948 arm=12922738 race=260961 stop=108425 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q1 tx=121418460 rx=83228322 txB=114478260395 rxB=115563290726 txirq=12885091 rxirq=3408215 arm=13155008 race=269757 stop=117285 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q2 tx=117819376 rx=86671145 txB=111814764196 rxB=120444758665 txirq=12539524 rxirq=3408695 arm=12802355 race=262689 stop=121114 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=0 run=1 stuck=0 br=0
+  q3 tx=120718105 rx=82043187 txB=113539881291 rxB=113886498621 txirq=12860489 rxirq=3348823 arm=13109096 race=248391 stop=119992 enqfail=0 drop=0 miss=0 altmiss=0 reinj=0 badtag=0 inflight=0 armed=1 run=1 stuck=0 br=0
+  G {'flags': 4, 'mgmtirq': 0, 'resets': 0, 'q': 4, 'dqo': 0, 'qpl': 0}
+snapshots with a stuck queue: 0

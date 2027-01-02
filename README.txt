@@ -1,11 +1,22 @@
 gVNIC driver qualification runs on Google Compute Engine
 
+January 2027, 8 vCPU Spot VMs in us-central1-a
+- qualification/r6/report.txt covers all three formats on x86_64 and
+  aarch64, the master baseline and the RX pool leak found during resets.
+- qualification/r8/report.txt compares the fix with r6 under identical
+  workloads and includes follow-up runs on T2A and C3.
+- Each directory includes build checksums and per-run measurements.
+  The reports describe the instrumentation used for each build.
+  Reset tests trigger recovery from a timer. Live migration was not tested.
+
+December 2026, earlier validation (files directly under qualification/)
+-----------------------------------------------------------------------
 This directory holds the plain-text reports of the hardware runs behind the gVNIC
 driver work in the branch gve-fixes of this fork (src/gcp/gve, test/gve). The
 reports were written when each run finished; failures and gaps are kept.
 
 How the runs were built
-- The driver code is the branch gve-fixes (see the head commit in the issue text).
+- The driver code is the branch gve-fixes.
 - Hardware runs used test builds of that code with extra passive logging
   (per-queue counters, a reset hook that forces a gVNIC reset at given times) and a
   small HTTP server serving a payload with a known SHA-256. These builds are
@@ -26,5 +37,5 @@ Files
   a forced reset every 60 seconds.
 - gqi-rda-availability.txt: why GQI-RDA could not be tested.
 
-Not covered: GQI-RDA on hardware, Arm throughput and soak, guest TCP with
+Not covered in December: GQI-RDA on hardware, Arm throughput and soak, guest TCP with
 segments above 1500 bytes, machines with more than 8 vCPU, confidential VMs.

@@ -1,0 +1,58 @@
+gVNIC RX pool lifetime on GCP, 2027-01-02 UTC
+
+The reference-counted GQI-QPL pool fixed the leak reproduced on N2.
+All 104 retired pools were freed on r8. On r6, 103 survived, accounting
+for 412 MiB of RX pages alone. Active queues require four pools.
+
+Builds and workload
+-------------------
+gve-split-3-r8 9d298608, instrumented gcp/r8-s3 81d010c3
+gve-split-3-r6 eea49e08, instrumented gcp/r8-cmp-r6 5a46e1ca
+Both include the NVMe and ARM ISB changes. See artifacts-sha256.txt.
+Spot guests in us-central1-a, 8 vCPUs. HTTP client verifies download
+SHA-256 and length locally and checks the corresponding server results
+for uploads. N2 has four queue pairs. After warmup, eight downloads and
+eight uploads of 64 MiB run alongside twelve 8 MiB uploads with slow
+server reads. First reset at 290 s, then every 16 s, 26 in total.
+
+Physical heap used (MiB), see memory.txt
+                         warm (262 s)   idle (822 s)   last    live   pages
+r6                           122.9          543.0     533.4    107   109568
+r8                           123.5          123.7     115.1      4     4096
+
+Cold boot is not the warmed baseline. Physical use includes all kernel
+allocations. On r8, 98 of 104 queue teardowns reported held buffers
+(29,170 summed across events). No keep-pages event was recorded.
+
+Recovery and integrity, client and serial logs
+guest             resets   OK    interrupted   verified GB   min OK in 10 s
+N2 r6 GQI-QPL       26   12569       185          830.1           202
+N2 r8 GQI-QPL       26   12463       172          823.0           198
+T2A r8 GQI-QPL      10   48271        30          404.9          1564
+C3 r8 DQO-RDA       10   52288        29          438.6          1692
+
+Every reset completed. The last column counts successes after completion
+using Cloud Logging timestamps. No digest or length mismatches among
+completed transfers and no stuck queues in sampled stats. Existing TCP
+connections can break. All 172 N2 r8 interruptions were partial downloads
+(curl 18), ending 0.36 to 2.46 s after the nearest reset start.
+T2A (arm64) and C3 used 8 MiB transfers, 8 slow readers and resets every
+25 s starting at 60 s. T2A freed 40 of 44 pools, with 9,656 held buffers
+across 35 queue teardowns. C3 does not use this GQI pool.
+
+N2 without resets, client MB/s, means of two runs (r8 r6 r6 r8)
+phase             r6      r8    change    guest CPU % r6 / r8
+down 8          1509    1509.5   +0.03       81.8 / 81.2
+down 32         1624.5  1642.5   +1.11       95.7 / 99.6
+up 8            1290    1288     -0.16       94.1 / 97.0
+up 32           1269    1262.5   -0.51       94.4 / 99.9
+16 each, sum    1444.5  1444.5    0.00       99.1 / 99.4
+
+No interrupted transfers without resets. CPU from Cloud Monitoring, mean
+of run means, only one or two full minutes per phase per run (cpu.txt).
+Higher CPU in some r8 phases warrants more samples before drawing a
+conclusion. During N2 reset load CPU averaged 95.8% r6 and 95.4% r8.
+No coverage of device-initiated resets, migration, GQI-RDA, DQO-QPL,
+failed page deregistration or uninstrumented kernels in this comparison.
+
+Per-run rates are in measurements.txt. Memory samples are in memory.txt.

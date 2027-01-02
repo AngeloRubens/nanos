@@ -1,0 +1,42 @@
+tput-r6-n2-1 13 samples
+  down8    80.2%  (1 samples: 80.2)
+  down32   96.9%  (2 samples: 96.2 97.7)
+  up8      95.5%  (1 samples: 95.5)
+  up32     97.8%  (1 samples: 97.8)
+  both16   98.2%  (1 samples: 98.2)
+  idle    no full sample
+tput-r6-n2-2 15 samples
+  down8    83.3%  (1 samples: 83.3)
+  down32   94.5%  (1 samples: 94.5)
+  up8      92.7%  (1 samples: 92.7)
+  up32     91.0%  (2 samples: 94.4 87.7)
+  both16  100.0%  (1 samples: 100.0)
+  idle    no full sample
+tput-r8-n2-1 14 samples
+  down8    79.5%  (2 samples: 79.6 79.4)
+  down32   99.7%  (1 samples: 99.7)
+  up8      97.0%  (1 samples: 97.0)
+  up32    100.4%  (1 samples: 100.4)
+  both16   99.4%  (2 samples: 99.9 98.9)
+  idle    no full sample
+tput-r8-n2-2 13 samples
+  down8    82.8%  (1 samples: 82.8)
+  down32   99.5%  (2 samples: 100.0 98.9)
+  up8      96.9%  (1 samples: 96.9)
+  up32     99.4%  (1 samples: 99.4)
+  both16   99.4%  (1 samples: 99.4)
+  idle    no full sample
+mem-r6-n2 16 samples
+  warm     76.5%  (2 samples: 77.9 75.2)
+  load     95.8%  (7 samples: 85.4 97.0 97.3 97.4 97.9 97.8 97.6)
+  idle      2.5%  (3 samples: 7.3 0.1 0.1)
+mem-r8-n2 18 samples
+  warm     94.6%  (1 samples: 94.6)
+  load     95.4%  (7 samples: 97.8 97.1 97.7 98.2 97.4 97.6 82.2)
+  idle      0.1%  (2 samples: 0.1 0.1)
+short-r8-c3 10 samples
+  load     92.7%  (4 samples: 90.5 93.2 92.4 94.8)
+  idle      2.4%  (1 samples: 2.4)
+short-r8-t2a 8 samples
+  load     85.1%  (4 samples: 89.6 89.7 90.1 71.0)
+  idle      0.0%  (1 samples: 0.0)
