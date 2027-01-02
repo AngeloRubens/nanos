@@ -2,25 +2,27 @@ name: Page cache stress
 on:
   push:
     branches:
-      - 'check/pr2206-v2-final'
+      - 'check/pr2206-v2-debug'
 env:
   PKGS: nasm qemu-system-x86 ent ruby golang-go gdb
 jobs:
   stress:
-    name: stress ${{ matrix.v }} ${{ matrix.m }} ${{ matrix.a }}
+    name: debug ${{ matrix.v }} ${{ matrix.m }} ${{ matrix.a }} ${{ matrix.s }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        v: [base, new, nocow, naive]
-        m: [scan, twofaults, punch, punchread, punchonly]
+        v: [new]
+        m: [punchread]
         a: [kvm, tcg]
+        s: [1, 2]
     steps:
     - uses: actions/checkout@v4
     - name: Variant
       run: |
         cp .github/variants/${{ matrix.v }}.c src/kernel/pagecache.c
+        python3 -I .github/debug.py
         sed -i 's/MODE/${{ matrix.m }}/' test/runtime/pcstress.manifest
     - name: Install tools
       run: sudo apt-get update && sudo apt-get install -y $PKGS
@@ -32,27 +34,10 @@ jobs:
       run: |
         sed -i "/^QEMU_COMMON=/i QEMU_FLAGS+= -gdb tcp::1234" platform/pc/Makefile
         VARIANT=${{ matrix.v }} bash .github/loop.sh 3 4 ${{ matrix.a == 'kvm' && 'run' || 'run-noaccel' }} pcstress
-  probe:
-    name: probe ${{ matrix.v }} ${{ matrix.m }} ${{ matrix.a }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        v: [base, new]
-        m: [readsame, readother, readcowed]
-        a: [kvm, tcg]
-    steps:
-    - uses: actions/checkout@v4
-    - name: Variant
+    - name: Symbols
+      if: always()
       run: |
-        cp .github/variants/${{ matrix.v }}.c src/kernel/pagecache.c
-        sed -i 's/MODE/${{ matrix.m }}/' test/runtime/pcstress.manifest
-    - name: Install tools
-      run: sudo apt-get update && sudo apt-get install -y $PKGS
-    - name: KVM
-      run: sudo chmod 666 /dev/kvm
-    - name: Build image
-      run: make -j4 image TARGET=pcstress
-    - name: Loop
-      run: VARIANT=${{ matrix.v }} bash .github/loop.sh 1 2 ${{ matrix.a == 'kvm' && 'run' || 'run-noaccel' }} pcstress
+        cat run*.log | grep -a STUCK | head -40
+        for a in $(cat run*.log | grep -a STUCK | grep -o 'ra 0x[0-9a-f]*' | awk '{print $2}' | sort -u); do
+          echo "SYM $a $(addr2line -f -i -p -e output/platform/pc/bin/kernel.elf $a)"
+        done
