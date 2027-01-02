@@ -202,17 +202,15 @@ static u32 r6(u32 n)
     r6_state ^= r6_state << 5;
     return r6_state % n;
 }
-#define HELD6 400
+#define HELD6 4000
 static struct pbuf *held6[HELD6];
 static int nheld6, drop6;
 static void hold6(struct pbuf *p)
 {
     if (nheld6 < HELD6)
         held6[nheld6++] = p;
-    else {
+    else
         drop6++;
-        pbuf_free(p);
-    }
 }
 /* Every buffer holds consecutive byte values. */
 static boolean intact6(struct pbuf *p)
@@ -237,7 +235,7 @@ static void deliver6(gve a, int n)
     gve_rx_queue rx = &a->rx[0];
     g_input_hook = hold6;
     g_input_hold = 1;
-    for (int i = 0; i < n && nheld6 < HELD6 - 4; i++) {
+    for (int i = 0; i < n && nheld6 < 396; i++) {
         if (rx->head - gqi_rx_cursor < 4)
             break;
         u32 k = r6(20);
@@ -373,6 +371,7 @@ static void finish6(gve a, u32 id)
     while (nheld6)
         release6(r6(nheld6));
     t6_touch();
+    CHECK(!drop6, "run %d: test table full", id);
     CHECK(!corrupt6, "run %d: %d held packets changed", id, corrupt6);
     boolean dead = gve_dead(a);
     if (!dead) {
