@@ -102,6 +102,9 @@ static boolean gve_adminq_execute_cmd(gve adapter,
     read_barrier();
     u32 status = be32toh(cmd->status);
     gve_debug("cmd %d, status %d", be32toh(cmd->opcode), status);
+    if (status != GVE_ADMINQ_COMMAND_PASSED)
+        rprintf("GVE-HW: admin cmd FAILED opcode %d status 0x%x\n",
+                be32toh(cmd->opcode), status);
     return (status == GVE_ADMINQ_COMMAND_PASSED);
 }
 
@@ -247,6 +250,8 @@ boolean gve_describe_device(gve adapter)
                 break;
             u16 id  = be16toh(opt->option_id);
             u16 len = be16toh(opt->option_length);
+            rprintf("GVE-HW: device option id 0x%x len %d mask 0x%x\n",
+                    id, len, be32toh(opt->required_features_mask));
             if ((u8 *)(opt + 1) + len > desc_end)
                 break;
             /* An option that requires a feature, or is shorter than its
@@ -656,6 +661,12 @@ static void gve_rx_pool_put(struct gve_rx_pool *pool)
                  gve_qpl_nchunks(pool->count) * sizeof(*pool->chunks));
     else
         gve_qpl_chunks_free(adapter, pool->chunks, pool->count, false);
+    if (!pool->keep_pages) {
+        __atomic_fetch_add(&adapter->hw_pool_free, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_sub(&adapter->hw_pool_pages, pool->count, __ATOMIC_RELAXED);
+    } else {
+        rprintf("GVE-HW: RX pool pages kept\n");
+    }
     deallocate(adapter->general, pool, gve_rx_pool_size(pool->count));
 }
 
@@ -940,6 +951,8 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
         deallocate(adapter->general, pool, gve_rx_pool_size(num_pages));
         return false;
     }
+    __atomic_fetch_add(&adapter->hw_pool_alloc, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&adapter->hw_pool_pages, num_pages, __ATOMIC_RELAXED);
     rx->pbufs = pool->bufs;
     rx->qpl_chunks = pool->chunks;
     rx->qpl_available = rx->qpl_count = num_pages;

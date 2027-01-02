@@ -663,6 +663,12 @@ typedef struct gve_rx_dqo_queue {
     u64   qpl_base_phys;
 } *gve_rx_dqo_queue;
 
+/* test only: counters, never reset by an adapter reset */
+struct gve_hwq {
+    u64 tx_pkts, tx_bytes, tx_irq, tx_arm, tx_race, tx_stop, tx_enqfail,
+        tx_drop, rx_pkts, rx_bytes, rx_irq, miss, altmiss, reinject, badtag;
+} __attribute__((aligned(128)));
+
 typedef struct gve {
     struct netif_dev ndev;
     heap general, contiguous;
@@ -720,6 +726,14 @@ typedef struct gve {
     u64 *wd_seen;                /* watchdog scratch bitmap, one bit per TX tag */
     u32 wd_seen_words;
     u16 mtu;
+    struct gve_hwq hwq[GVE_MAX_IO_QUEUES];
+    u64 hw_mgmt_irq, hw_resets;
+    struct timer hw_reset_timer, hw_stats_timer;
+    closure_struct(timer_handler, hw_reset_task);
+    closure_struct(timer_handler, hw_stats_task);
+    u64 hw_reset_left, hw_reset_total;
+    boolean hw_armed;
+    u64 hw_pool_alloc, hw_pool_free, hw_pool_pages;
 } *gve;
 
 /* NETIF_FLAG_UP changes while the RX/TX paths read it without a lock: access
