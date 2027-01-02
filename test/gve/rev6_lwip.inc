@@ -5,7 +5,10 @@ static int g_lwip_asserts;
 void rev6_assert(const char *m)
 {
     __atomic_add_fetch(&g_lwip_asserts, 1, __ATOMIC_SEQ_CST);
-    rprintf("LWIP_ASSERT: %s\n", sstring_from_cstring(m, 256));
+    rprintf("LWIP_ASSERT: ");
+    for (; *m; m++)
+        rprintf("%c", *m);
+    rprintf("\n");
 }
 static void *lw_alloc(unsigned long s)
 {

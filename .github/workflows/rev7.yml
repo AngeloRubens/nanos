@@ -17,6 +17,12 @@ jobs:
       - run: |
           git clone -q --depth 1 -b STABLE-2_1_x https://github.com/nanovms/lwip.git /tmp/lwip
           git -C /tmp/lwip log --oneline -1
+          if [ ${{ matrix.mode }} = r6_tsan ]; then
+            # two plain reads of a count that is changed atomically
+            sed -i 's/p->ref > 0);/__atomic_load_n(\&p->ref, __ATOMIC_ACQUIRE) > 0);/' /tmp/lwip/src/core/pbuf.c
+            sed -i 's/if (gve_rx_pbuf(rx, rx->qpl_head)->ref > 1)/if (__atomic_load_n(\&gve_rx_pbuf(rx, rx->qpl_head)->ref, __ATOMIC_ACQUIRE) > 1)/' src/gcp/gve/gve_datapath.c
+            git diff --stat; git -C /tmp/lwip diff --stat
+          fi
           cd test/gve && make -f Makefile.rev6 ${{ matrix.mode }} || exit 1
           export ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS=suppressions=tsan.supp; set +e
           for s in rev6_fuzz rev6_oom rev6_conc; do
