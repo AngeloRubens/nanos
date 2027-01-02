@@ -14,6 +14,7 @@ static u64 g6_serial;
 static u32 g6_top;
 static long g6_blocks, g6_bytes;
 static int g6_fail_after = -1;
+static boolean g6_fail_once;
 static boolean g6_foreign;
 static int g6_bad;
 #define g6_err(what, a, b) do {                                         \
@@ -28,6 +29,8 @@ static u64 g6_alloc(struct heap *h, bytes b)
         return INVALID_PHYSICAL;
     HEAP_LOCK();
     if (g6_fail_after == 0) {
+        if (g6_fail_once)
+            g6_fail_after = -1;
         HEAP_UNLOCK();
         return INVALID_PHYSICAL;
     }
@@ -206,8 +209,10 @@ static void hold6(struct pbuf *p)
 {
     if (nheld6 < HELD6)
         held6[nheld6++] = p;
-    else
+    else {
         drop6++;
+        pbuf_free(p);
+    }
 }
 /* Every buffer holds consecutive byte values. */
 static boolean intact6(struct pbuf *p)
@@ -319,6 +324,16 @@ static gve start6(u16 opt, int ncpu)
     reset_knobs_clear();
     g_adminq_noanswer_op = 0;
     g_dev_status = 0;
+    /* drop what the adapter of the previous run still owns */
+    for (u32 i = 0; i < g6_top; i++)
+        if (g6[i].a) {
+            free(pointer_from_u64(g6[i].a));
+            g6[i].a = 0;
+        }
+    g6_top = 0;
+    g6_blocks = g6_bytes = 0;
+    drop6 = 0;
+    g6_fail_once = false;
     desc_model_reset();
     qpl_model_reset();
     sched_reset();
@@ -404,6 +419,7 @@ static void reset6(gve a)
         break;
     case 3: case 4:             /* out of memory for a while, or for good */
         g6_fail_after = r6(70);
+        g6_fail_once = r6(2);
         n6_fault[2]++;
         break;
     case 5:                     /* any command refused */
@@ -479,22 +495,32 @@ static void scenario_rev6_fuzz(void)
  * held. */
 static void scenario_rev6_oom_sweep(void)
 {
-    for (unsigned f = 0; f < H_POOL_OPTS; f++) {
+    for (unsigned f = 0; f < 2 * H_POOL_OPTS; f++) {
+        boolean once = f & 1;
         u32 deaths = 0;
+        long left = 0;
         for (int k = 0; k < 120; k++) {
             r6_state = k + 1;
-            gve a = start6(h_pool_opts[f], 2);
+            gve a = start6(h_pool_opts[f / 2], 2);
             deliver6(a, 10);
             pool_note6(a);
             g6_fail_after = k;
+            g6_fail_once = once;
             gve_trigger_reset(a);
             g6_fail_after = -1;
             gqi_rx_cursor = 0;
             gqi_dev_in_packet = false;
-            deaths += gve_dead(a);
             finish6(a, 1000 + k);
+            if (gve_dead(a)) {
+                deaths++;
+                if (g6_blocks > left)
+                    left = g6_blocks;
+            }
         }
-        rprintf("format %d: 120 failures, %d fatal\n", f, deaths);
+        rprintf("format %d %s: 120 failures, %d fatal, at most %ld blocks left "
+                "then (%ld with queues)\n", f / 2, once ? ss("once") :
+                ss("for good"), deaths, left, base_blocks6);
+        CHECK(left < 6, "a failed setup left %ld blocks", left);
     }
 }
 
