@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -1639,6 +1640,47 @@ static void thp_test(void)
            elapsed.tv_sec, elapsed.tv_nsec, (1000000000ull / MB) * map_len / ns);
 }
 
+#define COW_PAGES 1024
+
+static unsigned int cow_arrivals;
+
+static void *cow_writer(void *arg)
+{
+    volatile u8 *addr = arg;
+
+    for (unsigned int i = 0; i < COW_PAGES; i++) {
+        /* Race the first write to each page. Yield if the other writer is off CPU. */
+        __atomic_add_fetch(&cow_arrivals, 1, __ATOMIC_SEQ_CST);
+        for (int spins = 0; __atomic_load_n(&cow_arrivals, __ATOMIC_SEQ_CST) < 2 * (i + 1); spins++)
+            if (spins >= 100)
+                sched_yield();
+        addr[i * PAGESIZE] = 1;
+    }
+    return NULL;
+}
+
+static void concurrent_cow_test(void)
+{
+    size_t len = COW_PAGES * PAGESIZE;
+    int fd = open("cow_test", O_CREAT | O_TRUNC | O_RDWR, S_IRUSR | S_IWUSR);
+    test_assert(fd >= 0);
+    test_assert(ftruncate(fd, len) == 0);
+    u8 *addr = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    test_assert(addr != MAP_FAILED);
+
+    /* Both writes must survive in the same private copy. */
+    pthread_t thread;
+    cow_arrivals = 0;
+    test_assert(pthread_create(&thread, NULL, cow_writer, addr + 1) == 0);
+    cow_writer(addr);
+    test_assert(pthread_join(thread, NULL) == 0);
+    for (size_t i = 0; i < len; i += PAGESIZE)
+        test_assert(addr[i] == 1 && addr[i + 1] == 1);
+    test_assert(munmap(addr, len) == 0);
+    test_assert(close(fd) == 0);
+    test_assert(unlink("cow_test") == 0);
+}
+
 static void madv_dontneed_test(void)
 {
     size_t map_len = 4 * KB;
@@ -1716,6 +1758,7 @@ int main(int argc, char * argv[])
     mprotect_test();
     filebacked_test(h);
     multithread_filebacked_test(h, MT_N_THREADS);
+    concurrent_cow_test();
     filebacked_sigbus_test();
     madvise_test();
     check_fault_in_user_memory();
