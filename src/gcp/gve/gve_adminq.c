@@ -102,6 +102,9 @@ static boolean gve_adminq_execute_cmd(gve adapter,
     read_barrier();
     u32 status = be32toh(cmd->status);
     gve_debug("cmd %d, status %d", be32toh(cmd->opcode), status);
+    if (status != GVE_ADMINQ_COMMAND_PASSED)
+        rprintf("GVE-HW: admin cmd FAILED opcode %d status 0x%x\n",
+                be32toh(cmd->opcode), status);
     return (status == GVE_ADMINQ_COMMAND_PASSED);
 }
 
@@ -247,6 +250,8 @@ boolean gve_describe_device(gve adapter)
                 break;
             u16 id  = be16toh(opt->option_id);
             u16 len = be16toh(opt->option_length);
+            rprintf("GVE-HW: device option id 0x%x len %d mask 0x%x\n",
+                    id, len, be32toh(opt->required_features_mask));
             if ((u8 *)(opt + 1) + len > desc_end)
                 break;
             /* An option that requires a feature, or is shorter than its
@@ -831,6 +836,10 @@ static void gve_release_rx_queue(gve adapter, gve_rx_queue rx, u32 index)
     gve_dma_free(adapter, rx->desc,
                  adapter->rx_desc_cnt * sizeof(*rx->desc));
     rx->desc = NULL;
+    if (rx->pbufs) {
+        __atomic_fetch_add(&adapter->hw_pool_free, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_sub(&adapter->hw_pool_pages, rx->qpl_count, __ATOMIC_RELAXED);
+    }
     gve_free(adapter, rx->pbufs, rx->qpl_count * sizeof(*rx->pbufs));
     rx->pbufs = NULL;
     if (rx->qpl_chunks) {
@@ -861,6 +870,10 @@ static boolean gve_create_rx_queue(gve adapter, gve_rx_queue rx,
     rx->data = gve_alloc(adapter->contiguous,
                          adapter->rx_data_slot_cnt * sizeof(*rx->data));
     rx->q_res = gve_alloc(adapter->contiguous, sizeof(*rx->q_res));
+    if (rx->pbufs) {
+        __atomic_fetch_add(&adapter->hw_pool_alloc, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&adapter->hw_pool_pages, rx->qpl_count, __ATOMIC_RELAXED);
+    }
     if (!rx->pbufs || !rx->desc || !rx->data || !rx->q_res)
         goto fail;
     /* rx_buff_ring_size stays 0 for GQI. */
