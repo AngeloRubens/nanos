@@ -41,3 +41,10 @@ jobs:
         for a in $(cat run*.log | grep -a STUCK | grep -o 'ra 0x[0-9a-f]*' | awk '{print $2}' | sort -u); do
           echo "SYM $a $(addr2line -f -i -p -e output/platform/pc/bin/kernel.elf $a)"
         done
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: dbg-${{ matrix.a }}-${{ matrix.s }}
+        path: |
+          output/platform/pc/bin/kernel.elf
+          run*.log
