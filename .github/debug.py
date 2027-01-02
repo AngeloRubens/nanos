@@ -43,6 +43,21 @@ s = s.replace(a, a + '''    for (int i = 0; i < 64; i++)
         }
 ''')
 open(p, 'w').write(s)
+s0 = s
+# count the retries of the scans on a busy node
+a = """        if (busy)
+            kern_pause();
+"""
+if a in s0:
+    s0 = s0.replace(a, """        if (busy) {
+            static u64 retries;
+            if ((++retries & MASK(20)) == 0)
+                rprintf("SCANRETRY %ld ra %p cpu %d\\n", retries, __builtin_return_address(0),
+                        current_cpu()->id);
+            kern_pause();
+        }
+""")
+open("src/kernel/pagecache.c", "w").write(s0)
 p = 'src/kernel/init.c'
 s = open(p).read()
 assert '#ifndef NO_KASLR' in s

@@ -13,8 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        v: [new]
-        m: [punchread]
+        v: [trylock]
+        m: [scan]
         a: [kvm, tcg]
         s: [1, 2]
     steps:
@@ -37,7 +37,7 @@ jobs:
     - name: Symbols
       if: always()
       run: |
-        cat run*.log | grep -a STUCK | head -40
+        cat run*.log | grep -a "STUCK\|SCANRETRY" | head -40
         for a in $(cat run*.log | grep -a STUCK | grep -o 'ra 0x[0-9a-f]*' | awk '{print $2}' | sort -u); do
           echo "SYM $a $(addr2line -f -i -p -e output/platform/pc/bin/kernel.elf $a)"
         done
