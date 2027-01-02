@@ -1,0 +1,42 @@
+name: mmap hang loop
+on:
+  push:
+    branches: [check/pr2206-v4-validation]
+permissions:
+  contents: read
+jobs:
+  mmap:
+    name: mmap QEMU ${{ matrix.cpus }} vCPU, shard ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        cpus: [2, 4]
+        shard: [1, 2, 3, 4]
+        include:
+          - {cpus: 4, shard: 5}
+          - {cpus: 4, shard: 6}
+          - {cpus: 4, shard: 7}
+          - {cpus: 4, shard: 8}
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update && sudo apt-get install -y nasm qemu-system-x86 ent ruby golang-go
+    - run: make -j4 image
+    - name: Run six iterations
+      env:
+        VCPU_COUNT: ${{ matrix.cpus }}
+      run: |
+        failures=0
+        for iteration in {1..6}; do
+          echo "::group::Iteration $iteration"
+          result=0
+          timeout 240s make VCPUS="$VCPU_COUNT" run-noaccel TARGET=mmap || result=$?
+          echo "Iteration $iteration exit status: $result"
+          echo "::endgroup::"
+          if (( result != 0 )); then
+            failures=$((failures + 1))
+          fi
+        done
+        echo "Passed $((6 - failures))/6" | tee -a "$GITHUB_STEP_SUMMARY"
+        test "$failures" -eq 0
