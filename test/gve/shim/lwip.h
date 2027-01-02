@@ -15,8 +15,8 @@ typedef u16 u16_t;
 typedef u8  u8_t;
 
 #define PBUF_RAW  0
-#define PBUF_RAM  0
-#define PBUF_REF  1
+#define PBUF_RAM  0x280
+#define PBUF_REF  0x41
 
 #define NETIF_NO_INDEX 0xff
 
@@ -27,9 +27,9 @@ struct pbuf {
     u16     len;
     u8      type_internal;
     u8      flags;
-    u16     ref;
+    u32     ref;
     u8      if_idx;
-    u16     napi_id;
+    int     napi_id;
 };
 
 #define PBUF_FLAG_IS_CUSTOM 0x02U

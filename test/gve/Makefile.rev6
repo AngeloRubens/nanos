@@ -1,0 +1,25 @@
+include Makefile
+comma := ,
+LWIP ?= /tmp/lwip
+LW = -w -nostdinc -fno-builtin -Ilwipinc -isystem $(shell gcc -print-file-name=include) -Iopts -Ishim -I. \
+	-I$(LWIP)/src/include -I$(ROOT)/src/net -I$(ROOT)/src/$(ARCH) -I$(ROOT)/src -I$(ROOT)/src/runtime \
+	-I$(ROOT)/src/unix_process -ffunction-sections -fdata-sections
+REV6 ?= -DREV6_SEEDS=150 -DREV6_ITERS=3000
+
+opts/lwipopts.h: $(ROOT)/src/net/lwipopts.h
+	mkdir -p opts
+	(echo 'extern void rev6_assert(const char *);'; sed 's/^#define LWIP_PLATFORM_ASSERT(x).*/#define LWIP_PLATFORM_ASSERT(x) rev6_assert(x)/' $<) > $@
+	grep -q 'rev6_assert(x)' $@
+
+define build
+$(1): closure_templates.h opts/lwipopts.h $$(SRCS) $$(DEPS) rev6_tests.inc rev6_lwip.inc
+	gcc -c $(2) $$(LW) $$(LWIP)/src/core/pbuf.c -o $(1)_pbuf.o
+	gcc -c $(2) $$(LW) rev6_layout.c -o $(1)_layout.o
+	gcc -std=gnu11 -DREAL_LWIP $$(REV6) $(2) $$(INC) $$(SRCS) $(1)_pbuf.o $(1)_layout.o \
+		-Wl,--gc-sections -Wl,--wrap=register_timer -Wl,--wrap=pbuf_free -lpthread -o $(1)
+endef
+$(eval $(call build,r6_plain,-O2 -g))
+$(eval $(call build,r6_san,-O1 -g -fsanitize=address$(comma)undefined -fno-sanitize=alignment -fno-omit-frame-pointer))
+$(eval $(call build,r6_smp,-O2 -g -DGVE_HARNESS_SMP))
+$(eval $(call build,r6_smpsan,-O1 -g -DGVE_HARNESS_SMP -fsanitize=address -fno-omit-frame-pointer))
+$(eval $(call build,r6_tsan,-O1 -g -DGVE_HARNESS_SMP -fsanitize=thread -fno-omit-frame-pointer))
