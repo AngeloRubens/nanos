@@ -866,7 +866,6 @@ closure_function(3, 3, boolean, pagecache_check_old_page,
     if (pte_is_present(old_entry) && pte_is_mapping(level, old_entry) && !pte_is_dirty(old_entry)) {
         u64 pi = (pcm->node_offset + vaddr - pcm->n.r.start) >> pc->page_order;
         pagecache_node pn = pcm->pn;
-        pagecache_lock_node(pn);
         pagecache_page pp = page_lookup_nodelocked(pn, pi);
         if ((pp != INVALID_ADDRESS) && (page_from_pte(old_entry) == pp->phys)) {
             flush_entry fe = bound(fe);
@@ -888,7 +887,6 @@ closure_function(3, 3, boolean, pagecache_check_old_page,
                 }
             }
         }
-        pagecache_unlock_node(pn);
     }
     return !abort;
 }
@@ -897,8 +895,15 @@ static void pagecache_scan_old_maps(list head, flush_entry fe, buffer page_entri
 {
     list_foreach(head, l) {
         pagecache_map pcm = struct_from_list(l, pagecache_map, l);
-        if (!traverse_ptes(pcm->n.r.start, range_span(pcm->n.r),
-                           stack_closure(pagecache_check_old_page, pcm, fe, page_entries)))
+        pagecache_node pn = pcm->pn;
+        /* Ageing is best effort. Skip busy nodes before walking the page tables. */
+        if (!pagecache_trylock_node(pn))
+            continue;
+        boolean done = traverse_ptes(pcm->n.r.start, range_span(pcm->n.r),
+                                     stack_closure(pagecache_check_old_page, pcm, fe,
+                                                   page_entries));
+        pagecache_unlock_node(pn);
+        if (!done)
             return;
     }
 }
@@ -1632,7 +1637,6 @@ closure_function(3, 3, boolean, pagecache_check_dirty_page,
         pagecache_debug("   dirty: vaddr 0x%lx, pi 0x%lx, %ld pages\n", vaddr, pi, npages);
         page_invalidate(bound(fe), v.start);
         pagecache_node pn = sm->pn;
-        pagecache_lock_node(pn);
         for (u64 i = 0; i < npages; i++) {
             pagecache_page pp = page_lookup_nodelocked(pn, pi + i);
             if (pp == INVALID_ADDRESS)
@@ -1645,7 +1649,6 @@ closure_function(3, 3, boolean, pagecache_check_dirty_page,
             pagecache_unlock_state(pc);
         }
         boolean abort = (buffer_space(ptes) < sizeof(entry)) || !pagecache_set_dirty(pn, r);
-        pagecache_unlock_node(pn);
         if (!abort)
             buffer_write(ptes, &entry, sizeof(entry));
         return !abort;
@@ -1667,8 +1670,13 @@ closure_function(1, 0, void, pagecache_clean_ptes,
 
 static boolean pagecache_scan_shared_map(pagecache_map sm, flush_entry fe, buffer ptes)
 {
-    return traverse_ptes(sm->n.r.start, range_span(sm->n.r),
-                         stack_closure(pagecache_check_dirty_page, sm, fe, ptes));
+    /* the node lock is taken before the page table lock, as in the unmap paths */
+    pagecache_node pn = sm->pn;
+    pagecache_lock_node(pn);
+    boolean done = traverse_ptes(sm->n.r.start, range_span(sm->n.r),
+                                 stack_closure(pagecache_check_dirty_page, sm, fe, ptes));
+    pagecache_unlock_node(pn);
+    return done;
 }
 
 static void pagecache_scan_shared_mappings(pagecache pc)
@@ -1817,6 +1825,21 @@ void pagecache_node_scan(pagecache_node pn, range q /* bytes */, status_handler 
     pagecache_commit_dirty_node(pn, complete);
 }
 
+/* Clears the entry of a page only if it still maps the given physical address */
+closure_function(3, 3, boolean, pagecache_cow_unmap_page,
+                 u64, phys, flush_entry, fe, boolean *, unmapped,
+                 int level, u64 vaddr, pteptr entry)
+{
+    pte old_entry = pte_from_pteptr(entry);
+    if ((level == PT_PTE_LEVEL) && pte_is_present(old_entry) &&
+        (page_from_pte(old_entry) == bound(phys))) {
+        pte_set(entry, 0);
+        page_invalidate(bound(fe), vaddr);
+        *bound(unmapped) = true;
+    }
+    return true;
+}
+
 boolean pagecache_node_do_page_cow(pagecache_node pn, u64 node_offset, u64 vaddr, pageflags flags)
 {
     pagecache_debug("%s: node %p, node_offset 0x%lx, vaddr 0x%lx, flags 0x%lx\n",
@@ -1826,18 +1849,41 @@ boolean pagecache_node_do_page_cow(pagecache_node pn, u64 node_offset, u64 vaddr
     void *p = allocate(pc->contiguous, pagesize);
     if (p == INVALID_ADDRESS)
         return false;
+    assert(pageflags_is_writable(flags));
+
+    /* Pin the page so we can drop the node lock before replacing the mapping.
+       A CPU spinning on this lock with interrupts disabled cannot join the TLB rendezvous. */
     pagecache_lock_node(pn);
     pagecache_page pp = page_lookup_nodelocked(pn, node_offset >> pc->page_order);
-    assert(pp != INVALID_ADDRESS);
-    assert(pageflags_is_writable(flags));
-    assert(page_state(pp) != PAGECACHE_PAGESTATE_FREE);
-    assert(pp->kvirt != INVALID_ADDRESS);
-    assert(pp->refcount != 0);
-    unmap(vaddr, pagesize);
-    map(vaddr, physical_from_virtual(p), pagesize, flags);
-    runtime_memcpy(pointer_from_u64(vaddr), pp->kvirt, pagesize);
+    if (pp != INVALID_ADDRESS) {
+        pagecache_lock_state(pc);
+        if (page_state(pp) != PAGECACHE_PAGESTATE_FREE)
+            pp->refcount++;
+        else
+            pp = INVALID_ADDRESS;
+        pagecache_unlock_state(pc);
+    }
     pagecache_unlock_node(pn);
+    if (pp == INVALID_ADDRESS) {
+        /* the page has been unmapped and released in the meantime: retry the access */
+        deallocate(pc->contiguous, p, pagesize);
+        return true;
+    }
+    runtime_memcpy(p, pp->kvirt, pagesize);
+
+    /* The page may not be mapped here anymore, either because another fault on the same address
+       has already copied it, or because it has been unmapped. */
+    boolean unmapped = false;
+    flush_entry fe = get_page_flush_entry();
+    traverse_ptes(vaddr, pagesize, stack_closure(pagecache_cow_unmap_page, pp->phys, fe, &unmapped));
+    page_invalidate_sync(fe, 0, false);
+    if (unmapped)
+        map(vaddr, physical_from_virtual(p), pagesize, flags);
+    else
+        deallocate(pc->contiguous, p, pagesize);
     pagecache_lock_state(pc);
+    if (unmapped)
+        pagecache_page_release_locked(pc, pp, true);    /* reference held by the old mapping */
     pagecache_page_release_locked(pc, pp, true);
     pagecache_unlock_state(pc);
     return true;
