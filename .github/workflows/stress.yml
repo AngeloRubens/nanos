@@ -62,3 +62,4 @@ jobs:
         sed -i "/^QEMU_COMMON=/i QEMU_FLAGS+= -gdb tcp::1234" platform/pc/Makefile
         sed -i "s/'thread apply all bt 14'/'thread apply all bt 24'/; s/head -90/head -200/" .github/loop.sh
         VARIANT=${{ matrix.v }} bash .github/loop.sh 8 4 ${{ matrix.a == 'kvm' && 'run' || 'run-noaccel' }} pcstress
+# combos
