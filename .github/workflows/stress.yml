@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        v: [base, m2, b]
+        v: [m2cow, bcow]
         m: [scan, punchread, twofaults, punch, punchonly]
         a: [kvm, tcg]
     steps:
@@ -34,3 +34,31 @@ jobs:
         n=6
         case ${{ matrix.m }} in scan|punchread) n=8;; esac
         VARIANT=${{ matrix.v }} bash .github/loop.sh $n 4 ${{ matrix.a == 'kvm' && 'run' || 'run-noaccel' }} pcstress
+  debug:
+    name: debug ${{ matrix.v }} ${{ matrix.m }} ${{ matrix.a }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {v: b, m: scan, a: tcg}
+          - {v: m2, m: twofaults, a: kvm}
+    steps:
+    - uses: actions/checkout@v4
+    - name: Variant
+      run: |
+        cp .github/variants/${{ matrix.v }}.c src/kernel/pagecache.c
+        sed -i 's/MODE/${{ matrix.m }}/' test/runtime/pcstress.manifest
+        sed -i '0,/^#include/s//#define NO_KASLR\n#include/' src/kernel/init.c
+    - name: Install tools
+      run: sudo apt-get update && sudo apt-get install -y $PKGS
+    - name: KVM
+      run: sudo chmod 666 /dev/kvm
+    - name: Build image
+      run: make -j4 image TARGET=pcstress
+    - name: Loop
+      run: |
+        sed -i "/^QEMU_COMMON=/i QEMU_FLAGS+= -gdb tcp::1234" platform/pc/Makefile
+        sed -i "s/'thread apply all bt 14'/'thread apply all bt 24'/; s/head -90/head -200/" .github/loop.sh
+        VARIANT=${{ matrix.v }} bash .github/loop.sh 8 4 ${{ matrix.a == 'kvm' && 'run' || 'run-noaccel' }} pcstress

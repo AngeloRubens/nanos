@@ -14,30 +14,30 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {v: m2, vc: 4, s: 1}
-          - {v: m2, vc: 4, s: 2}
-          - {v: m2, vc: 4, s: 3}
-          - {v: m2, vc: 4, s: 4}
-          - {v: m2, vc: 4, s: 5}
-          - {v: m2, vc: 4, s: 6}
-          - {v: m2, vc: 4, s: 7}
-          - {v: m2, vc: 4, s: 8}
-          - {v: m2, vc: 2, s: 1}
-          - {v: m2, vc: 2, s: 2}
-          - {v: m2, vc: 2, s: 3}
-          - {v: m2, vc: 2, s: 4}
-          - {v: b, vc: 4, s: 1}
-          - {v: b, vc: 4, s: 2}
-          - {v: b, vc: 4, s: 3}
-          - {v: b, vc: 4, s: 4}
-          - {v: b, vc: 4, s: 5}
-          - {v: b, vc: 4, s: 6}
-          - {v: b, vc: 4, s: 7}
-          - {v: b, vc: 4, s: 8}
-          - {v: b, vc: 2, s: 1}
-          - {v: b, vc: 2, s: 2}
-          - {v: b, vc: 2, s: 3}
-          - {v: b, vc: 2, s: 4}
+          - {v: m2cow, vc: 4, s: 1}
+          - {v: m2cow, vc: 4, s: 2}
+          - {v: m2cow, vc: 4, s: 3}
+          - {v: m2cow, vc: 4, s: 4}
+          - {v: m2cow, vc: 4, s: 5}
+          - {v: m2cow, vc: 4, s: 6}
+          - {v: m2cow, vc: 4, s: 7}
+          - {v: m2cow, vc: 4, s: 8}
+          - {v: m2cow, vc: 2, s: 1}
+          - {v: m2cow, vc: 2, s: 2}
+          - {v: m2cow, vc: 2, s: 3}
+          - {v: m2cow, vc: 2, s: 4}
+          - {v: bcow, vc: 4, s: 1}
+          - {v: bcow, vc: 4, s: 2}
+          - {v: bcow, vc: 4, s: 3}
+          - {v: bcow, vc: 4, s: 4}
+          - {v: bcow, vc: 4, s: 5}
+          - {v: bcow, vc: 4, s: 6}
+          - {v: bcow, vc: 4, s: 7}
+          - {v: bcow, vc: 4, s: 8}
+          - {v: bcow, vc: 2, s: 1}
+          - {v: bcow, vc: 2, s: 2}
+          - {v: bcow, vc: 2, s: 3}
+          - {v: bcow, vc: 2, s: 4}
     steps:
     - uses: actions/checkout@v4
     - name: Variant
@@ -58,18 +58,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {v: m2, vc: 4, s: 1}
-          - {v: m2, vc: 4, s: 2}
-          - {v: m2, vc: 4, s: 3}
-          - {v: m2, vc: 2, s: 1}
-          - {v: m2, vc: 2, s: 2}
-          - {v: m2, vc: 2, s: 3}
-          - {v: b, vc: 4, s: 1}
-          - {v: b, vc: 4, s: 2}
-          - {v: b, vc: 4, s: 3}
-          - {v: b, vc: 2, s: 1}
-          - {v: b, vc: 2, s: 2}
-          - {v: b, vc: 2, s: 3}
+          - {v: m2cow, vc: 4, s: 1}
+          - {v: m2cow, vc: 4, s: 2}
+          - {v: m2cow, vc: 4, s: 3}
+          - {v: m2cow, vc: 2, s: 1}
+          - {v: m2cow, vc: 2, s: 2}
+          - {v: m2cow, vc: 2, s: 3}
+          - {v: bcow, vc: 4, s: 1}
+          - {v: bcow, vc: 4, s: 2}
+          - {v: bcow, vc: 4, s: 3}
+          - {v: bcow, vc: 2, s: 1}
+          - {v: bcow, vc: 2, s: 2}
+          - {v: bcow, vc: 2, s: 3}
     steps:
     - uses: actions/checkout@v4
     - name: Variant
