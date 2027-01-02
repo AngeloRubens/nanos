@@ -1,0 +1,10 @@
+(
+    children:(
+        pcstress:(contents:(host:output/test/runtime/bin/pcstress))
+    )
+    program:/pcstress
+    fault:t
+    arguments:[pcstress MODE]
+    environment:()
+    imagesize:30M
+)

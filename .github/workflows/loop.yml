@@ -1,0 +1,86 @@
+name: Hang loop
+on:
+  push:
+    branches:
+      - 'check/pr2206-v3-test'
+env:
+  PKGS: nasm qemu-system-x86 ent ruby golang-go
+jobs:
+  tcg:
+    name: tcg ${{ matrix.v }} ${{ matrix.vc }}cpu ${{ matrix.s }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {v: m2, vc: 4, s: 1}
+          - {v: m2, vc: 4, s: 2}
+          - {v: m2, vc: 4, s: 3}
+          - {v: m2, vc: 4, s: 4}
+          - {v: m2, vc: 4, s: 5}
+          - {v: m2, vc: 4, s: 6}
+          - {v: m2, vc: 4, s: 7}
+          - {v: m2, vc: 4, s: 8}
+          - {v: m2, vc: 2, s: 1}
+          - {v: m2, vc: 2, s: 2}
+          - {v: m2, vc: 2, s: 3}
+          - {v: m2, vc: 2, s: 4}
+          - {v: b, vc: 4, s: 1}
+          - {v: b, vc: 4, s: 2}
+          - {v: b, vc: 4, s: 3}
+          - {v: b, vc: 4, s: 4}
+          - {v: b, vc: 4, s: 5}
+          - {v: b, vc: 4, s: 6}
+          - {v: b, vc: 4, s: 7}
+          - {v: b, vc: 4, s: 8}
+          - {v: b, vc: 2, s: 1}
+          - {v: b, vc: 2, s: 2}
+          - {v: b, vc: 2, s: 3}
+          - {v: b, vc: 2, s: 4}
+    steps:
+    - uses: actions/checkout@v4
+    - name: Variant
+      run: |
+        cp .github/variants/${{ matrix.v }}.c src/kernel/pagecache.c
+        git diff --stat
+    - name: Install tools
+      run: sudo apt-get update && sudo apt-get install -y $PKGS
+    - name: Build image
+      run: make -j4 image
+    - name: Loop
+      run: VARIANT=${{ matrix.v }} bash .github/loop.sh 6 ${{ matrix.vc }} run-noaccel mmap
+  kvm:
+    name: kvm ${{ matrix.v }} ${{ matrix.vc }}cpu ${{ matrix.s }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {v: m2, vc: 4, s: 1}
+          - {v: m2, vc: 4, s: 2}
+          - {v: m2, vc: 4, s: 3}
+          - {v: m2, vc: 2, s: 1}
+          - {v: m2, vc: 2, s: 2}
+          - {v: m2, vc: 2, s: 3}
+          - {v: b, vc: 4, s: 1}
+          - {v: b, vc: 4, s: 2}
+          - {v: b, vc: 4, s: 3}
+          - {v: b, vc: 2, s: 1}
+          - {v: b, vc: 2, s: 2}
+          - {v: b, vc: 2, s: 3}
+    steps:
+    - uses: actions/checkout@v4
+    - name: Variant
+      run: |
+        cp .github/variants/${{ matrix.v }}.c src/kernel/pagecache.c
+        git diff --stat
+    - name: Install tools
+      run: sudo apt-get update && sudo apt-get install -y $PKGS
+    - name: KVM
+      run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
+    - name: Build image
+      run: make -j4 image
+    - name: Loop
+      run: VARIANT=${{ matrix.v }} bash .github/loop.sh 16 ${{ matrix.vc }} run mmap
